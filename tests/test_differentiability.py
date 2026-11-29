@@ -76,6 +76,57 @@ def test_gradient_flows_through_shack_hartmann_wfs_frame(tiny_sh_wfs_params, dev
     )
 
 
+def test_gradient_flows_through_shack_hartmann_wfs_slopes(tiny_sh_wfs_params, device):
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(
+            n_subap=4,
+            n_pix_per_subap=6,
+            n_res=16,
+            central_obstruction=0.3,
+            centroidThreshold=5e-4,
+            centroidSoftness=50.0,
+            centroidWindow=2.0,
+        ),
+        device,
+    )
+    wavelength = torch.tensor([500e-9, 750e-9], device=device, requires_grad=True)
+    wfs.wavelength = wavelength
+
+    half_mask = torch.ones(2, wfs.Nres, wfs.Nres, device=device)
+    half_mask[:, :, : wfs.Nres // 2] = 0.0
+    opd = (50e-9 * torch.randn(2, wfs.Nres, wfs.Nres, device=device)).requires_grad_()
+
+    slopes = wfs.GetSlopes(opd, pupil=half_mask)
+    assert slopes.shape == (2, 2, 4, 4)
+    assert torch.all(slopes[:, :, :, :2] == 0.0)
+
+    slopes.pow(2).sum().backward()
+    assert opd.grad is not None and torch.isfinite(opd.grad).all()
+    assert not torch.allclose(opd.grad, torch.zeros_like(opd.grad))
+    assert wavelength.grad is not None and torch.isfinite(wavelength.grad).all()
+
+    # Double-precision autograd gradcheck on GetSlopes with softplus thresholding
+    wfs_f64 = ShackHartmannWFS(
+        tiny_sh_wfs_params(
+            n_subap=2,
+            n_pix_per_subap=4,
+            n_res=8,
+            centroidThreshold=2e-3,
+            centroidSoftness=50.0,
+            centroidWindow=1.5,
+        ),
+        device,
+    ).double().eval()
+    opd_units = (0.5 * torch.randn(1, 8, 8, device=device, dtype=torch.float64)).requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda x: wfs_f64.GetSlopes(x * 1e-7),
+        (opd_units,),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
 def test_gradient_flows_through_opd_to_phase_conversion(pyramid_wfs, device):
     """Exercises the new WFS-internal OPD->phase conversion (opd * wavenumber)
     as its own gradient-flow path, distinct from the end-to-end WFS checks above.

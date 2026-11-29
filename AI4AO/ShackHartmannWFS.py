@@ -114,6 +114,28 @@ class ShackHartmannWFS(WFS):
         if not (0.0 <= light_threshold <= 1.0):
             raise ValueError(f"lightThreshold must be in [0, 1], got {light_threshold}")
 
+        centroid_threshold = ParamsDict.get("centroidThreshold", None)
+        if centroid_threshold is not None:
+            centroid_threshold = float(centroid_threshold)
+            if centroid_threshold < 0.0:
+                raise ValueError(
+                    f"centroidThreshold must be non-negative, got {centroid_threshold}"
+                )
+
+        centroid_softness = float(ParamsDict.get("centroidSoftness", 50.0))
+        if centroid_softness <= 0.0:
+            raise ValueError(
+                f"centroidSoftness must be positive, got {centroid_softness}"
+            )
+
+        centroid_window = ParamsDict.get("centroidWindow", None)
+        if centroid_window is not None:
+            centroid_window = float(centroid_window)
+            if centroid_window <= 0.0:
+                raise ValueError(
+                    f"centroidWindow must be positive, got {centroid_window}"
+                )
+
         # Pass a minimal safe base dict to WFS.__init__ (avoiding unused large
         # Nres * sampling mask grids and missing 'sampling' keys).
         base_params = dict(ParamsDict)
@@ -135,6 +157,9 @@ class ShackHartmannWFS(WFS):
         self.sampling = sampling
         self.spotCrosstalk = bool(ParamsDict.get("spotCrosstalk", False))
         self.lightThreshold = light_threshold
+        self.centroidThreshold = centroid_threshold
+        self.centroidSoftness = centroid_softness
+        self.centroidWindow = centroid_window
 
         self.n_sub_px = math.ceil(self.Nres / self.nSubap)
         self.N_eff = self.nSubap * self.n_sub_px
@@ -577,6 +602,245 @@ class ShackHartmannWFS(WFS):
 
         self.frame_with_noise = self.AddNoiseToFrame()
         return self.frame_with_noise
+
+    def ExtractSlopes(
+        self,
+        frame,
+        threshold=None,
+        softness=None,
+        window=None,
+        valid_mask=True,
+    ):
+        """
+        Extract differentiable subaperture spot centroids from a detector frame.
+
+        Parameters
+        ----------
+        frame : torch.Tensor
+            Detector frame of shape ``(Npix, Npix)`` or ``(*lead, Npix, Npix)``.
+        threshold : float, optional
+            Smooth softplus intensity threshold (defaults to
+            ``self.centroidThreshold``). When ``None``, raw pixel intensities
+            are weighted linearly.
+        softness : float, optional
+            Inverse-temperature scale factor for softplus thresholding
+            (defaults to ``self.centroidSoftness``). Scaled internally by
+            ``N_mla**2`` to match flux-normalized detector frames.
+        window : float, optional
+            Gaussian window width ``sigma_w`` in detector pixels (defaults to
+            ``self.centroidWindow``).
+        valid_mask : bool, default True
+            When ``True``, zero out centroids on subapertures outside
+            ``self.valid_subaps``.
+
+        Returns
+        -------
+        torch.Tensor
+            Centroids of shape ``(*lead, 2, nSubap, nSubap)`` in detector
+            pixels relative to each subaperture's geometric center
+            ``(nPixPerSubap - 1) / 2``: channel ``0`` is column ``x``, channel
+            ``1`` is row ``y``.
+        """
+        if frame.dim() < 2 or frame.shape[-2] != frame.shape[-1]:
+            raise ValueError(
+                f"frame must have square trailing dims (..., H, H), got {tuple(frame.shape)}"
+            )
+        if frame.shape[-1] < self.N_mla:
+            raise ValueError(
+                f"frame spatial size {frame.shape[-1]} is smaller than N_mla={self.N_mla}"
+            )
+
+        lead_shape = frame.shape[:-2]
+        mla_frame = (
+            CenterCrop(frame, self.N_mla)
+            if frame.shape[-1] != self.N_mla
+            else frame
+        )
+
+        P = self.nPixPerSubap
+        boxes = (
+            mla_frame.reshape(*lead_shape, self.nSubap, P, self.nSubap, P)
+            .movedim(-3, -2)
+        )  # (*lead, nSubap, nSubap, P, P)
+
+        thr = self.centroidThreshold if threshold is None else float(threshold)
+        soft = self.centroidSoftness if softness is None else float(softness)
+        win = self.centroidWindow if window is None else float(window)
+
+        if thr is not None:
+            if thr < 0.0:
+                raise ValueError(f"threshold must be non-negative, got {thr}")
+            if soft <= 0.0:
+                raise ValueError(f"softness must be positive, got {soft}")
+            beta_eff = soft * float(self.N_mla * self.N_mla)
+            W = F.softplus(beta_eff * (boxes - thr), threshold=40.0) / beta_eff
+        else:
+            W = boxes
+
+        coords = self._subap_box_coords.to(device=W.device, dtype=W.dtype)
+        if win is not None:
+            if win <= 0.0:
+                raise ValueError(f"window must be positive, got {win}")
+            r2 = coords.view(P, 1).pow(2) + coords.view(1, P).pow(2)
+            W = W * torch.exp(-r2 / (2.0 * win * win))
+
+        flux = W.sum(dim=(-2, -1))
+        eps = 1e-30 if W.dtype == torch.float64 else 1e-20
+        raw_energy = boxes.abs().sum(dim=(-2, -1))
+        illuminated = (flux > eps) & (raw_energy > eps)
+        safe_flux = torch.where(illuminated, flux, torch.ones_like(flux))
+
+        cx_raw = (W * coords.view(1, P)).sum(dim=(-2, -1)) / safe_flux
+        cy_raw = (W * coords.view(P, 1)).sum(dim=(-2, -1)) / safe_flux
+
+        if valid_mask:
+            active = illuminated & self.valid_subaps.to(device=W.device)
+        else:
+            active = illuminated
+
+        zeros = torch.zeros_like(cx_raw)
+        cx = torch.where(active, cx_raw, zeros)
+        cy = torch.where(active, cy_raw, zeros)
+        return torch.stack([cx, cy], dim=-3)
+
+    def GetSlopes(self, opd, pupil=None, subtract_reference=False, **kwargs):
+        """
+        Propagate ``opd`` and extract differentiable subaperture centroids.
+
+        Parameters
+        ----------
+        opd : torch.Tensor
+            Input OPD in meters, shape ``(B, Nres, Nres)``.
+        pupil : torch.Tensor, optional
+            Optional pupil amplitude mask.
+        subtract_reference : bool, default False
+            When ``True``, subtracts centroids of ``self.reference_intensity``
+            (building the reference frame first if not yet initialized).
+        **kwargs
+            Forwarded to :meth:`ExtractSlopes`.
+
+        Returns
+        -------
+        torch.Tensor
+            Centroids of shape ``(B, 2, nSubap, nSubap)`` in detector pixels.
+        """
+        frame = self(opd, pupil)
+        slopes = self.ExtractSlopes(frame, **kwargs)
+        if subtract_reference:
+            if self.reference_intensity is None:
+                if self.training:
+                    self.BuildReferenceIntensity()
+                else:
+                    with torch.no_grad():
+                        self.BuildReferenceIntensity()
+            ref_frame = self.reference_intensity.to(
+                device=slopes.device, dtype=slopes.dtype
+            )
+            ref_slopes = self.ExtractSlopes(ref_frame, **kwargs)
+            slopes = slopes - ref_slopes
+        return slopes
+
+    def PackSlopes(self, slopes):
+        """
+        Pack a slope map ``(*lead, 2, nSubap, nSubap)`` into a 1-D vector
+        ``(*lead, 2 * nValidSubap)`` ordered ``[sx_valid, sy_valid]``.
+        """
+        if slopes.dim() < 3 or slopes.shape[-3:] != (2, self.nSubap, self.nSubap):
+            raise ValueError(
+                f"slopes must have trailing shape (2, {self.nSubap}, {self.nSubap}), "
+                f"got {tuple(slopes.shape)}"
+            )
+        mask = self.valid_subaps.to(device=slopes.device)
+        sx = slopes[..., 0, :, :][..., mask]
+        sy = slopes[..., 1, :, :][..., mask]
+        return torch.cat([sx, sy], dim=-1)
+
+    def UnpackSlopes(self, packed):
+        """
+        Unpack a 1-D slope vector ``(*lead, 2 * nValidSubap)`` back into
+        ``(*lead, 2, nSubap, nSubap)`` with ``0.0`` on invalid subapertures.
+        """
+        n_valid = self.nValidSubap
+        if packed.dim() < 1 or packed.shape[-1] != 2 * n_valid:
+            raise ValueError(
+                f"packed must have trailing size {2 * n_valid}, got {tuple(packed.shape)}"
+            )
+        lead_shape = packed.shape[:-1]
+        sx = packed[..., :n_valid]
+        sy = packed[..., n_valid:]
+
+        flat_idx = torch.nonzero(
+            self.valid_subaps.reshape(-1), as_tuple=False
+        ).squeeze(-1).to(device=packed.device)
+        idx_expand = flat_idx.view(*([1] * len(lead_shape)), n_valid).expand(
+            *lead_shape, n_valid
+        )
+        zeros = packed.new_zeros(*lead_shape, self.nSubap * self.nSubap)
+        sx_map = zeros.scatter(-1, idx_expand, sx).reshape(
+            *lead_shape, self.nSubap, self.nSubap
+        )
+        sy_map = zeros.scatter(-1, idx_expand, sy).reshape(
+            *lead_shape, self.nSubap, self.nSubap
+        )
+        return torch.stack([sx_map, sy_map], dim=-3)
+
+    def BuildInteractionMatrix(
+        self,
+        modes,
+        pupil=None,
+        batch_size=30,
+        opdOffset=0,
+        single_pass=False,
+        delta=None,
+    ):
+        """
+        Build the full-frame 3-D interaction matrix ``self.iMat`` of shape
+        ``(Nmodes, Npix, Npix)`` using linear-regime push-pull finite differences.
+
+        When ``delta is None``, meter-scaled DM modes (``max(|modes|) <= 1e-4``)
+        use ``delta = 0.01`` (matching ``WFS.BuildInteractionMatrix``), while
+        unit-scale modal bases (e.g. raw ``Zernike(pupil)``) are automatically
+        scaled to a ~0.05 rad peak phase perturbation so subaperture spots stay
+        inside the linear sensing regime.
+        """
+        temp_use_noise = self.useNoise
+        self.useNoise = False
+        try:
+            if delta is None:
+                mode_scale = (
+                    float(modes.detach().abs().max().item())
+                    if modes.numel() > 0
+                    else 0.0
+                )
+                if mode_scale > 1e-4:
+                    wl_mean = float(self._wavelength.detach().mean().item())
+                    delta = wl_mean / (20.0 * 2.0 * math.pi * mode_scale)
+                else:
+                    delta = 0.01
+            delta = float(delta)
+
+            if pupil is None:
+                pupil = self.pupil.unsqueeze(0)
+
+            if single_pass and self.reference_intensity is None:
+                self.BuildReferenceIntensity(opdOffset, pupil)
+
+            n_modes = modes.shape[0]
+            i_mat_parts = []
+            for i in range(0, n_modes, batch_size):
+                modes_batch = modes[i : i + batch_size]
+                push = self.Propagator(modes_batch * delta + opdOffset, pupil)
+                if single_pass:
+                    pull = self.reference_intensity
+                    signal = (push - pull) / delta
+                else:
+                    pull = self.Propagator(-modes_batch * delta + opdOffset, pupil)
+                    signal = (push - pull) / (2.0 * delta)
+                i_mat_parts.append(signal)
+
+            self.iMat = torch.cat(i_mat_parts, dim=0)
+        finally:
+            self.useNoise = temp_use_noise
 
 
 SHWFS = ShackHartmannWFS

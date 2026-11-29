@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import AI4AO
+from AI4AO.PhaseDataset import Zernike
 from AI4AO.ShackHartmannWFS import SHWFS, ShackHartmannWFS
 
 
@@ -106,6 +107,11 @@ def test_config_f_lenslet_pixel_size_matches_sampling(device):
         frame_dimless = wfs_dimless(opd)
 
     assert torch.allclose(frame_phys, frame_dimless, atol=1e-6)
+    assert torch.allclose(
+        wfs_phys.ExtractSlopes(frame_phys),
+        wfs_dimless.ExtractSlopes(frame_dimless),
+        atol=1e-6,
+    )
     cx_p, cy_p, _ = _box_centroids(frame_phys, 10, 8)
     cx_d, cy_d, _ = _box_centroids(frame_dimless, 10, 8)
     assert torch.allclose(cx_p, cx_d, atol=1e-6)
@@ -407,6 +413,280 @@ def test_frame_gradcheck_float64(case_id, kwargs, tiny_sh_wfs_params, device):
 
     assert torch.autograd.gradcheck(
         lambda x: wfs(x * opd_scale),
+        (opd_units,),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2.1 Stateless differentiable slope helpers (ExtractSlopes, GetSlopes, Pack/Unpack)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("n_pix_per_subap", [8, 9])
+def test_slopes_flat_wavefront_zero_even_odd(n_pix_per_subap, device):
+    n_subap = 6
+    n_res = 24
+    params = {
+        "Nres": n_res,
+        "D": 1.0,
+        "Wavelength": 500e-9,
+        "nSubap": n_subap,
+        "nPixPerSubap": n_pix_per_subap,
+        "sampling": 2.0,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+    opd_flat = torch.zeros(2, n_res, n_res, device=device)
+
+    with torch.no_grad():
+        slopes = wfs.GetSlopes(opd_flat)
+        slopes_all = wfs.GetSlopes(opd_flat, valid_mask=False)
+        slopes_2d = wfs.ExtractSlopes(wfs.reference_intensity)
+
+    assert slopes.shape == (2, 2, n_subap, n_subap)
+    assert slopes_2d.shape == (2, n_subap, n_subap)
+    assert torch.allclose(slopes, torch.zeros_like(slopes), atol=1e-5)
+    assert torch.allclose(slopes_all, torch.zeros_like(slopes_all), atol=1e-5)
+    assert torch.allclose(slopes_2d, torch.zeros_like(slopes_2d), atol=1e-5)
+
+
+def test_tilt_analytical_spot_shift_and_subtract_reference(device):
+    # Exact spec.md scenario:
+    # D = 1.0 m, nSubap = 4 (d_sub = 0.25 m), Wavelength = 500e-9 m,
+    # sampling = 2.0 px / (lambda / d_sub), nPixPerSubap = 12,
+    # linear column-axis tilt OPD with PTV = 4.0 * 500e-9 m across D
+    # (1.0 lambda / d_sub -> analytical spot shift = +2.0 px in x, 0.0 px in y).
+    d_tel = 1.0
+    n_subap = 4
+    n_res = 32
+    wl = 500e-9
+    sampling = 2.0
+    n_pix_per_subap = 12
+
+    params = {
+        "Nres": n_res,
+        "D": d_tel,
+        "Wavelength": wl,
+        "nSubap": n_subap,
+        "nPixPerSubap": n_pix_per_subap,
+        "sampling": sampling,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+
+    # Linear column-axis tilt with exact peak-to-valley 4.0 * 500e-9 m across D
+    # (matching Utils.MakePupil's linspace(-D/2, D/2, Nres) grid convention).
+    x_lin = torch.linspace(-d_tel / 2.0, d_tel / 2.0, n_res, device=device)
+    opd_tilt = (4.0 * wl / d_tel * x_lin).view(1, 1, n_res).expand(2, n_res, n_res).clone()
+
+    with torch.no_grad():
+        frame = wfs(opd_tilt)
+        slopes = wfs.ExtractSlopes(frame)
+        slopes_sub = wfs.GetSlopes(opd_tilt, subtract_reference=True)
+        slopes_zero_sub = wfs.GetSlopes(
+            torch.zeros(2, n_res, n_res, device=device), subtract_reference=True
+        )
+
+    # Identify fully illuminated interior subapertures
+    sub_illum = (
+        wfs.pupil.float()
+        .view(n_subap, wfs.n_sub_px, n_subap, wfs.n_sub_px)
+        .permute(0, 2, 1, 3)
+        .mean(dim=(-2, -1))
+    )
+    interior = sub_illum == 1.0
+    assert interior.sum().item() == 4
+
+    sx_int = slopes[:, 0, interior]
+    sy_int = slopes[:, 1, interior]
+    assert torch.allclose(sx_int, torch.full_like(sx_int, 2.0), rtol=0.05)
+    assert torch.allclose(sy_int, torch.zeros_like(sy_int), atol=1e-4)
+
+    # With exact per-pixel slope and softplus wing suppression, CoG hits 2.000 px
+    opd_exact_slope = _linear_x_tilt_opd(2, n_res, d_tel, (4.0 * wl) / d_tel, device)
+    with torch.no_grad():
+        slopes_thr = wfs.GetSlopes(opd_exact_slope, threshold=5e-4, softness=100.0)
+    assert torch.allclose(
+        slopes_thr[:, 0, interior],
+        torch.full_like(sx_int, 2.0),
+        atol=1e-3,
+    )
+
+    # subtract_reference yields exact 0 on flat wavefront and matches raw on nominal zero-ref tilt
+    assert torch.allclose(slopes_zero_sub, torch.zeros_like(slopes_zero_sub), atol=1e-6)
+    assert torch.allclose(slopes_sub, slopes, atol=1e-5)
+
+
+def test_pack_unpack_slopes_roundtrip_and_gradients(tiny_sh_wfs_params, device):
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_subap=6, n_pix_per_subap=6, n_res=24, central_obstruction=0.3),
+        device,
+    )
+    n_valid = wfs.nValidSubap
+    assert 0 < n_valid < 36  # both valid and invalid subapertures present
+
+    raw_3d = torch.randn(3, 2, 6, 6, device=device, requires_grad=True)
+    packed = wfs.PackSlopes(raw_3d)
+    assert packed.shape == (3, 2 * n_valid)
+
+    unpacked = wfs.UnpackSlopes(packed)
+    assert unpacked.shape == (3, 2, 6, 6)
+
+    valid = wfs.valid_subaps
+    invalid = ~valid
+    assert torch.allclose(unpacked[:, :, valid], raw_3d[:, :, valid], atol=0.0)
+    assert torch.all(unpacked[:, :, invalid] == 0.0)
+
+    # Differentiable backward through PackSlopes -> UnpackSlopes
+    weights = torch.randn_like(unpacked)
+    (unpacked * weights).sum().backward()
+    assert raw_3d.grad is not None
+    assert torch.allclose(raw_3d.grad[:, :, valid], weights[:, :, valid], atol=1e-6)
+    assert torch.all(raw_3d.grad[:, :, invalid] == 0.0)
+
+    # Unbatched 2D slope map (2, nSubap, nSubap)
+    raw_2d = torch.randn(2, 6, 6, device=device)
+    packed_2d = wfs.PackSlopes(raw_2d)
+    assert packed_2d.shape == (2 * n_valid,)
+    unpacked_2d = wfs.UnpackSlopes(packed_2d)
+    assert unpacked_2d.shape == (2, 6, 6)
+    assert torch.allclose(unpacked_2d[:, valid], raw_2d[:, valid], atol=0.0)
+    assert torch.all(unpacked_2d[:, invalid] == 0.0)
+
+
+# ---------------------------------------------------------------------------
+# 2.2 Linear-regime BuildInteractionMatrix & full-frame reconstruction
+# ---------------------------------------------------------------------------
+
+def test_reconstruction_full_frame_zernike_and_meter_scaled(tiny_sh_wfs_params, device):
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_subap=4, n_pix_per_subap=8, n_res=16, sampling=2.0),
+        device,
+    ).eval()
+    wfs.BuildReferenceIntensity()
+
+    # Raw unit-RMS Zernike modes (tip, tilt, defocus, oblique & vertical astigmatism)
+    _, z_modes = Zernike(wfs.pupil, j=6)
+    z_modes = z_modes[1:].to(device=device)  # skip piston -> (5, 16, 16)
+
+    # Single-mode iMat must keep 3-D shape (1, Npix, Npix)
+    wfs.BuildInteractionMatrix(z_modes[:1])
+    assert wfs.iMat.shape == (1, wfs.Npix, wfs.Npix)
+
+    # Multi-mode raw Zernike reconstruction (coefficients in meters)
+    wfs.BuildReconstructionMatrix(z_modes)
+    assert wfs.iMat.shape == (5, wfs.Npix, wfs.Npix)
+
+    ref_rec = wfs.GetReconstructedOPD(wfs.reference_intensity)
+    assert torch.allclose(ref_rec, torch.zeros_like(ref_rec), atol=1e-12)
+
+    true_m = torch.tensor(
+        [[12e-9, -8e-9, 6e-9, -5e-9, 7e-9], [-9e-9, 10e-9, -4e-9, 6e-9, -3e-9]],
+        device=device,
+    )
+    opd = torch.einsum("bm,mhw->bhw", true_m, z_modes)
+    with torch.no_grad():
+        frame = wfs(opd)
+    rec_m = wfs.GetReconstructedOPD(frame)
+    assert torch.allclose(rec_m, true_m, rtol=0.05, atol=1e-9)
+
+    # Meter-scaled modes (mimicking dm(M2C.T) ~ 1e-6 m -> uses delta=0.01)
+    dm_like_modes = z_modes * 1e-6
+    wfs.BuildReconstructionMatrix(dm_like_modes)
+    assert wfs.iMat.shape == (5, wfs.Npix, wfs.Npix)
+
+    true_dm_coefs = true_m / 1e-6  # dimensionless O(0.01)
+    opd_dm = torch.einsum("bm,mhw->bhw", true_dm_coefs, dm_like_modes)
+    with torch.no_grad():
+        frame_dm = wfs(opd_dm)
+    rec_dm_coefs = wfs.GetReconstructedOPD(frame_dm)
+    assert torch.allclose(rec_dm_coefs, true_dm_coefs, rtol=0.05, atol=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# 2.3 Masked-pupil gradient safety & float64 gradcheck for ExtractSlopes / GetSlopes
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "slope_kwargs",
+    [
+        {},
+        {"threshold": 5e-4, "softness": 50.0},
+        {"window": 2.0},
+        {"threshold": 5e-4, "softness": 50.0, "window": 2.0},
+    ],
+)
+def test_slopes_masked_and_zero_pupil_finite_gradients(slope_kwargs, tiny_sh_wfs_params, device):
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(
+            n_subap=4,
+            n_pix_per_subap=6,
+            n_res=16,
+            central_obstruction=0.3,
+        ),
+        device,
+    )
+    wl = torch.tensor([500e-9, 700e-9], device=device, requires_grad=True)
+    wfs.wavelength = wl
+
+    # Annular pupil (centralObstruction=0.3) multiplied by half-plane mask
+    half_mask = torch.ones(2, 16, 16, device=device)
+    half_mask[:, :, :8] = 0.0
+    opd = (50e-9 * torch.randn(2, 16, 16, device=device)).requires_grad_()
+
+    slopes = wfs.GetSlopes(opd, pupil=half_mask, **slope_kwargs)
+    assert slopes.shape == (2, 2, 4, 4)
+    assert torch.isfinite(slopes).all()
+    # Left half of subapertures (cols 0, 1) is completely occluded -> 0.0 px
+    assert torch.all(slopes[:, :, :, :2] == 0.0)
+
+    slopes.pow(2).sum().backward()
+    assert opd.grad is not None and torch.isfinite(opd.grad).all()
+    assert wl.grad is not None and torch.isfinite(wl.grad).all()
+    assert not torch.allclose(opd.grad, torch.zeros_like(opd.grad))
+
+    # All-zero pupil edge case
+    wl_zero = torch.tensor([500e-9, 700e-9], device=device, requires_grad=True)
+    wfs.wavelength = wl_zero
+    opd_zero = (50e-9 * torch.randn(2, 16, 16, device=device)).requires_grad_()
+    zero_pupil = torch.zeros(2, 16, 16, device=device)
+
+    slopes_zero = wfs.GetSlopes(opd_zero, pupil=zero_pupil, **slope_kwargs)
+    assert torch.all(slopes_zero == 0.0)
+    slopes_zero.pow(2).sum().backward()
+    assert opd_zero.grad is not None and torch.isfinite(opd_zero.grad).all()
+    assert wl_zero.grad is not None and torch.isfinite(wl_zero.grad).all()
+
+
+@pytest.mark.parametrize(
+    "case_id,slope_kwargs",
+    [
+        ("linear_cog", {}),
+        ("softplus_threshold", {"threshold": 2e-3, "softness": 50.0}),
+        ("gaussian_window", {"window": 1.5}),
+        ("softplus_and_window", {"threshold": 2e-3, "softness": 50.0, "window": 1.5}),
+    ],
+)
+def test_slopes_gradcheck_float64(case_id, slope_kwargs, tiny_sh_wfs_params, device):
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_res=8, n_subap=2, n_pix_per_subap=4, sampling=2.0),
+        device,
+    ).double().eval()
+
+    opd_scale = 1e-7
+    opd_units = (
+        0.5 * torch.randn(1, 8, 8, device=device, dtype=torch.float64)
+    ).requires_grad_()
+
+    out = wfs.GetSlopes(opd_units * opd_scale, **slope_kwargs)
+    assert out.dtype == torch.float64
+
+    assert torch.autograd.gradcheck(
+        lambda x: wfs.GetSlopes(x * opd_scale, **slope_kwargs),
         (opd_units,),
         eps=1e-6,
         atol=1e-4,
