@@ -692,3 +692,427 @@ def test_slopes_gradcheck_float64(case_id, slope_kwargs, tiny_sh_wfs_params, dev
         atol=1e-4,
         rtol=1e-3,
     )
+
+
+# ---------------------------------------------------------------------------
+# 3.1 Learnable MLA-to-detector geometric misregistration, RoughCalibration, Save/Load
+# ---------------------------------------------------------------------------
+
+def test_misreg_properties_apply_get_save_load_and_set_frozen(
+    tiny_sh_wfs_params, tmp_path, device
+):
+    init_misreg = {
+        "rotationAngle": 7.5,
+        "shiftX": 1.25,
+        "shiftY": -0.75,
+        "anamorphosisAngle": 18.0,
+        "radialScaling": 2.5,
+        "tangentialScaling": -1.5,
+    }
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_subap=4, n_pix_per_subap=8, n_res=16),
+        device,
+        misreg=init_misreg,
+        per_subap_calibration=True,
+    )
+
+    misreg_out, wfs_dict = wfs.GetMisreg()
+    for key, val in init_misreg.items():
+        assert misreg_out[key] == pytest.approx(val, abs=1e-5)
+    assert wfs_dict["FlipLeftRight"] is False
+    assert wfs_dict["FlipTopBottom"] is False
+    assert wfs_dict["nSubapModes"] == 3
+    assert wfs_dict["per_subap_calibration"] is True
+    assert len(wfs_dict["subapAberrations"]) == 3
+
+    # pupil_centers tracks rounded (Npix//2 + shiftY, Npix//2 + shiftX)
+    expected_center = np.array(
+        [[round(wfs.Npix // 2 - 0.75), round(wfs.Npix // 2 + 1.25)]], dtype=np.int32
+    )
+    assert np.array_equal(wfs.pupil_centers, expected_center)
+
+    # Property setters (including 4-D grid_shift compatibility with DeformableMirror)
+    wfs.rotationAngle = -12.0
+    wfs.grid_shift = torch.tensor([[[[0.5]], [[-0.25]]]])
+    wfs.radialScaling = 0.03
+    wfs.tangentialScaling = -0.02
+    wfs.anamorphosisAngle = 25.0
+    wfs.flip_lr = True
+    wfs.flip_tb = False
+    wfs.subapAberrations = torch.randn(16, 3, device=device) * 40e-9
+
+    assert wfs.rotationAngle.item() == pytest.approx(-12.0, abs=1e-5)
+    assert torch.allclose(
+        wfs.grid_shift.cpu(), torch.tensor([0.5, -0.25]), atol=1e-5
+    )
+    assert wfs.radialScaling.item() == pytest.approx(0.03, abs=1e-5)
+    assert wfs.tangentialScaling.item() == pytest.approx(-0.02, abs=1e-5)
+    assert wfs.anamorphosisAngle.item() == pytest.approx(25.0, abs=1e-5)
+
+    # SaveCalibration / LoadCalibration round-trip
+    ckpt_path = tmp_path / "sh_cal.pt"
+    wfs.SaveCalibration(str(ckpt_path))
+
+    wfs_loaded = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_subap=4, n_pix_per_subap=8, n_res=16),
+        device,
+    )
+    wfs_loaded.LoadCalibration(str(ckpt_path))
+    misreg_a, cfg_a = wfs.GetMisreg()
+    misreg_b, cfg_b = wfs_loaded.GetMisreg()
+    for key in misreg_a:
+        assert misreg_b[key] == pytest.approx(misreg_a[key], abs=1e-5)
+    assert cfg_b["FlipLeftRight"] == cfg_a["FlipLeftRight"]
+    assert cfg_b["FlipTopBottom"] == cfg_a["FlipTopBottom"]
+    assert cfg_b["per_subap_calibration"] == cfg_a["per_subap_calibration"]
+    assert torch.allclose(wfs_loaded.subapAberrations, wfs.subapAberrations, atol=1e-12)
+
+    opd = 30e-9 * torch.randn(2, 16, 16, device=device)
+    with torch.no_grad():
+        assert torch.allclose(wfs.eval()(opd), wfs_loaded.eval()(opd), atol=1e-6)
+
+    # eval() / train() set_frozen preserves a manually frozen parameter
+    wfs_loaded.train()
+    wfs_loaded._rotationAngle.requires_grad_(False)
+    wfs_loaded.eval()
+    assert not any(p.requires_grad for p in wfs_loaded.parameters())
+    wfs_loaded.train()
+    assert not wfs_loaded._rotationAngle.requires_grad
+    assert wfs_loaded._grid_shift.requires_grad
+    assert wfs_loaded._subapAberrations.requires_grad
+
+
+def test_misreg_shift_offsets_reference_centroids(device):
+    # Exact spec.md:61-64: shiftX = +1.25 px, shiftY = -0.75 px on flat 0.0 m
+    # wavefront with nPixPerSubap = 10 -> interior valid reference centroids
+    # equal (+1.25, -0.75) px within atol = 0.05 px.
+    params = {
+        "Nres": 24,
+        "D": 1.0,
+        "Wavelength": 500e-9,
+        "nSubap": 4,
+        "nPixPerSubap": 10,
+        "sampling": 1.25,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(
+        params,
+        device,
+        misreg={"shiftX": 1.25, "shiftY": -0.75},
+    ).eval()
+    wfs.BuildReferenceIntensity()
+
+    with torch.no_grad():
+        ref_slopes = wfs.ExtractSlopes(wfs.reference_intensity[None])
+
+    sub_illum = (
+        wfs.pupil.float()
+        .view(4, wfs.n_sub_px, 4, wfs.n_sub_px)
+        .permute(0, 2, 1, 3)
+        .mean(dim=(-2, -1))
+    )
+    interior = (sub_illum == 1.0) & wfs.valid_subaps
+    assert interior.sum().item() == 4
+
+    sx = ref_slopes[0, 0, interior]
+    sy = ref_slopes[0, 1, interior]
+    assert torch.allclose(sx, torch.full_like(sx, 1.25), atol=0.05)
+    assert torch.allclose(sy, torch.full_like(sy, -0.75), atol=0.05)
+
+
+def test_misreg_rotation_couples_orthogonal_spot_displacements(device):
+    # Exact spec.md:66-69: rotationAngle = 5.0 deg and pure x-tilt OPD ->
+    # differential centroids (sx, sy) have atan2(sy, sx) == 5.0 deg within 0.3 deg.
+    n_subap = 4
+    n_res = 24
+    wl = 500e-9
+    d_tel = 1.0
+    sampling = 1.5
+    params = {
+        "Nres": n_res,
+        "D": d_tel,
+        "Wavelength": wl,
+        "nSubap": n_subap,
+        "nPixPerSubap": 12,
+        "sampling": sampling,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(
+        params,
+        device,
+        misreg={"rotationAngle": 5.0},
+    ).eval()
+    wfs.BuildReferenceIntensity()
+
+    # Pure +x tilt (~1.5 px shift along MLA x axis)
+    alpha = (1.5 / sampling) * (wl / (d_tel / n_subap))
+    opd_tilt = _linear_x_tilt_opd(1, n_res, d_tel, alpha, device)
+
+    with torch.no_grad():
+        diff_slopes = wfs.GetSlopes(opd_tilt, subtract_reference=True)
+
+    sub_illum = (
+        wfs.pupil.float()
+        .view(n_subap, wfs.n_sub_px, n_subap, wfs.n_sub_px)
+        .permute(0, 2, 1, 3)
+        .mean(dim=(-2, -1))
+    )
+    interior = (sub_illum == 1.0) & wfs.valid_subaps
+    assert interior.sum().item() == 4
+
+    sx = diff_slopes[0, 0, interior]
+    sy = diff_slopes[0, 1, interior]
+    angles_deg = torch.rad2deg(torch.atan2(sy, sx))
+    assert torch.allclose(angles_deg, torch.full_like(angles_deg, 5.0), atol=0.3)
+
+
+def test_rough_calibration_recovers_90deg_and_flip_lr(tiny_sh_wfs_params, device):
+    # Exact spec.md:71-74: recover rotationAngle=90.0 deg and flip_lr=True on
+    # both 3-D iMat target and asymmetric 2-D reference_intensity target.
+    base_params = tiny_sh_wfs_params(n_subap=4, n_pix_per_subap=6, n_res=16)
+
+    bench = ShackHartmannWFS(
+        dict(base_params, FlipLeftRight=True, FlipTopBottom=False),
+        device,
+        misreg={"rotationAngle": 90.0},
+    ).eval()
+    bench.BuildReferenceIntensity()
+
+    _, z_modes = Zernike(bench.pupil, j=6)
+    z_modes = z_modes[1:].to(device=device)  # (5, 16, 16)
+    bench.BuildInteractionMatrix(z_modes, single_pass=True)
+
+    # Case A: 3-D interaction matrix target
+    twin_3d = ShackHartmannWFS(base_params, device).eval()
+    result_3d = twin_3d.RoughCalibration(bench.iMat, modes=z_modes)
+    assert twin_3d.rotationAngle.item() == pytest.approx(90.0, abs=1e-5)
+    assert twin_3d.flip_lr is True
+    assert twin_3d.flip_tb is False
+    assert result_3d["loss"] < 1e-10
+
+    # Case B: 2-D reference_intensity target with asymmetric pupil/OPD landmark
+    asym_pupil = bench.pupil.float().clone()
+    asym_pupil[:6, :8] = 0.0
+    asym_pupil[:4, 10:] = 0.0
+    bench.BuildReferenceIntensity(pupil=asym_pupil)
+
+    twin_2d = ShackHartmannWFS(base_params, device).eval()
+    result_2d = twin_2d.RoughCalibration(bench.reference_intensity, pupil=asym_pupil)
+    assert twin_2d.rotationAngle.item() == pytest.approx(90.0, abs=1e-5)
+    assert twin_2d.flip_lr is True
+    assert twin_2d.flip_tb is False
+    assert result_2d["loss"] < 1e-10
+
+
+# ---------------------------------------------------------------------------
+# 3.2 Learnable local subaperture Zernike aberrations (j >= 4)
+# ---------------------------------------------------------------------------
+
+def test_subap_aberration_defocus_broadening_and_gradient_tying(device):
+    # Exact spec.md:79-87: 100 nm RMS defocus (j=4) lowers peak spot intensity
+    # strictly vs 0.0 m while ExtractSlopes raw centroids remain 0.0 px (atol=1e-5).
+    n_subap = 4
+    n_res = 24  # n_sub_px = 6
+    params = {
+        "Nres": n_res,
+        "D": 1.0,
+        "Wavelength": 500e-9,
+        "nSubap": n_subap,
+        "nPixPerSubap": 10,
+        "sampling": 2.0,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+        "nSubapModes": 3,
+    }
+    wfs = ShackHartmannWFS(params, device, per_subap_calibration=False).eval()
+
+    # Verify subap_zernike_basis unit RMS and orthogonality to piston/tip/tilt
+    basis = wfs.subap_zernike_basis
+    assert basis.shape == (3, 6, 6)
+    coords = torch.linspace(-1.0, 1.0, 6, device=device)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    for m in range(3):
+        z = basis[m]
+        assert z.mean().abs().item() < 1e-6
+        assert (z * xx).mean().abs().item() < 1e-6
+        assert (z * yy).mean().abs().item() < 1e-6
+        assert z.pow(2).mean().sqrt().item() == pytest.approx(1.0, abs=1e-5)
+
+    opd_flat = torch.zeros(1, n_res, n_res, device=device)
+    with torch.no_grad():
+        frame_0 = wfs(opd_flat)
+        slopes_0 = wfs.ExtractSlopes(frame_0)
+
+    wfs.subapAberrations = torch.tensor([100e-9, 0.0, 0.0], device=device)
+    with torch.no_grad():
+        frame_def = wfs(opd_flat)
+        slopes_def = wfs.ExtractSlopes(frame_def)
+
+    assert frame_def.max().item() < frame_0.max().item()
+    assert torch.allclose(slopes_0, torch.zeros_like(slopes_0), atol=1e-5)
+
+    # On every fully illuminated (symmetrically illuminated) subaperture, pure
+    # defocus broadens spots symmetrically with zero centroid shift (< 1e-5 px).
+    sub_illum = (
+        wfs.pupil.float()
+        .view(n_subap, wfs.n_sub_px, n_subap, wfs.n_sub_px)
+        .permute(0, 2, 1, 3)
+        .mean(dim=(-2, -1))
+    )
+    interior = sub_illum == 1.0
+    assert interior.sum().item() == 4
+    assert torch.allclose(
+        slopes_def[:, :, interior],
+        torch.zeros_like(slopes_def[:, :, interior]),
+        atol=1e-5,
+    )
+
+    # Non-uniformly weighted loss over detector subaperture regions:
+    # per_subap_calibration=False -> identical gradients across all lenslets
+    # per_subap_calibration=True  -> distinct gradients across lenslets
+    spatial_weight = torch.linspace(0.5, 2.5, wfs.Npix, device=device).view(1, 1, -1)
+    opd_probe = 25e-9 * torch.randn(1, n_res, n_res, device=device)
+
+    wfs.train()
+    wfs.per_subap_calibration = False
+    wfs.zero_grad()
+    loss_global = (wfs(opd_probe).pow(2) * spatial_weight).sum()
+    loss_global.backward()
+    grad_global = wfs._subapAberrations.grad.detach().clone()
+    assert torch.isfinite(grad_global).all()
+    assert not torch.allclose(grad_global, torch.zeros_like(grad_global))
+    assert torch.allclose(
+        grad_global, grad_global[:1].expand_as(grad_global), atol=1e-6
+    )
+
+    wfs.per_subap_calibration = True
+    wfs.zero_grad()
+    loss_local = (wfs(opd_probe).pow(2) * spatial_weight).sum()
+    loss_local.backward()
+    grad_local = wfs._subapAberrations.grad.detach().clone()
+    assert torch.isfinite(grad_local).all()
+    assert not torch.allclose(
+        grad_local, grad_local[:1].expand_as(grad_local), atol=1e-6
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3.3 Masked-pupil backward safety & float64 gradcheck for all learnable params
+# ---------------------------------------------------------------------------
+
+def test_misreg_and_subap_aberration_masked_pupil_finite_gradients(
+    tiny_sh_wfs_params, device
+):
+    misreg = {
+        "rotationAngle": 7.3,
+        "shiftX": 0.37,
+        "shiftY": -0.23,
+        "radialScaling": 2.1,
+        "tangentialScaling": -1.4,
+        "anamorphosisAngle": 13.0,
+    }
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(
+            n_subap=4,
+            n_pix_per_subap=6,
+            n_res=16,
+            central_obstruction=0.3,
+        ),
+        device,
+        misreg=misreg,
+        per_subap_calibration=True,
+    ).train()
+    wfs.subapAberrations = torch.tensor([40e-9, -20e-9, 15e-9], device=device)
+
+    half_mask = torch.ones(2, 16, 16, device=device)
+    half_mask[:, :, :8] = 0.0
+
+    param_names = [
+        "_rotationAngle",
+        "_grid_shift",
+        "_radialScaling",
+        "_tangentialScaling",
+        "_anamorphosisAngle",
+        "_subapAberrations",
+    ]
+
+    # Backward through 2-D frame forward()
+    opd_f = (50e-9 * torch.randn(2, 16, 16, device=device)).requires_grad_()
+    wfs.zero_grad()
+    frame = wfs(opd_f, pupil=half_mask)
+    assert torch.isfinite(frame).all()
+    torch.var(frame, dim=(-2, -1)).sum().backward()
+    assert opd_f.grad is not None and torch.isfinite(opd_f.grad).all()
+    for name in param_names:
+        g = getattr(wfs, name).grad
+        assert g is not None, f"{name} got no gradient through forward()"
+        assert torch.isfinite(g).all(), f"{name} got non-finite gradient through forward()"
+
+    # Backward through GetSlopes() with softplus thresholding
+    opd_s = (50e-9 * torch.randn(2, 16, 16, device=device)).requires_grad_()
+    wfs.zero_grad()
+    slopes = wfs.GetSlopes(opd_s, pupil=half_mask, threshold=5e-4, softness=50.0)
+    assert torch.isfinite(slopes).all()
+    slopes.pow(2).sum().backward()
+    assert opd_s.grad is not None and torch.isfinite(opd_s.grad).all()
+    for name in param_names:
+        g = getattr(wfs, name).grad
+        assert g is not None, f"{name} got no gradient through GetSlopes()"
+        assert torch.isfinite(g).all(), f"{name} got non-finite gradient through GetSlopes()"
+
+
+@pytest.mark.parametrize("mode", ["frame", "slopes_softplus"])
+def test_misreg_and_subap_aberration_gradcheck_float64(
+    mode, tiny_sh_wfs_params, device
+):
+    misreg = {
+        "rotationAngle": 7.3,
+        "shiftX": 0.37,
+        "shiftY": -0.23,
+        "radialScaling": 2.1,
+        "tangentialScaling": -1.4,
+        "anamorphosisAngle": 13.0,
+    }
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_res=8, n_subap=2, n_pix_per_subap=4, sampling=2.0),
+        device,
+        misreg=misreg,
+        per_subap_calibration=False,
+    ).double()
+    wfs.subapAberrations = torch.tensor([35e-9, -15e-9, 20e-9], device=device, dtype=torch.float64)
+    wfs.train()  # keep all learnable parameters requires_grad=True
+
+    opd_scale = 1e-7
+    opd_units = (
+        0.5 * torch.randn(1, 8, 8, device=device, dtype=torch.float64)
+    ).requires_grad_()
+
+    inputs = (
+        opd_units,
+        wfs._rotationAngle,
+        wfs._grid_shift,
+        wfs._radialScaling,
+        wfs._tangentialScaling,
+        wfs._anamorphosisAngle,
+        wfs._subapAberrations,
+    )
+
+    if mode == "frame":
+        fn = lambda x, *_: wfs.Propagator(x * opd_scale)
+    else:
+        fn = lambda x, *_: wfs.ExtractSlopes(
+            wfs.Propagator(x * opd_scale), threshold=2e-3, softness=50.0
+        )
+
+    out = fn(*inputs)
+    assert out.dtype == torch.float64
+
+    assert torch.autograd.gradcheck(
+        fn,
+        inputs,
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )

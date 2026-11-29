@@ -2,11 +2,82 @@ import math
 
 import numpy as np
 import torch  # type: ignore[import]
+import torch.nn as nn  # type: ignore[import]
 import torch.nn.functional as F  # type: ignore[import]
 from torch.fft import fft2, fftshift, ifftshift  # type: ignore[import]
 
 from .TorchPropagator import WFS
 from .Utils import CenterCrop, MakePupil
+from .paths import ensure_parent
+
+
+def _noll_to_nm(j):
+    """Return Zernike radial order ``n`` and signed azimuthal order ``m`` for Noll index ``j >= 1``."""
+    n = int((-1.0 + math.sqrt(8 * (j - 1) + 1)) / 2.0)
+    p = j - (n * (n + 1)) // 2
+    k = n % 2
+    m = ((p + k) // 2) * 2 - k
+    if m != 0 and (j % 2 != 0):
+        m = -m
+    return n, m
+
+
+def _zernike_radial(n, m_abs, r):
+    """Evaluate radial Zernike polynomial ``R_n^{|m|}(r)``."""
+    R = torch.zeros_like(r)
+    for s in range((n - m_abs) // 2 + 1):
+        coeff = (
+            ((-1) ** s)
+            * math.factorial(n - s)
+            / (
+                math.factorial(s)
+                * math.factorial((n + m_abs) // 2 - s)
+                * math.factorial((n - m_abs) // 2 - s)
+            )
+        )
+        R = R + coeff * r.pow(n - 2 * s)
+    return R
+
+
+def _build_subap_zernike_basis(n_sub_px, n_modes, device):
+    """Build local subaperture Zernike basis ``(n_modes, n_sub_px, n_sub_px)``
+    for Noll indices ``j = 4, ..., 3 + n_modes`` (excluding piston/tip/tilt),
+    projected orthogonal to ``(1, x, y)`` and normalized to unit RMS."""
+    if n_modes == 0:
+        return torch.zeros((0, n_sub_px, n_sub_px), device=device, dtype=torch.float32)
+
+    coords = torch.linspace(-1.0, 1.0, n_sub_px, dtype=torch.float64)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    r = torch.sqrt(xx.pow(2) + yy.pow(2))
+    r_max = float(r.max().item())
+    r_norm = r / r_max if r_max > 0.0 else r
+    theta = torch.atan2(yy, xx)
+    xx_norm2 = float(xx.pow(2).sum().item())
+
+    modes = []
+    for k in range(n_modes):
+        j = 4 + k
+        n, m = _noll_to_nm(j)
+        R = _zernike_radial(n, abs(m), r_norm)
+        if m > 0:
+            z = R * torch.cos(m * theta)
+        elif m < 0:
+            z = R * torch.sin(abs(m) * theta)
+        else:
+            z = R
+
+        # Project out piston (1) and linear tip/tilt (xx, yy) on the square patch.
+        z = z - z.mean()
+        if xx_norm2 > 0.0:
+            z = z - ((z * xx).sum() / xx_norm2) * xx
+            z = z - ((z * yy).sum() / xx_norm2) * yy
+
+        rms = z.pow(2).mean().sqrt()
+        if float(rms.item()) > 1e-12:
+            z = z / rms
+        modes.append(z)
+
+    return torch.stack(modes, dim=0).to(device=device, dtype=torch.float32)
 
 
 class ShackHartmannWFS(WFS):
@@ -42,7 +113,7 @@ class ShackHartmannWFS(WFS):
     torch.Size([2, 24, 24])
     """
 
-    def __init__(self, ParamsDict, device):
+    def __init__(self, ParamsDict, device, misreg=None, per_subap_calibration=False):
         """
         Parameters
         ----------
@@ -55,10 +126,23 @@ class ShackHartmannWFS(WFS):
             or both ``f_lenslet`` (m) and ``pixelSize`` (m). Optional keys:
             ``centralObstruction`` (default ``0.0``), ``Npix`` (default
             ``nSubap * nPixPerSubap``), ``spotCrosstalk`` (default ``False``),
-            ``lightThreshold`` (default ``0.5``), and ``validSubaps`` (boolean
-            mask of shape ``(nSubap, nSubap)``).
+            ``lightThreshold`` (default ``0.5``), ``validSubaps`` (boolean
+            mask of shape ``(nSubap, nSubap)``), ``centroidThreshold``
+            (default ``None``), ``centroidSoftness`` (default ``50.0``),
+            ``centroidWindow`` (default ``None``), ``FlipLeftRight`` (default
+            ``False``), ``FlipTopBottom`` (default ``False``), and
+            ``nSubapModes`` (default ``3``: defocus and astigmatisms).
         device : str or torch.device
             Device on which module buffers and parameters live.
+        misreg : dict, optional
+            Initial MLA-to-detector geometric misregistration dict with keys
+            ``rotationAngle`` (deg), ``shiftX`` (detector px), ``shiftY``
+            (detector px), ``anamorphosisAngle`` (deg), ``radialScaling`` (%),
+            and ``tangentialScaling`` (%).
+        per_subap_calibration : bool, default False
+            When ``False``, subaperture Zernike aberrations are tied globally
+            across all lenslets via a differentiable mean; when ``True``, each
+            lenslet's aberrations vary independently.
         """
         n_res = int(ParamsDict["Nres"])
         d_tel = float(ParamsDict["D"])
@@ -136,6 +220,12 @@ class ShackHartmannWFS(WFS):
                     f"centroidWindow must be positive, got {centroid_window}"
                 )
 
+        n_subap_modes = int(ParamsDict.get("nSubapModes", 3))
+        if n_subap_modes < 0:
+            raise ValueError(
+                f"nSubapModes must be non-negative, got {n_subap_modes}"
+            )
+
         # Pass a minimal safe base dict to WFS.__init__ (avoiding unused large
         # Nres * sampling mask grids and missing 'sampling' keys).
         base_params = dict(ParamsDict)
@@ -160,6 +250,10 @@ class ShackHartmannWFS(WFS):
         self.centroidThreshold = centroid_threshold
         self.centroidSoftness = centroid_softness
         self.centroidWindow = centroid_window
+        self.nSubapModes = n_subap_modes
+        self._flip_lr = bool(ParamsDict.get("FlipLeftRight", False))
+        self._flip_tb = bool(ParamsDict.get("FlipTopBottom", False))
+        self._per_subap_calibration = bool(per_subap_calibration)
 
         self.n_sub_px = math.ceil(self.Nres / self.nSubap)
         self.N_eff = self.nSubap * self.n_sub_px
@@ -169,12 +263,56 @@ class ShackHartmannWFS(WFS):
         )
         self.extract_crop_base = self.N_mla
 
+        # Unit-scaled learnable MLA-to-detector geometric misregistration
+        # parameters (mirroring DeformableMirror's O(1) parameterization).
+        self._rotationAngle = nn.Parameter(
+            torch.zeros(1, device=self.device, dtype=torch.float32)
+        )
+        self._grid_shift = nn.Parameter(
+            torch.zeros(2, device=self.device, dtype=torch.float32)
+        )
+        self._radialScaling = nn.Parameter(
+            torch.zeros(1, device=self.device, dtype=torch.float32)
+        )
+        self._tangentialScaling = nn.Parameter(
+            torch.zeros(1, device=self.device, dtype=torch.float32)
+        )
+        self._anamorphosisAngle = nn.Parameter(
+            torch.zeros(1, device=self.device, dtype=torch.float32)
+        )
+
+        # Learnable local subaperture Zernike aberrations (Noll j >= 4), scaled
+        # by 1e-7 (100 nm per unit raw value).
+        self._subapAberrations = nn.Parameter(
+            torch.zeros(
+                self.nSubap * self.nSubap,
+                self.nSubapModes,
+                device=self.device,
+                dtype=torch.float32,
+            )
+        )
+        subap_basis = _build_subap_zernike_basis(
+            self.n_sub_px, self.nSubapModes, self.device
+        )
+        self.register_buffer("subap_zernike_basis", subap_basis, persistent=False)
+
         # Derived subaperture pixel-center coordinates in [-(P-1)/2, +(P-1)/2].
         box_coords = (
             torch.arange(self.nPixPerSubap, device=self.device, dtype=torch.float32)
             - (self.nPixPerSubap - 1) / 2.0
         )
         self.register_buffer("_subap_box_coords", box_coords, persistent=False)
+
+        # Detector pixel coordinates centered on the nominal MLA array center
+        # (consistent with CenterCrop(Npix, N_mla) for any parity).
+        center_det = (self.Npix // 2 - self.N_mla // 2) + (self.N_mla - 1) / 2.0
+        det_1d = (
+            torch.arange(self.Npix, device=self.device, dtype=torch.float32)
+            - center_det
+        )
+        det_y, det_x = torch.meshgrid(det_1d, det_1d, indexing="ij")
+        self.register_buffer("_det_x", det_x, persistent=False)
+        self.register_buffer("_det_y", det_y, persistent=False)
 
         # Valid subaperture boolean mask (nSubap, nSubap).
         valid_subaps_cfg = ParamsDict.get("validSubaps", None)
@@ -190,6 +328,9 @@ class ShackHartmannWFS(WFS):
         else:
             valid_subaps = self._compute_valid_subaps()
         self.register_buffer("valid_subaps", valid_subaps)
+
+        if misreg is not None:
+            self.ApplyMisreg(misreg)
 
         self.BuildMask()
         self.initialized = True
@@ -296,8 +437,350 @@ class ShackHartmannWFS(WFS):
         return illum >= self.lightThreshold
 
     def BuildMask(self):
-        """No-op focal mask hook required by the ``WFS`` interface."""
-        return None
+        """Update detector-plane spot-array center metadata from current shift."""
+        shift_xy = self.grid_shift.detach().cpu().reshape(2)
+        cy = int(round(self.Npix // 2 + float(shift_xy[1].item())))
+        cx = int(round(self.Npix // 2 + float(shift_xy[0].item())))
+        self.pupil_centers = np.array([[cy, cx]], dtype=np.int32)
+
+    def _RebuildAfterSet(self):
+        """Refresh mask metadata and reference intensity after a geometry or
+        aberration setter (mirroring ``DeformableMirror._RebuildAfterSet``)."""
+        if not getattr(self, "initialized", False):
+            return
+        if self.training:
+            self.BuildMask()
+            self.BuildReferenceIntensity()
+        else:
+            with torch.no_grad():
+                self.BuildMask()
+                self.BuildReferenceIntensity()
+
+    # ------------------------------------------------------------------
+    # Learnable MLA-to-detector misregistration & subaperture aberrations
+    # ------------------------------------------------------------------
+
+    @property
+    def rotationAngle(self):
+        """MLA-to-detector rotation angle in degrees."""
+        return self._rotationAngle * 180.0
+
+    @rotationAngle.setter
+    def rotationAngle(self, value):
+        with torch.no_grad():
+            t = torch.as_tensor(
+                value,
+                device=self._rotationAngle.device,
+                dtype=self._rotationAngle.dtype,
+            ).reshape(1)
+            self._rotationAngle.copy_(t / 180.0)
+        self._RebuildAfterSet()
+
+    @property
+    def grid_shift(self):
+        """MLA-to-detector shift ``(shiftX, shiftY)`` in detector pixels along ``(col, row)``."""
+        return self._grid_shift * 5.0
+
+    @grid_shift.setter
+    def grid_shift(self, value):
+        with torch.no_grad():
+            t = torch.as_tensor(
+                value,
+                device=self._grid_shift.device,
+                dtype=self._grid_shift.dtype,
+            )
+            if t.numel() != 2:
+                raise ValueError(
+                    f"grid_shift must have exactly 2 elements (shiftX, shiftY), got shape {tuple(t.shape)}"
+                )
+            self._grid_shift.copy_(t.reshape(2) / 5.0)
+        self._RebuildAfterSet()
+
+    @property
+    def radialScaling(self):
+        """Fractional radial scaling (``0.01`` corresponds to ``1%``)."""
+        return self._radialScaling / 10.0
+
+    @radialScaling.setter
+    def radialScaling(self, value):
+        with torch.no_grad():
+            t = torch.as_tensor(
+                value,
+                device=self._radialScaling.device,
+                dtype=self._radialScaling.dtype,
+            ).reshape(1)
+            self._radialScaling.copy_(t * 10.0)
+        self._RebuildAfterSet()
+
+    @property
+    def tangentialScaling(self):
+        """Fractional tangential scaling (``0.01`` corresponds to ``1%``)."""
+        return self._tangentialScaling / 10.0
+
+    @tangentialScaling.setter
+    def tangentialScaling(self, value):
+        with torch.no_grad():
+            t = torch.as_tensor(
+                value,
+                device=self._tangentialScaling.device,
+                dtype=self._tangentialScaling.dtype,
+            ).reshape(1)
+            self._tangentialScaling.copy_(t * 10.0)
+        self._RebuildAfterSet()
+
+    @property
+    def anamorphosisAngle(self):
+        """Anamorphosis principal axis angle in degrees."""
+        return self._anamorphosisAngle * 180.0
+
+    @anamorphosisAngle.setter
+    def anamorphosisAngle(self, value):
+        with torch.no_grad():
+            t = torch.as_tensor(
+                value,
+                device=self._anamorphosisAngle.device,
+                dtype=self._anamorphosisAngle.dtype,
+            ).reshape(1)
+            self._anamorphosisAngle.copy_(t / 180.0)
+        self._RebuildAfterSet()
+
+    @property
+    def flip_lr(self):
+        """Whether to mirror the MLA spot array horizontally (left-right)."""
+        return self._flip_lr
+
+    @flip_lr.setter
+    def flip_lr(self, value):
+        self._flip_lr = bool(value)
+        self._RebuildAfterSet()
+
+    @property
+    def flip_tb(self):
+        """Whether to mirror the MLA spot array vertically (top-bottom)."""
+        return self._flip_tb
+
+    @flip_tb.setter
+    def flip_tb(self, value):
+        self._flip_tb = bool(value)
+        self._RebuildAfterSet()
+
+    @property
+    def per_subap_calibration(self):
+        """Whether local subaperture aberrations vary independently per lenslet."""
+        return self._per_subap_calibration
+
+    @per_subap_calibration.setter
+    def per_subap_calibration(self, value):
+        self._per_subap_calibration = bool(value)
+        self._RebuildAfterSet()
+
+    @property
+    def subapAberrations(self):
+        """Local subaperture Zernike aberration amplitudes in meters, shape
+        ``(nSubap * nSubap, nSubapModes)``."""
+        return self._subapAberrations * 1e-7
+
+    @subapAberrations.setter
+    def subapAberrations(self, value):
+        n_total = self.nSubap * self.nSubap
+        with torch.no_grad():
+            t = torch.as_tensor(
+                value,
+                device=self._subapAberrations.device,
+                dtype=self._subapAberrations.dtype,
+            )
+            if t.dim() == 3 and t.shape == (self.nSubap, self.nSubap, self.nSubapModes):
+                t = t.reshape(n_total, self.nSubapModes)
+            else:
+                t = torch.broadcast_to(t, (n_total, self.nSubapModes)).clone()
+            self._subapAberrations.copy_(t / 1e-7)
+        self._RebuildAfterSet()
+
+    def ApplyMisreg(self, misreg):
+        """Apply an MLA-to-detector misregistration dictionary.
+
+        Expected keys (all optional, defaulting to ``0.0``): ``rotationAngle``
+        (deg), ``shiftX`` (detector px), ``shiftY`` (detector px),
+        ``anamorphosisAngle`` (deg), ``radialScaling`` (%), and
+        ``tangentialScaling`` (%).
+        """
+        device = self._rotationAngle.device
+        dtype = self._rotationAngle.dtype
+        with torch.no_grad():
+            rot = float(misreg.get("rotationAngle", 0.0))
+            sx = float(misreg.get("shiftX", 0.0))
+            sy = float(misreg.get("shiftY", 0.0))
+            anam = float(misreg.get("anamorphosisAngle", 0.0))
+            rad_pct = float(misreg.get("radialScaling", 0.0))
+            tan_pct = float(misreg.get("tangentialScaling", 0.0))
+
+            self._rotationAngle.copy_(torch.tensor([rot / 180.0], device=device, dtype=dtype))
+            self._grid_shift.copy_(torch.tensor([sx / 5.0, sy / 5.0], device=device, dtype=dtype))
+            self._anamorphosisAngle.copy_(torch.tensor([anam / 180.0], device=device, dtype=dtype))
+            self._radialScaling.copy_(torch.tensor([(rad_pct / 100.0) * 10.0], device=device, dtype=dtype))
+            self._tangentialScaling.copy_(torch.tensor([(tan_pct / 100.0) * 10.0], device=device, dtype=dtype))
+        self._RebuildAfterSet()
+
+    def GetMisreg(self):
+        """Return ``(misreg, wfs_dict)`` describing current MLA-to-detector
+        misregistration and subaperture aberration configuration."""
+        shift_xy = self.grid_shift.detach().cpu().reshape(2).tolist()
+        misreg = {
+            "rotationAngle": float(self.rotationAngle.detach().cpu().item()),
+            "shiftX": float(shift_xy[0]),
+            "shiftY": float(shift_xy[1]),
+            "anamorphosisAngle": float(self.anamorphosisAngle.detach().cpu().item()),
+            "radialScaling": float(self.radialScaling.detach().cpu().item() * 100.0),
+            "tangentialScaling": float(self.tangentialScaling.detach().cpu().item() * 100.0),
+        }
+        wfs_dict = {
+            "FlipLeftRight": bool(self._flip_lr),
+            "FlipTopBottom": bool(self._flip_tb),
+            "nSubapModes": int(self.nSubapModes),
+            "per_subap_calibration": bool(self._per_subap_calibration),
+            "subapAberrations": (
+                self.subapAberrations.detach().mean(dim=0).cpu().tolist()
+                if self.nSubapModes > 0
+                else []
+            ),
+        }
+        return misreg, wfs_dict
+
+    def RoughCalibration(self, target, modes=None, opdOffset=0, pupil=None):
+        """Discrete 90-degree rotation and flip search against a bench target.
+
+        Searches the canonical 8-element dihedral symmetry group (rotations
+        ``{0, 90, 180, 270}`` deg combined with ``flip_lr in {False, True}``,
+        keeping ``flip_tb=False`` to avoid 2-to-1 reflection degeneracies)
+        under ``torch.no_grad()`` and updates ``rotationAngle``, ``flip_lr``,
+        and ``flip_tb`` in-place.
+
+        Parameters
+        ----------
+        target : torch.Tensor
+            Target 2-D reference frame ``(Npix, Npix)`` when ``modes is None``,
+            or 3-D bench interaction matrix ``(Nmodes, Npix, Npix)`` when
+            ``modes`` is provided.
+        modes : torch.Tensor, optional
+            Modal OPD basis ``(Nmodes, Nres, Nres)`` used to simulate a 3-D
+            interaction matrix for comparison against ``target``.
+        opdOffset : float or torch.Tensor, default 0
+            Static OPD offset forwarded to ``BuildReferenceIntensity`` /
+            ``BuildInteractionMatrix``.
+        pupil : torch.Tensor, optional
+            Optional pupil amplitude mask.
+
+        Returns
+        -------
+        dict
+            Summary of the best discrete configuration found:
+            ``{"rotationAngle", "flip_lr", "flip_tb", "loss"}``.
+        """
+        device = self._current_device()
+        dtype = self._default_float_dtype()
+        target_t = target.to(device=device, dtype=dtype)
+
+        if modes is not None:
+            k = min(5, modes.shape[0], target_t.shape[0])
+            modes_sub = modes[:k].to(device=device, dtype=dtype)
+            target_cmp = target_t[:k]
+        else:
+            target_cmp = target_t.squeeze()
+
+        best_loss = float("inf")
+        best_cfg = (0.0, False, False)
+
+        # Canonical 8-element D_4 group (flip_tb=False first) prevents
+        # floating-point ties between identical matrices such as
+        # F(lr=True, tb=False) @ R(90) and F(lr=False, tb=True) @ R(270).
+        candidates = [
+            (rot, flip_lr, False)
+            for flip_lr in (False, True)
+            for rot in (0.0, 90.0, 180.0, 270.0)
+        ]
+
+        was_init = self.initialized
+        self.initialized = False
+        try:
+            with torch.no_grad():
+                for rot, flip_lr, flip_tb in candidates:
+                    self._rotationAngle.copy_(
+                        torch.tensor([rot / 180.0], device=device, dtype=self._rotationAngle.dtype)
+                    )
+                    self._flip_lr = flip_lr
+                    self._flip_tb = flip_tb
+                    self.BuildMask()
+                    self.BuildReferenceIntensity(opdOffset=opdOffset, pupil=pupil)
+
+                    if modes is not None:
+                        self.BuildInteractionMatrix(
+                            modes_sub,
+                            pupil=pupil,
+                            opdOffset=opdOffset,
+                            single_pass=True,
+                        )
+                        pred = self.iMat.to(dtype=dtype)
+                    else:
+                        pred = self.reference_intensity.to(dtype=dtype)
+
+                    loss_val = float(F.mse_loss(pred, target_cmp).item())
+                    if loss_val < best_loss:
+                        best_loss = loss_val
+                        best_cfg = (rot, flip_lr, flip_tb)
+        finally:
+            self.initialized = was_init
+
+        best_rot, best_flip_lr, best_flip_tb = best_cfg
+        with torch.no_grad():
+            self._rotationAngle.copy_(
+                torch.tensor([best_rot / 180.0], device=device, dtype=self._rotationAngle.dtype)
+            )
+            self._flip_lr = best_flip_lr
+            self._flip_tb = best_flip_tb
+            self.BuildMask()
+            self.BuildReferenceIntensity(opdOffset=opdOffset, pupil=pupil)
+
+        return {
+            "rotationAngle": best_rot,
+            "flip_lr": best_flip_lr,
+            "flip_tb": best_flip_tb,
+            "loss": best_loss,
+        }
+
+    def SaveCalibration(self, file_path):
+        """Save calibrated state dict, misregistration metadata, and config."""
+        ensure_parent(file_path)
+        misreg, wfs_dict = self.GetMisreg()
+        torch.save(
+            {
+                "model": self.state_dict(),
+                "config": wfs_dict,
+                "misreg": misreg,
+                "per_subap_calibration": self._per_subap_calibration,
+            },
+            file_path,
+        )
+
+    def LoadCalibration(self, file_path):
+        """Load a calibration checkpoint saved by :meth:`SaveCalibration`."""
+        device = self._current_device()
+        checkpoint = torch.load(file_path, map_location=device)
+        config = checkpoint.get("config", {})
+        self._flip_lr = bool(config.get("FlipLeftRight", self._flip_lr))
+        self._flip_tb = bool(config.get("FlipTopBottom", self._flip_tb))
+        self._per_subap_calibration = bool(
+            checkpoint.get(
+                "per_subap_calibration",
+                config.get("per_subap_calibration", self._per_subap_calibration),
+            )
+        )
+        self.load_state_dict(checkpoint["model"])
+        with torch.no_grad():
+            if "misreg" in checkpoint:
+                self.ApplyMisreg(checkpoint["misreg"])
+            else:
+                self.BuildMask()
+                self.BuildReferenceIntensity()
 
     def BuildReferenceIntensity(self, opdOffset=0, pupil=None):
         """Build the noiseless flat-wavefront reference frame ``(Npix, Npix)``."""
@@ -447,15 +930,65 @@ class ShackHartmannWFS(WFS):
 
         return CenterCrop(canvas, self.N_mla)
 
-    def _fit_to_detector(self, I_mla):
-        """Symmetrically pad or center-crop ``I_mla`` from ``N_mla`` to ``Npix``."""
-        if self.Npix == self.N_mla:
-            return I_mla
-        if self.Npix < self.N_mla:
-            return CenterCrop(I_mla, self.Npix)
-        pad_before = self.Npix // 2 - self.N_mla // 2
-        pad_after = self.Npix - self.N_mla - pad_before
-        return F.pad(I_mla, (pad_before, pad_after, pad_before, pad_after))
+    def _warp_mla_to_detector(self, I_mla):
+        """Differentiably warp the ``(B, Nwave, N_mla, N_mla)`` MLA spot array
+        onto the ``(B, Nwave, Npix, Npix)`` detector frame using the analytical
+        inverse of ``p_det = F * R(theta_rot) * M(theta_anam, m_rad, m_tan) * p_mla + s``."""
+        B = I_mla.shape[0]
+        device = I_mla.device
+        dtype = I_mla.dtype
+
+        theta_rot = (
+            self.rotationAngle.to(device=device, dtype=dtype).squeeze()
+            * (math.pi / 180.0)
+        )
+        theta_anam = (
+            self.anamorphosisAngle.to(device=device, dtype=dtype).squeeze()
+            * (math.pi / 180.0)
+        )
+        m_rad = 1.0 + self.radialScaling.to(device=device, dtype=dtype).squeeze()
+        m_tan = 1.0 + self.tangentialScaling.to(device=device, dtype=dtype).squeeze()
+        shift = self.grid_shift.to(device=device, dtype=dtype).reshape(2)
+
+        fx = -1.0 if self._flip_lr else 1.0
+        fy = -1.0 if self._flip_tb else 1.0
+
+        dx = self._det_x.to(device=device, dtype=dtype) - shift[0]
+        dy = self._det_y.to(device=device, dtype=dtype) - shift[1]
+
+        qx = fx * dx
+        qy = fy * dy
+
+        c_r = torch.cos(theta_rot)
+        s_r = torch.sin(theta_rot)
+        rx = c_r * qx + s_r * qy
+        ry = -s_r * qx + c_r * qy
+
+        inv_rad = 1.0 / m_rad
+        inv_tan = 1.0 / m_tan
+        c_a = torch.cos(theta_anam)
+        s_a = torch.sin(theta_anam)
+        m11 = inv_rad * c_a * c_a + inv_tan * s_a * s_a
+        m12 = (inv_tan - inv_rad) * s_a * c_a
+        m22 = inv_rad * s_a * s_a + inv_tan * c_a * c_a
+
+        x_mla = m11 * rx + m12 * ry
+        y_mla = m12 * rx + m22 * ry
+
+        u_norm = (2.0 / float(self.N_mla)) * x_mla
+        v_norm = (2.0 / float(self.N_mla)) * y_mla
+        grid = (
+            torch.stack([u_norm, v_norm], dim=-1)
+            .unsqueeze(0)
+            .expand(B, -1, -1, -1)
+        )
+        return F.grid_sample(
+            I_mla,
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
+        )
 
     def Propagator(self, opd, pupil=None, collapse_wvl=True):
         """
@@ -510,6 +1043,8 @@ class ShackHartmannWFS(WFS):
             work_dtype = torch.promote_types(work_dtype, pupil_in.dtype)
         if self.pupil.is_floating_point():
             work_dtype = torch.promote_types(work_dtype, self.pupil.dtype)
+        work_dtype = torch.promote_types(work_dtype, self._rotationAngle.dtype)
+        work_dtype = torch.promote_types(work_dtype, self._subapAberrations.dtype)
 
         opd = opd.to(dtype=work_dtype)
         wl = self._wavelength.to(dtype=work_dtype)
@@ -526,19 +1061,55 @@ class ShackHartmannWFS(WFS):
         opd_eff = self._resample_to_subap_grid(opd)
         amp_eff = self._resample_to_subap_grid(amp)
 
-        # Form complex pupil field in float32->complex64 or float64->complex128.
-        phase = wavenumber * opd_eff  # (B, Nwave, N_eff, N_eff)
-        u_pupil = torch.complex(amp_eff * torch.cos(phase), amp_eff * torch.sin(phase))
-        B = u_pupil.shape[0]
-
-        # Split into (B, Nwave, nSubap, nSubap, n_sub_px, n_sub_px).
-        u_sub = (
-            u_pupil.view(
-                B, Nwave, self.nSubap, self.n_sub_px, self.nSubap, self.n_sub_px
+        # Split into (B, C, nSubap, nSubap, n_sub_px, n_sub_px) subapertures.
+        opd_sub = (
+            opd_eff.view(
+                opd_eff.shape[0],
+                opd_eff.shape[1],
+                self.nSubap,
+                self.n_sub_px,
+                self.nSubap,
+                self.n_sub_px,
             )
             .permute(0, 1, 2, 4, 3, 5)
-            .contiguous()
         )
+        amp_sub = (
+            amp_eff.view(
+                amp_eff.shape[0],
+                amp_eff.shape[1],
+                self.nSubap,
+                self.n_sub_px,
+                self.nSubap,
+                self.n_sub_px,
+            )
+            .permute(0, 1, 2, 4, 3, 5)
+        )
+
+        # Add local subaperture Zernike aberrations (j >= 4) in meters of OPD.
+        if self.nSubapModes > 0:
+            raw_aberr = self._subapAberrations.to(device=opd.device, dtype=work_dtype)
+            if self._per_subap_calibration:
+                eff_aberr = raw_aberr * 1e-7
+            else:
+                eff_aberr = (
+                    raw_aberr.mean(dim=0, keepdim=True)
+                    .expand(self.nSubap * self.nSubap, -1)
+                    * 1e-7
+                )
+            basis = self.subap_zernike_basis.to(device=opd.device, dtype=work_dtype)
+            subap_opd = torch.einsum("sm,mhw->shw", eff_aberr, basis).reshape(
+                1, 1, self.nSubap, self.nSubap, self.n_sub_px, self.n_sub_px
+            )
+            total_opd_sub = opd_sub + subap_opd
+        else:
+            total_opd_sub = opd_sub
+
+        # Form complex subaperture field in float32->complex64 or float64->complex128.
+        phase_sub = wavenumber.view(1, Nwave, 1, 1, 1, 1) * total_opd_sub
+        u_sub = torch.complex(
+            amp_sub * torch.cos(phase_sub), amp_sub * torch.sin(phase_sub)
+        ).contiguous()
+        B = u_sub.shape[0]
 
         # Per-wavelength detector sampling (px / (lambda / d_sub)) and FFT grid.
         lambda_c = 0.5 * (wl.min() + wl.max())
@@ -582,7 +1153,7 @@ class ShackHartmannWFS(WFS):
         spots = self._ResampleSubapSpots(I_fft, scale_wl, M)
 
         I_mla = self._assemble_mla_plane(spots)
-        I_det = self._fit_to_detector(I_mla)
+        I_det = self._warp_mla_to_detector(I_mla)
 
         if collapse_wvl:
             frame = I_det.sum(dim=1)  # (B, Npix, Npix)
