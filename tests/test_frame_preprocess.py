@@ -98,3 +98,50 @@ def test_substract_reference_flag_changes_behavior(tiny_wfs_params, device):
     out_nosub = fp_nosub.ProcessFrame(frames, add_pupil_noise=False)
 
     assert not torch.allclose(out_sub, out_nosub)
+
+
+def test_frame_preprocess_shack_hartmann_extract_crop_base_and_regression(
+    tiny_sh_wfs_params, tiny_wfs_params, tiny_zernike_wfs_params, device
+):
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.ShackHartmannWFS import ShackHartmannWFS
+    from AI4AO.ZernikeWFS import ZernikeWFS
+
+    # Shack-Hartmann: N_mla = nSubap * nPixPerSubap = 24 != Nres = 16
+    sh_params = tiny_sh_wfs_params(
+        n_subap=4,
+        n_pix_per_subap=6,
+        n_res=16,
+        Npix=32,
+        Extract_pupils_pad=2,
+        Bin_factor=2,
+    )
+    sh_wfs = ShackHartmannWFS(sh_params, device).eval()
+    fp_sh = FramePreprocess(sh_params, sh_wfs, device)
+    assert fp_sh.Ncrop == 4 * 6 + 2 * 2
+    assert fp_sh.Nout == (4 * 6 + 2 * 2) // 2
+
+    fp_sh.ProcessReference(sh_wfs.reference_intensity)
+    opd = 30e-9 * torch.randn(3, 16, 16, device=device)
+    with torch.no_grad():
+        frames = sh_wfs(opd)
+        processed = fp_sh.ProcessFrame(frames, add_pupil_noise=False)
+    assert processed.shape == (3, 1, fp_sh.Nout, fp_sh.Nout)
+    assert torch.isfinite(processed).all()
+
+    # PyramidWFS, ZernikeWFS, and _StubWFS must remain unchanged (Ncrop = Nres + pad)
+    pyr_params = tiny_wfs_params()
+    pyr_wfs = PyramidWFS(pyr_params, device).eval()
+    fp_pyr = FramePreprocess(pyr_params, pyr_wfs, device)
+    assert not hasattr(pyr_wfs, "extract_crop_base")
+    assert fp_pyr.Ncrop == pyr_params["Nres"] + pyr_params["Extract_pupils_pad"] * pyr_params["Bin_factor"]
+
+    zwfs_params = tiny_zernike_wfs_params()
+    zwfs = ZernikeWFS(zwfs_params, device).eval()
+    fp_z = FramePreprocess(zwfs_params, zwfs, device)
+    assert not hasattr(zwfs, "extract_crop_base")
+    assert fp_z.Ncrop == zwfs_params["Nres"] + zwfs_params["Extract_pupils_pad"] * zwfs_params["Bin_factor"]
+
+    stub = _StubWFS([(10, 10)])
+    fp_stub = FramePreprocess(pyr_params, stub, device)
+    assert fp_stub.Ncrop == pyr_params["Nres"] + pyr_params["Extract_pupils_pad"] * pyr_params["Bin_factor"]

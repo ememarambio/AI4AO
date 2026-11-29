@@ -1116,3 +1116,257 @@ def test_misreg_and_subap_aberration_gradcheck_float64(
         atol=1e-4,
         rtol=1e-3,
     )
+
+
+# ---------------------------------------------------------------------------
+# 4.1 Pipeline integration: FramePreprocess, Trainer, Physics_loss, GDReconstructor
+# ---------------------------------------------------------------------------
+
+def test_trainer_and_preprocess_closed_loop_cnn_and_evaluate(
+    tiny_sh_wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
+):
+    import torch.nn as nn
+
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.FramePreprocess import FramePreprocess
+    from AI4AO.LossFunctions import LogResidualVarianceLoss, Physics_loss
+    from AI4AO.PhaseDataset import PhaseDataset
+    from AI4AO.Trainer import Stage, Trainer, TrainingRun
+
+    wfs_params = tiny_sh_wfs_params(
+        n_subap=4,
+        n_pix_per_subap=6,
+        n_res=16,
+        sampling=2.0,
+        Extract_pupils_pad=0,
+        Bin_factor=1,
+    )
+    wfs = ShackHartmannWFS(wfs_params, device).eval()
+    dm = DeformableMirror(wfs_params, tiny_dm_params, device).eval()
+    dataset = PhaseDataset(
+        wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
+    )
+
+    fp = FramePreprocess(wfs_params, wfs, device)
+    wfs.BuildReferenceIntensity()
+    fp.ProcessReference(wfs.reference_intensity)
+    assert fp.Ncrop == 24
+    assert fp.Nout == 24
+
+    M2C = dm.MakeZernikeM2C()  # (totalAct, Nmodes)
+    n_modes = M2C.shape[1]
+
+    class _TinySHCNN(nn.Module):
+        def __init__(self, n_out, n_modes):
+            super().__init__()
+            self.conv = nn.Sequential(
+                nn.Conv2d(1, 4, kernel_size=3, padding=1),
+                nn.ReLU(),
+                nn.AdaptiveAvgPool2d((4, 4)),
+            )
+            self.head = nn.Linear(4 * 4 * 4, n_modes)
+
+        def forward(self, x):
+            return self.head(self.conv(x).flatten(start_dim=1))
+
+    cnn = _TinySHCNN(fp.Nout, n_modes).to(device)
+    loss_fn = (
+        LogResidualVarianceLoss(dataset.pupil, dataset.wavelength)
+        + 0.1 * Physics_loss(wfs)
+    )
+    optimizer = torch.optim.Adam(cnn.parameters(), lr=1e-2)
+
+    trainer = Trainer(
+        wfs=wfs,
+        framePreprocessor=fp,
+        dm=dm,
+        M2C=M2C,
+        phaseReconstructor=cnn,
+        dataset=dataset,
+        loss=loss_fn,
+        optimizer=optimizer,
+    )
+
+    # Check preprocessed frame shape & closed-loop backward gradients on all CNN weights
+    draw = trainer.draw_step(closed_loop_iterations=2)
+    assert draw.frames0.shape == (tiny_atmos_params["Nphases"], 1, fp.Nout, fp.Nout)
+
+    optimizer.zero_grad()
+    cl_loss, _ = trainer.closed_loop_loss(cnn, loss_fn, draw, delay=1)
+    assert torch.isfinite(cl_loss)
+    cl_loss.backward()
+    for name, p in cnn.named_parameters():
+        assert p.grad is not None, f"CNN param {name} got no gradient"
+        assert torch.isfinite(p.grad).all(), f"CNN param {name} got non-finite grad"
+        assert not torch.allclose(p.grad, torch.zeros_like(p.grad)), f"CNN param {name} got zero grad"
+
+    # Full train_many + evaluate_many alongside "linear" reference
+    init_head = cnn.head.weight.detach().clone()
+    run = TrainingRun(name="sh_cnn", model=cnn, loss=loss_fn, optimizer=optimizer)
+    report = trainer.train_many([run], [Stage(frames=2, closed_loop_iterations=1)], delay=1, seed=0)
+    assert torch.isfinite(report.runs["sh_cnn"].loss[0]).all()
+    assert not torch.allclose(cnn.head.weight, init_head)
+
+    eval_report = trainer.evaluate_many(
+        {"sh_cnn": cnn},
+        seeds=[0],
+        n_steps=4,
+        dataset=dataset,
+        references=("linear",),
+        psf_sampling=2,
+        psf_fov=10,
+    )
+    assert np.isfinite(eval_report.nm_rms["sh_cnn"][0])
+    assert np.isfinite(eval_report.nm_rms["linear"][0])
+
+
+def test_gd_reconstructor_with_shack_hartmann_wfs(
+    tiny_sh_wfs_params, tiny_dm_params, device
+):
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.GDReconstructor import GDReconstructor
+
+    wfs_params = tiny_sh_wfs_params(n_subap=4, n_pix_per_subap=8, n_res=16, sampling=2.0)
+    wfs = ShackHartmannWFS(wfs_params, device).eval()
+    dm = DeformableMirror(wfs_params, tiny_dm_params, device).eval()
+
+    M2C = dm.MakeZernikeM2C()[:, :5]  # low-order tip/tilt/defocus/astigmatism
+    mode_scale = torch.full((5,), 1e-2, device=device)
+
+    c_true = torch.tensor([[0.15, -0.10, 0.08, -0.06, 0.07]], device=device)
+    with torch.no_grad():
+        opd_true = dm.GetDMShape(c_true @ M2C.T)
+        target_frame = wfs(opd_true)
+        zero_frame = wfs(torch.zeros_like(opd_true))
+        init_rel_err = (
+            (zero_frame - target_frame).pow(2).sum() / target_frame.pow(2).sum()
+        ).item()
+
+    gd = GDReconstructor(wfs, dm, M2C, mode_scale=mode_scale, n_iter=60, lr=15.0)
+    c_est = gd(target_frame)
+
+    assert c_est.shape == c_true.shape
+    assert torch.isfinite(c_est).all()
+    assert gd.loss[0].item() < 0.1 * init_rel_err
+    assert torch.allclose(c_est, c_true, atol=0.05)
+
+
+# ---------------------------------------------------------------------------
+# 4.2 Out-of-the-box TwinCalibrator bench calibration (no TwinCalibrator/DM edits)
+# ---------------------------------------------------------------------------
+
+def test_twin_calibrator_bench_calibration_shack_hartmann(
+    tiny_sh_wfs_params, tiny_dm_params, tmp_path, device
+):
+    import matplotlib.pyplot as plt
+
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.TwinCalibrator import TwinCalibrator
+
+    wfs_params = tiny_sh_wfs_params(
+        n_subap=4, n_pix_per_subap=8, n_res=16, sampling=2.0
+    )
+
+    # Synthetic misregistered bench: MLA rotation + shift + subap defocus,
+    # plus DM with 90-deg mounting rotation + small fine shift/rotation offset.
+    bench_wfs = ShackHartmannWFS(
+        wfs_params,
+        device,
+        misreg={"rotationAngle": 3.0, "shiftX": 0.45, "shiftY": -0.35},
+    ).eval()
+    bench_wfs.subapAberrations = torch.tensor([60e-9, 0.0, 0.0], device=device)
+    bench_wfs.BuildReferenceIntensity()
+    bench_ref = bench_wfs.reference_intensity.detach().clone()
+
+    bench_dm_misreg = {
+        "rotationAngle": 92.5,
+        "shiftX": 0.02,
+        "shiftY": -0.015,
+        "anamorphosisAngle": 0.0,
+        "radialScaling": 0.0,
+        "tangentialScaling": 0.0,
+    }
+    bench_dm = DeformableMirror(
+        wfs_params, tiny_dm_params, device, misreg=bench_dm_misreg
+    ).eval()
+    M2C = bench_dm.MakeZernikeM2C()  # (totalAct, Nmodes=8)
+    n_modes = M2C.shape[1]
+
+    with torch.no_grad():
+        bench_modes = bench_dm(M2C.T)
+        bench_wfs.BuildInteractionMatrix(bench_modes)
+        bench_iMat = bench_wfs.iMat.detach().clone()
+    assert bench_iMat.shape == (n_modes, bench_wfs.Npix, bench_wfs.Npix)
+
+    # Uncalibrated digital twin starting at nominal zero misregistration
+    twin_wfs = ShackHartmannWFS(wfs_params, device).eval()
+    twin_dm = DeformableMirror(wfs_params, tiny_dm_params, device).eval()
+    calibrator = TwinCalibrator(twin_wfs, twin_dm, device)
+
+    # 1) fit_pupil_to_reference strictly reduces reference-frame loss
+    twin_wfs.BuildReferenceIntensity()
+    init_ref_loss = ((bench_ref - twin_wfs.reference_intensity).abs() ** 2).sum().item()
+    final_ref_loss = calibrator.fit_pupil_to_reference(
+        bench_ref,
+        twin_wfs.parameters(),
+        lr=2e-2,
+        n_iter=35,
+        live_plot=False,
+    )
+    assert np.isfinite(final_ref_loss)
+    assert final_ref_loss < init_ref_loss
+
+    # 2) rough_calibrate_dm recovers the 90-degree DM mounting orientation
+    calibrator.rough_calibrate_dm(bench_iMat, M2C)
+    assert twin_dm.rotationAngle.item() == pytest.approx(90.0, abs=1e-3)
+    assert twin_dm.flip_lr is False
+    assert twin_dm.flip_tb is False
+
+    # 3) fit_dm_and_offsets strictly reduces the 3-D iMat fitting loss
+    mode_index = torch.arange(0, min(5, n_modes), device=device)
+    with torch.no_grad():
+        twin_wfs.BuildMask()
+        twin_modes_init = twin_dm(M2C[:, mode_index].T)
+        twin_wfs.BuildInteractionMatrix(twin_modes_init)
+        init_imat_loss = ((bench_iMat[mode_index] - twin_wfs.iMat) ** 2).sum().item()
+
+    final_imat_loss, orig_pos, trans_pos = calibrator.fit_dm_and_offsets(
+        bench_iMat,
+        M2C,
+        mode_index,
+        n_iter=20,
+        lr_dm=2e-2,
+        lr_wfs=5e-3,
+        fit_static_offsets=False,
+        batch_size=10,
+        live_plot=False,
+    )
+    assert np.isfinite(final_imat_loss)
+    assert final_imat_loss < init_imat_loss
+    assert orig_pos.shape == trans_pos.shape
+
+    # 4) rebuild_reconstruction_matrix & crosstalk_diagnostic
+    calibrator.rebuild_reconstruction_matrix(M2C)
+    cov = calibrator.crosstalk_diagnostic(bench_iMat)
+    plt.close("all")
+    assert cov.shape == (n_modes, n_modes)
+    assert torch.isfinite(cov).all()
+
+    # 5) calibrator.save() / calibrator.load() round-trip
+    calibrator.save("SHBench", data_dir=str(tmp_path))
+    fresh_wfs = ShackHartmannWFS(wfs_params, device)
+    fresh_dm = DeformableMirror(wfs_params, tiny_dm_params, device)
+    fresh_cal = TwinCalibrator(fresh_wfs, fresh_dm, device)
+    fresh_cal.load("SHBench", data_dir=str(tmp_path))
+
+    wfs_misreg_orig, _ = twin_wfs.GetMisreg()
+    wfs_misreg_loaded, _ = fresh_wfs.GetMisreg()
+    for key in wfs_misreg_orig:
+        assert wfs_misreg_loaded[key] == pytest.approx(wfs_misreg_orig[key], abs=1e-4)
+    assert torch.allclose(fresh_wfs.subapAberrations, twin_wfs.subapAberrations, atol=1e-12)
+
+    dm_misreg_orig, _ = twin_dm.GetMisreg()
+    dm_misreg_loaded, _ = fresh_dm.GetMisreg()
+    assert dm_misreg_loaded["rotationAngle"] == pytest.approx(
+        dm_misreg_orig["rotationAngle"], abs=1e-3
+    )

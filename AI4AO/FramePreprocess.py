@@ -45,7 +45,8 @@ class FramePreprocess:
         self.Pupil_size_noise = wfsParams["Pupil_size_noise"]
         self.wfs = wfs
 
-        self.Ncrop = self.Nres + self.Extract_pupils_pad
+        base_crop = getattr(wfs, "extract_crop_base", self.Nres)
+        self.Ncrop = base_crop + self.Extract_pupils_pad
         self.Nout = self.Ncrop // self.bin_factor
         self.crop_center_offset = self.Ncrop // 2 - (self.Ncrop - 1) / 2
 
