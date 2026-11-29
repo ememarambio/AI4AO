@@ -80,6 +80,45 @@ def tiny_zernike_wfs_params(tiny_wfs_params):
 
 
 @pytest.fixture
+def tiny_sh_wfs_params():
+    """Shack-Hartmann WFSParams factory, shrunk for fast tests."""
+    def _make(
+        n_subap=4,
+        n_pix_per_subap=6,
+        n_res=16,
+        sampling=2.0,
+        spot_crosstalk=False,
+        wavelength=635e-9,
+        central_obstruction=0.0,
+        use_noise=False,
+        **overrides,
+    ):
+        params = {
+            "Nres": n_res,
+            "D": 1.0,
+            "Wavelength": wavelength,
+            "nSubap": n_subap,
+            "nPixPerSubap": n_pix_per_subap,
+            "sampling": sampling,
+            "spotCrosstalk": spot_crosstalk,
+            "centralObstruction": central_obstruction,
+            "lightThreshold": 0.5,
+            "useNoise": use_noise,
+            "Nphotons": [5.0, 5.0],
+            "RON": [1.0, 1.0],
+            # FramePreprocess keys
+            "Substract_Reference": True,
+            "Bin_factor": 1,
+            "Center_noise": 0.0,
+            "Extract_pupils_pad": 0,
+            "Pupil_size_noise": 0.0,
+        }
+        params.update(overrides)
+        return params
+    return _make
+
+
+@pytest.fixture
 def tiny_atmos_params():
     return {
         "L0": [25.0, 25.0],
@@ -130,6 +169,12 @@ def pyramid_wfs(tiny_wfs_params, device):
 def zernike_wfs(tiny_zernike_wfs_params, device):
     from AI4AO.ZernikeWFS import ZernikeWFS
     return ZernikeWFS(tiny_zernike_wfs_params(mask_type="Zernike", use_mtf=False), device)
+
+
+@pytest.fixture
+def sh_wfs(tiny_sh_wfs_params, device):
+    from AI4AO.ShackHartmannWFS import ShackHartmannWFS
+    return ShackHartmannWFS(tiny_sh_wfs_params(), device)
 
 
 @pytest.fixture

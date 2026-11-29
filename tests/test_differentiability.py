@@ -6,6 +6,7 @@ import torch.nn as nn
 
 from AI4AO.FramePreprocess import FramePreprocess
 from AI4AO.LossFunctions import RMSELoss
+from AI4AO.ShackHartmannWFS import ShackHartmannWFS
 from AI4AO.ZernikeWFS import ZernikeWFS
 
 
@@ -36,6 +37,43 @@ def test_gradient_flows_through_zernike_wfs(zernike_wfs, device):
     assert opd.grad is not None
     assert torch.isfinite(opd.grad).all()
     assert not torch.allclose(opd.grad, torch.zeros_like(opd.grad))
+
+
+def test_gradient_flows_through_shack_hartmann_wfs_frame(tiny_sh_wfs_params, device):
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_subap=3, n_pix_per_subap=4, n_res=10, central_obstruction=0.3),
+        device,
+    )
+    wavelength = torch.tensor([500e-9, 750e-9], device=device, requires_grad=True)
+    wfs.wavelength = wavelength
+
+    half_mask = torch.ones(2, wfs.Nres, wfs.Nres, device=device)
+    half_mask[:, :, : wfs.Nres // 2] = 0.0
+    opd = (50e-9 * torch.randn(2, wfs.Nres, wfs.Nres, device=device)).requires_grad_()
+
+    frame = wfs(opd, pupil=half_mask)
+    assert frame.shape == (2, wfs.Npix, wfs.Npix)
+    torch.var(frame, dim=(-2, -1)).sum().backward()
+
+    assert opd.grad is not None
+    assert torch.isfinite(opd.grad).all()
+    assert not torch.allclose(opd.grad, torch.zeros_like(opd.grad))
+    assert wavelength.grad is not None
+    assert torch.isfinite(wavelength.grad).all()
+
+    # Double-precision autograd gradcheck on the 2D frame propagator
+    wfs_f64 = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_subap=2, n_pix_per_subap=4, n_res=8, spot_crosstalk=True),
+        device,
+    ).double().eval()
+    opd_units = (0.5 * torch.randn(1, 8, 8, device=device, dtype=torch.float64)).requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda x: wfs_f64(x * 1e-7),
+        (opd_units,),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
 
 
 def test_gradient_flows_through_opd_to_phase_conversion(pyramid_wfs, device):
