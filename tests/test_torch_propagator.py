@@ -688,3 +688,89 @@ def test_load_state_dict_rebuilds_masks_and_reference(tiny_wfs_params, tiny_zern
     if target.reference_intensity is not None:            # a camera rebuilds it on its next use
         torch.testing.assert_close(target.reference_intensity * scale, source.reference_intensity * scale)
         assert not target.reference_intensity.requires_grad   # eval: rebuilt without a graph
+
+
+# ---------------------------------------------------------------------------
+# Double precision (.double()) propagation & gradcheck (Task 1.1)
+# ---------------------------------------------------------------------------
+
+def test_wfs_double_precision_propagates_dtypes_and_preserves_state_dict(
+    tiny_wfs_params, tiny_zernike_wfs_params, device
+):
+    """Calling .double() on WFS and subclasses propagates float64/complex128
+    end-to-end without changing state_dict keys or default float32 outputs."""
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.ZernikeWFS import ZernikeWFS
+
+    opd_f32 = 1e-7 * torch.randn(2, 12, 12, device=device, dtype=torch.float32)
+    opd_f64 = opd_f32.double()
+
+    sensors = [
+        ("base", lambda: WFS(tiny_wfs_params(), device, keep_fields=True)),
+        ("pyramid_unmod", lambda: PyramidWFS(tiny_wfs_params(modulation=0.0), device, keep_fields=True)),
+        ("pyramid_mod", lambda: PyramidWFS(tiny_wfs_params(modulation=2.0), device, keep_fields=True)),
+        ("zernike_fft", lambda: ZernikeWFS(tiny_zernike_wfs_params(use_mtf=False), device, keep_fields=True)),
+        ("zernike_mtf", lambda: ZernikeWFS(tiny_zernike_wfs_params(use_mtf=True), device, keep_fields=True)),
+        ("focal_mft", lambda: FocalPlaneWFS(tiny_wfs_params(), device, sampling=3.0, fov=8.0, propagation="mft", keep_fields=True)),
+        ("focal_fft", lambda: FocalPlaneWFS(tiny_wfs_params(), device, sampling=3.0, fov=8.0, propagation="fft", keep_fields=True)),
+    ]
+
+    for name, make_sensor in sensors:
+        s32_a = make_sensor().eval()
+        s32_b = make_sensor().eval()
+        keys_before = list(s32_a.state_dict().keys())
+
+        with torch.no_grad():
+            f32_a = s32_a(opd_f32)
+            f32_b = s32_b(opd_f32)
+        assert f32_a.dtype == torch.float32, name
+        assert torch.equal(f32_a, f32_b), f"{name} not deterministic in float32"
+
+        s64 = s32_a.double()
+        assert list(s64.state_dict().keys()) == keys_before, name
+        assert s64.wavelength.dtype == torch.float64, name
+        assert s64.wavenumber.dtype == torch.float64, name
+
+        with torch.no_grad():
+            f64 = s64(opd_f64)
+        assert f64.dtype == torch.float64, name
+        assert s64.u_P0.dtype == torch.complex128, name
+        assert s64.u_F1.dtype == torch.complex128, name
+        if s64.u_P2 is not None:
+            assert s64.u_P2.dtype == torch.complex128, name
+        if s64.reference_intensity is not None:
+            assert s64.reference_intensity.dtype == torch.float64, name
+        torch.testing.assert_close(f64, f32_a.double(), rtol=1e-4, atol=1e-6)
+
+        # Updating wavelength on a double sensor preserves float64
+        s64.wavelength = 700e-9
+        assert s64.wavelength.dtype == torch.float64, name
+        assert s64.wavenumber.dtype == torch.float64, name
+
+
+@pytest.mark.parametrize("kind", ["wfs", "pyramid_unmod", "pyramid_mod"])
+def test_wfs_double_precision_gradcheck(tiny_wfs_params, device, kind):
+    """Double-precision torch.autograd.gradcheck on WFS and PyramidWFS (useNoise=False)."""
+    from AI4AO.PyramidWFS import PyramidWFS
+
+    params = dict(tiny_wfs_params(modulation=2.0 if kind == "pyramid_mod" else 0.0), Nres=8, sampling=2.0, useNoise=False)
+    if kind == "wfs":
+        wfs = WFS(params, device).double().eval()
+        # Add a non-trivial phase mask so base WFS output depends on OPD
+        rng_mask = torch.randn(wfs.Npix, wfs.Npix, device=device, dtype=torch.float64)
+        wfs.SetMask(phaseMask=rng_mask)
+    else:
+        wfs = PyramidWFS(params, device).double().eval()
+
+    opd = (1e-7 * torch.randn(1, wfs.Nres, wfs.Nres, device=device, dtype=torch.float64)).requires_grad_(True)
+    weights = torch.randn(1, wfs.Npix, wfs.Npix, device=device, dtype=torch.float64)
+
+    # Express input in microns (1e-6 m) so gradcheck's eps=1e-6 perturbs phase by ~1e-5 rad
+    opd_um = (opd.detach() * 1e6).requires_grad_(True)
+
+    def fn(x_um):
+        frame = wfs(x_um * 1e-6)
+        return (frame * weights).sum()
+
+    assert torch.autograd.gradcheck(fn, (opd_um,), eps=1e-6, atol=1e-4, rtol=1e-3)

@@ -100,7 +100,7 @@ class ZernikeWFS(WFS):
         coords = torch.stack([-self.x_mask, -self.y_mask], dim=0)
         phaseMask = torch.einsum('ck,kwh->cwh', self.positions, coords).unsqueeze(0)  # (1, Nmask, H, W)
 
-        frame_center = torch.ones(self.number_of_masks, 2, device=self.device) * self.Npix / 2
+        frame_center = torch.ones(self.number_of_masks, 2, device=self.device, dtype=self._real_dtype) * self.Npix / 2
         pupil_center = frame_center + self.positions / 2 / torch.pi * self.Npix
         self.pupil_centers = torch.round(pupil_center).to(dtype=torch.int).cpu().numpy()
 
@@ -133,12 +133,12 @@ class ZernikeWFS(WFS):
         tilt ramps.
         """
         ratio = self.ChromaticRatio().view(-1, 1, 1, 1)  # (Nwavelength, 1, 1, 1), exactly 1 for one wavelength
-        depth = torch.ones(1, self.number_of_masks, 1, 1, device=self.device, dtype=torch.float32)
+        depth = torch.ones(1, self.number_of_masks, 1, 1, device=self.device, dtype=self._real_dtype)
         depth = depth * (self.depths.view(1, self.number_of_masks, 1, 1) * ratio)  # (Nwavelength, Nmask, 1, 1)
         amp = torch.exp(1j * depth) - 1
-        profile = MakePupil(self.hops["A"].n_out, self.device)
+        profile = MakePupil(self.hops["A"].n_out, self.device, dtype=self._real_dtype)
 
-        frame_center = torch.ones((self.number_of_masks, 2), device=self.device, dtype=torch.float32) * self.Npix // 2
+        frame_center = torch.ones((self.number_of_masks, 2), device=self.device, dtype=self._real_dtype) * self.Npix // 2
         pupil_center = (frame_center + self.positions / 2 / np.pi * self.Npix)
         self.pupil_centers = np.round(pupil_center.detach().cpu().numpy()).astype(np.int32)
         # (row, col) offset of each pupil image from the frame centre, unrounded

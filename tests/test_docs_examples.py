@@ -37,6 +37,7 @@ DOCTEST_MODULES = [
     "AI4AO.ZernikeWFS",
     "AI4AO.FramePreprocess",
     "AI4AO.DeformableMirror",
+    "AI4AO.Temporal",
     "AI4AO.PSFDataset",
     "AI4AO.Trainer",
     "AI4AO.GDReconstructor",

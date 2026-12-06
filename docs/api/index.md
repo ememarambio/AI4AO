@@ -30,6 +30,7 @@ FramePreprocess
 :caption: Correction and PSFs
 
 DeformableMirror
+Temporal
 PSFDataset
 ```
 

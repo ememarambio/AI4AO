@@ -277,3 +277,56 @@ def test_learned_mask_loop_with_the_reference_runs_several_steps(tiny_wfs_params
 def test_eval_reference_has_no_graph(pyramid_wfs):
     pyramid_wfs.eval()
     assert not pyramid_wfs.reference_intensity.requires_grad
+
+
+def test_masked_annular_half_occluded_pupil_finite_gradients_and_gradcheck(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    """Double-precision DM -> PyramidWFS chain on an annular (centralObstruction=0.3)
+    + half-occluded pupil yields finite gradients everywhere and passes gradcheck."""
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.PyramidWFS import PyramidWFS
+
+    wfs_params = dict(tiny_wfs_params(modulation=1.0), Nres=8, sampling=2.0, centralObstruction=0.3, useNoise=False)
+    dm_params = dict(tiny_dm_params, Nactuator=5)
+
+    wfs = PyramidWFS(wfs_params, device).double().train()
+    dm = DeformableMirror(wfs_params, dm_params, device).double().train()
+
+    # Annular + half-occluded pupil mask
+    half_pupil = wfs.pupil.clone()
+    half_pupil[:, wfs.Nres // 2:] = False
+    assert half_pupil.any() and not half_pupil.all()
+
+    total_act = int(dm.totalAct.item())
+    coefs = (0.01 * torch.randn(1, total_act, device=device, dtype=torch.float64)).requires_grad_(True)
+    weights = torch.randn(1, wfs.Npix, wfs.Npix, device=device, dtype=torch.float64)
+
+    opd = dm(coefs)
+    opd.retain_grad()
+    frame = wfs(opd, pupil=half_pupil.unsqueeze(0))
+    assert frame.dtype == torch.float64
+    ((frame * weights).sum()).backward()
+
+    assert coefs.grad is not None and torch.isfinite(coefs.grad).all()
+    assert opd.grad is not None and torch.isfinite(opd.grad).all()
+    for name, p in dm.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"DM {name} non-finite grad"
+    for name, p in wfs.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"WFS {name} non-finite grad"
+
+    # Double-precision gradcheck through DM -> PyramidWFS on the masked pupil
+    wfs.eval()
+    dm.train()
+    c0 = (0.01 * torch.randn(1, total_act, device=device, dtype=torch.float64)).requires_grad_(True)
+    rot0 = dm._rotationAngle.detach().clone().requires_grad_(True)
+    mech0 = dm._mechCoupling.detach().clone().requires_grad_(True)
+
+    def fn(c, rot, mech):
+        dm._parameters["_rotationAngle"] = rot
+        dm._parameters["_mechCoupling"] = mech
+        frame_out = wfs(dm(c), pupil=half_pupil.unsqueeze(0))
+        return (frame_out * weights).sum()
+
+    assert torch.autograd.gradcheck(fn, (c0, rot0, mech0), eps=1e-6, atol=1e-4, rtol=1e-3)

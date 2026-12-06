@@ -32,6 +32,11 @@ def PoissonNoise(x):
 # P0 entrance pupil -> hop A -> F1 focal plane -> hop B -> P2 pupil plane -> hop C -> F3 focal plane.
 PLANES = ("P0", "F1", "P2", "F3")
 _HOP_INTO = {"F1": "A", "P2": "B", "F3": "C"}
+_COMPLEX_DTYPES = {
+    torch.float32: torch.complex64,
+    torch.float64: torch.complex128,
+    torch.float16: torch.complex32,
+}
 
 
 @dataclass
@@ -303,19 +308,7 @@ class WFS(nn.Module):
         self._kernel_cache = OrderedDict()  # MFT kernels by grid, see _HopKernel
         self.companions = []  # the scene besides the star (AddCompanions); not instrument state
 
-        # x = torch.linspace(
-        #     -self.Nres / 2, self.Nres / 2, self.Nres, dtype=torch.float32
-        # ).to(device)
-        # [self.x, self.y] = torch.meshgrid(x, x)
-
-        x_mask = torch.linspace(
-            -self.Npix / 2, self.Npix / 2 - 1, self.Npix, dtype=torch.float32
-        ).to(device)
-        [self.x_mask, self.y_mask] = torch.meshgrid(x_mask, x_mask, indexing="ij")
-
-        self.rho_mask = torch.sqrt(self.x_mask**2 + self.y_mask**2)
-        self.abs_x_mask = torch.abs(self.x_mask)
-        self.abs_y_mask = torch.abs(self.y_mask)
+        self._BuildMaskGrid()
 
         self.MakePupil()
         # The base defaults; subclasses call their own ConfigureOptics once the
@@ -323,6 +316,83 @@ class WFS(nn.Module):
         WFS.ConfigureOptics(self)
         # load_state_dict copies only the parameters: rebuild what derives from them
         self.register_load_state_dict_post_hook(_rebuild_after_load)
+
+    @property
+    def _real_dtype(self):
+        wl = getattr(self, "_wavelength", None)
+        return wl.dtype if wl is not None else torch.float32
+
+    @property
+    def _complex_dtype(self):
+        return _COMPLEX_DTYPES.get(self._real_dtype, torch.complex64)
+
+    def _BuildMaskGrid(self):
+        x_mask = torch.linspace(
+            -self.Npix / 2, self.Npix / 2 - 1, self.Npix, dtype=self._real_dtype, device=self.device
+        )
+        [self.x_mask, self.y_mask] = torch.meshgrid(x_mask, x_mask, indexing="ij")
+        self.rho_mask = torch.sqrt(self.x_mask**2 + self.y_mask**2)
+        self.abs_x_mask = torch.abs(self.x_mask)
+        self.abs_y_mask = torch.abs(self.y_mask)
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        if hasattr(self, "_wavelength") and torch.is_tensor(self._wavelength):
+            self._wavelength = fn(self._wavelength)
+            self.device = self._wavelength.device
+            self.wavenumber = 2 * torch.pi / self._wavelength.reshape(1, -1, 1, 1)
+
+        def _convert(t):
+            if not torch.is_tensor(t):
+                return t
+            if t.is_complex():
+                return t.to(device=self.device, dtype=self._complex_dtype)
+            return fn(t)
+
+        if hasattr(self, "pupil") and torch.is_tensor(self.pupil):
+            self.pupil = _convert(self.pupil)
+            self.pupil_logical = torch.where(self.pupil.reshape(self.Nres * self.Nres) > 0)
+        if hasattr(self, "x_mask") and torch.is_tensor(self.x_mask):
+            self._BuildMaskGrid()
+        if hasattr(self, "plane_masks"):
+            for plane, masks in self.plane_masks.items():
+                if masks is not None:
+                    self.plane_masks[plane] = {k: _convert(v) for k, v in masks.items()}
+        if hasattr(self, "focal_mask") and self.focal_mask is not None:
+            self.focal_mask = {
+                "profile": _convert(self.focal_mask["profile"]),
+                "amp": _convert(self.focal_mask["amp"]),
+            }
+        if hasattr(self, "image_shifts") and torch.is_tensor(self.image_shifts):
+            self.image_shifts = _convert(self.image_shifts)
+        for hop in getattr(self, "hops", {}).values():
+            hop.kernel = None
+            hop.norm = None
+            hop.flux_scale = None
+        if hasattr(self, "_kernel_cache"):
+            self._kernel_cache.clear()
+        if hasattr(self, "phaseMask") and torch.is_tensor(self.phaseMask):
+            self.phaseMask = _convert(self.phaseMask)
+        if hasattr(self, "transmisionMask") and torch.is_tensor(self.transmisionMask):
+            self.transmisionMask = _convert(self.transmisionMask)
+        if hasattr(self, "mask") and torch.is_tensor(self.mask):
+            if (self.phaseMask is not None or self.transmisionMask is not None) and self.hops.get("A") is not None and self.hops["A"].method == "fft":
+                self.SetMask(phaseMask=self.phaseMask, transmisionMask=self.transmisionMask)
+            else:
+                self.mask = _convert(self.mask)
+        if hasattr(self, "iMat") and torch.is_tensor(self.iMat):
+            self.iMat = _convert(self.iMat)
+        if hasattr(self, "reconstructionMatrix") and torch.is_tensor(self.reconstructionMatrix):
+            self.reconstructionMatrix = _convert(self.reconstructionMatrix)
+        if getattr(self, "initialized", False):
+            self.RebuildMaskAndReference()
+        elif hasattr(self, "reference_intensity") and torch.is_tensor(self.reference_intensity):
+            if self.training:
+                self.BuildReferenceIntensity()
+            else:
+                with torch.no_grad():
+                    self.BuildReferenceIntensity()
+        return self
 
     def CheckPupilGrid(self, npix):
         """Raise unless Nres and Npix = Nres * sampling are both even integers.
@@ -411,6 +481,7 @@ class WFS(nn.Module):
             central_obstruction=self.central_obstruction,
             shift_x=self.pupil_shift_x, shift_y=self.pupil_shift_y,
             upscale=self.pupil_upscale,
+            dtype=self._real_dtype,
         )
         self.pupil_logical = torch.where(self.pupil.reshape(self.Nres * self.Nres) > 0)
 
@@ -460,7 +531,7 @@ class WFS(nn.Module):
         cache = not wl.requires_grad
         if cache:
             key = (direction, n_pupil, hop.n_out, float(hop.sampling), hop.center, hop.reference,
-                   tuple(wl.tolist()))
+                   tuple(wl.tolist()), self._real_dtype)
             if key in self._kernel_cache:
                 self._kernel_cache.move_to_end(key)
                 return self._kernel_cache[key]
@@ -468,10 +539,10 @@ class WFS(nn.Module):
         ratio = self._Ratio(hop.reference)  # lambda_ref / lambda, (Nwavelength, 1, 1, 1)
         geometric = hop.center == "geometric"
         center = (hop.n_out - 1) / 2 if geometric else hop.n_out // 2
-        u = (torch.arange(hop.n_out, device=self.device, dtype=torch.float32) - center) / hop.sampling
+        u = (torch.arange(hop.n_out, device=self.device, dtype=self._real_dtype) - center) / hop.sampling
         # The FFT convention (fftshift of the pupil) puts the pupil origin at (n + 1) // 2.
         pupil_center = n_pupil / 2 if geometric else (n_pupil + 1) // 2
-        x = (torch.arange(n_pupil, device=self.device, dtype=torch.float32) - pupil_center) / self.Nres
+        x = (torch.arange(n_pupil, device=self.device, dtype=self._real_dtype) - pupil_center) / self.Nres
         if direction == "forward":
             kernel = torch.exp(-1j * 2 * torch.pi * (torch.outer(x, u) * ratio))  # (Nwavelength, 1, n_pupil, n_out)
             norm = 1 / self.Nres**2
@@ -558,10 +629,11 @@ class WFS(nn.Module):
         """Exact Fourier shift of each channel of a (..., Nmask, H, W) field by
         self.image_shifts (Nmask, 2): out[p] = u[p - shift]."""
         H, W = u.shape[-2:]
-        fy = torch.fft.fftfreq(H, device=u.device).view(1, -1, 1)
-        fx = torch.fft.fftfreq(W, device=u.device).view(1, 1, -1)
-        rows = self.image_shifts[:, 0].view(-1, 1, 1)
-        cols = self.image_shifts[:, 1].view(-1, 1, 1)
+        real_dtype = u.real.dtype
+        fy = torch.fft.fftfreq(H, device=u.device, dtype=real_dtype).view(1, -1, 1)
+        fx = torch.fft.fftfreq(W, device=u.device, dtype=real_dtype).view(1, 1, -1)
+        rows = self.image_shifts[:, 0].to(dtype=real_dtype).view(-1, 1, 1)
+        cols = self.image_shifts[:, 1].to(dtype=real_dtype).view(-1, 1, 1)
         ramp = torch.exp(-2j * torch.pi * (fy * rows + fx * cols))  # (Nmask, H, W)
         return ifft2(fft2(u) * ramp)
 
@@ -689,7 +761,8 @@ class WFS(nn.Module):
             pupil = pupil.unsqueeze(1)
 
         phase = self.wavenumber * opd
-        uin = (self.pupil.unsqueeze(0) * pupil * torch.exp(1j * phase) / torch.sqrt(self.pupil.sum()))
+        pupil_norm = torch.sqrt(self.pupil.sum().to(dtype=phase.dtype))
+        uin = (self.pupil.unsqueeze(0) * pupil * torch.exp(1j * phase) / pupil_norm)
         uin = uin.unsqueeze(-3)  # (Nphases, Nwavelength, 1, Nres, Nres)
         self._KeepField("P0", uin)
         uin = self._ApplyPlaneMask("P0", uin)
@@ -1001,15 +1074,15 @@ class WFS(nn.Module):
         radians and X (columns), Y (rows) the pupil coordinates in meters from
         the pupil centre: it lands at +column for theta = 0. The tilt is an
         OPD, so its position is fixed in angle at every wavelength."""
-        dev, Nw = self.device, self.wavelength.numel()
-        c = (torch.arange(self.Nres, device=dev, dtype=torch.float32) - (self.Nres - 1) / 2) * (self.D / self.Nres)
+        dev, Nw, dtype = self.device, self.wavelength.numel(), self._real_dtype
+        c = (torch.arange(self.Nres, device=dev, dtype=dtype) - (self.Nres - 1) / 2) * (self.D / self.Nres)
         Y, X = torch.meshgrid(c, c, indexing="ij")
-        tilts, weights = [torch.zeros_like(X)], [torch.ones(Nw, device=dev)]
+        tilts, weights = [torch.zeros_like(X)], [torch.ones(Nw, device=dev, dtype=dtype)]
         for comp in self.companions:
-            alpha = torch.as_tensor(comp.separation, device=dev, dtype=torch.float32) * ARCSEC_TO_RAD
-            theta = torch.as_tensor(comp.angle, device=dev, dtype=torch.float32) * (torch.pi / 180)
+            alpha = torch.as_tensor(comp.separation, device=dev, dtype=dtype) * ARCSEC_TO_RAD
+            theta = torch.as_tensor(comp.angle, device=dev, dtype=dtype) * (torch.pi / 180)
             tilts.append(alpha * (X * torch.cos(theta) + Y * torch.sin(theta)))
-            contrast = torch.as_tensor(comp.contrast, device=dev, dtype=torch.float32).reshape(-1)
+            contrast = torch.as_tensor(comp.contrast, device=dev, dtype=dtype).reshape(-1)
             if contrast.numel() not in (1, Nw):
                 raise ValueError(f"A companion's contrast has {contrast.numel()} values for {Nw} wavelengths.")
             weights.append(contrast.expand(Nw))
@@ -1088,7 +1161,7 @@ class WFS(nn.Module):
             self.mask = None
             return
         shape = (phaseMask if phaseMask is not None else transmisionMask).shape[-2:]
-        mask = torch.ones(1, 1, *shape, device=self.device, dtype=torch.cfloat) / (shape[-2] * shape[-1])  # the FFT round trip of this grid
+        mask = torch.ones(1, 1, *shape, device=self.device, dtype=self._complex_dtype) / (shape[-2] * shape[-1])  # the FFT round trip of this grid
         if phaseMask is not None:
             mask = mask * torch.exp(1j * _as_plane_mask(phaseMask, "phaseMask").unsqueeze(0))
         if transmisionMask is not None:
@@ -1111,7 +1184,7 @@ class WFS(nn.Module):
         with self._Scene(companions):
             self.reference_intensity = self.Propagator(
                 torch.zeros(
-                    (1, self.Nres, self.Nres), dtype=torch.float32, device=self.device
+                    (1, self.Nres, self.Nres), dtype=self._real_dtype, device=self.device
                 ) + opdOffset, pupil
             )
         self.reference_intensity = self.reference_intensity.squeeze()
@@ -1256,7 +1329,7 @@ class WFS(nn.Module):
         """Scalar sensing wavelength (meters), or a 1-D tensor of Nwavelength
         wavelengths for parallel polychromatic propagation (see Propagator).
         """
-        value = torch.as_tensor(value, device=self.device, dtype=torch.float32)
+        value = torch.as_tensor(value, device=self.device, dtype=self._real_dtype)
         assert not torch.is_complex(value) and torch.all(value > 0), "wavelength must be real and positive"
         assert value.dim() <= 1, "wavelength must be scalar (0-d) or a 1-D tensor of wavelengths"
         self._wavelength = value.reshape(-1)

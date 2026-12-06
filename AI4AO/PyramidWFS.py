@@ -76,7 +76,7 @@ class PyramidWFS(WFS):
             # (at the shortest wavelength). The count is an integer, so no gradient.
             max_modulation = self.modulation * float(ratio.max().detach())
             nSteps = self.ModulationSteps(max_modulation)
-            steps = torch.linspace(0,2*torch.pi * (1 - 1/nSteps),nSteps, device=self.device, dtype=torch.float32)
+            steps = torch.linspace(0,2*torch.pi * (1 - 1/nSteps),nSteps, device=self.device, dtype=self._real_dtype)
             radius = (self.modulation * self.sampling) * ratio.view(-1, 1)  # (Nwavelength, 1), pixels
             x = radius * torch.cos(steps)
             y = radius * torch.sin(steps)
@@ -115,9 +115,9 @@ class PyramidWFS(WFS):
 
     def GetPupilCenter(self):
         sign_tensor = -torch.tensor(
-            [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]], device=self.device
+            [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]], device=self.device, dtype=self._real_dtype
         )
-        frame_center = torch.ones(4, 2, device=self.device) * self.Npix / 2
+        frame_center = torch.ones(4, 2, device=self.device, dtype=self._real_dtype) * self.Npix / 2
         pupil_center = frame_center + sign_tensor * self.maskShifts * self.mainSlope * self.Npix / 4 / (torch.pi/2)
         pupil_center = torch.round(pupil_center).to(dtype=torch.int).cpu().detach().numpy()
         return pupil_center
@@ -178,8 +178,8 @@ class PyramidWFS(WFS):
         """
         if sampling is None:
             sampling = self.sampling
-        x_offset = torch.as_tensor(x_offset, device=self.device, dtype=torch.float32)
-        y_offset = torch.as_tensor(y_offset, device=self.device, dtype=torch.float32)
+        x_offset = torch.as_tensor(x_offset, device=self.device, dtype=self._real_dtype)
+        y_offset = torch.as_tensor(y_offset, device=self.device, dtype=self._real_dtype)
 
         rooftop_in_pixels = torch.as_tensor(self.rooftop * sampling / np.sqrt(2))[..., None, None]
 

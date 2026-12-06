@@ -91,20 +91,20 @@ class DeformableMirror(nn.Module):
         # created, so the actuator grid is built here rather than at the end.
         self.MakeActGrid()
 
-        self._moffatParameter = nn.Parameter(torch.empty(self.totalAct, device=self.device))
-        self._sign = nn.Parameter(torch.empty(self.totalAct, device=self.device))
-        self._mechCoupling = nn.Parameter(torch.empty(self.totalAct, device=self.device))
+        self._moffatParameter = nn.Parameter(torch.empty(self.totalAct, device=self.device, dtype=self._dtype))
+        self._sign = nn.Parameter(torch.empty(self.totalAct, device=self.device, dtype=self._dtype))
+        self._mechCoupling = nn.Parameter(torch.empty(self.totalAct, device=self.device, dtype=self._dtype))
 
-        self.moffatParameter = torch.tensor([DMDict["moffatParam"]], device=self.device, dtype=torch.float32)
-        self.sign = torch.tensor([DMDict["signedAmplitude"]], device=self.device, dtype=torch.float32)
-        self.mechCoupling = torch.tensor([DMDict["MechCoupling"]], device=self.device, dtype=torch.float32)
+        self.moffatParameter = torch.tensor([DMDict["moffatParam"]], device=self.device, dtype=self._dtype)
+        self.sign = torch.tensor([DMDict["signedAmplitude"]], device=self.device, dtype=self._dtype)
+        self.mechCoupling = torch.tensor([DMDict["MechCoupling"]], device=self.device, dtype=self._dtype)
 
         if misreg is None:
-            self.rotationAngle = torch.tensor([0], device=self.device, dtype=torch.float32)
-            self.grid_shift = torch.tensor([[0.,0.]], device=self.device, dtype=torch.float32).unsqueeze(dim = -1).unsqueeze(dim = -1)
-            self.radialScaling = torch.tensor([0.], device=self.device, dtype=torch.float32)
-            self.tangentialScaling = torch.tensor([0], device=self.device, dtype=torch.float32)
-            self.anamorphosisAngle = torch.tensor([0.], device=self.device, dtype=torch.float32)
+            self.rotationAngle = torch.tensor([0], device=self.device, dtype=self._dtype)
+            self.grid_shift = torch.tensor([[0.,0.]], device=self.device, dtype=self._dtype).unsqueeze(dim = -1).unsqueeze(dim = -1)
+            self.radialScaling = torch.tensor([0.], device=self.device, dtype=self._dtype)
+            self.tangentialScaling = torch.tensor([0], device=self.device, dtype=self._dtype)
+            self.anamorphosisAngle = torch.tensor([0.], device=self.device, dtype=self._dtype)
         else:
             self.ApplyMisreg(misreg)
 
@@ -115,6 +115,23 @@ class DeformableMirror(nn.Module):
         self.register_load_state_dict_post_hook(_rebuild_after_load)
         
 
+    @property
+    def _dtype(self):
+        return self._rotationAngle.dtype
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        self.device = self._rotationAngle.device
+        for attr in ("pupil", "flip_matrix", "grid", "totalAct"):
+            val = getattr(self, attr, None)
+            if torch.is_tensor(val):
+                setattr(self, attr, fn(val))
+        if hasattr(self, "actuator_positions") and torch.is_tensor(self.actuator_positions):
+            self._BuildActGridCoords()
+        if getattr(self, "initialized", False):
+            self._RebuildAfterSet()
+        return self
+
     def forward(self, coefs):
         if self.training:
             self.MakeZonalModes()
@@ -124,28 +141,31 @@ class DeformableMirror(nn.Module):
         return torch.einsum('rc,cwh->rwh', coefs, self.IF)
 
     def ApplyMisreg(self, misreg):
-        self.rotationAngle = torch.tensor([misreg['rotationAngle']], device=self.device, dtype=torch.float32)
-        self.grid_shift = torch.tensor([[misreg['shiftX'] * self.Nres / self.D,misreg['shiftY'] * self.Nres / self.D]], device=self.device, dtype=torch.float32).unsqueeze(dim = -1).unsqueeze(dim = -1)
-        self.radialScaling = torch.tensor([misreg['radialScaling'] / 100], device=self.device, dtype=torch.float32)
-        self.tangentialScaling = torch.tensor([misreg['tangentialScaling'] / 100], device=self.device, dtype=torch.float32)
-        self.anamorphosisAngle = torch.tensor([misreg['anamorphosisAngle']], device=self.device, dtype=torch.float32)
+        self.rotationAngle = torch.tensor([misreg['rotationAngle']], device=self.device, dtype=self._dtype)
+        self.grid_shift = torch.tensor([[misreg['shiftX'] * self.Nres / self.D,misreg['shiftY'] * self.Nres / self.D]], device=self.device, dtype=self._dtype).unsqueeze(dim = -1).unsqueeze(dim = -1)
+        self.radialScaling = torch.tensor([misreg['radialScaling'] / 100], device=self.device, dtype=self._dtype)
+        self.tangentialScaling = torch.tensor([misreg['tangentialScaling'] / 100], device=self.device, dtype=self._dtype)
+        self.anamorphosisAngle = torch.tensor([misreg['anamorphosisAngle']], device=self.device, dtype=self._dtype)
 
-    def MakeActGrid(self):
-        x = torch.arange(0, self.Nact, device = self.device) - self.Nact/2 + 0.5
-        x,y = torch.meshgrid(x,x, indexing = 'xy')
-        self.grid = (x**2 + y**2) < ((self.Nact/2 + self.offset_to_fit_number_of_actuators)**2)
+    def _BuildActGridCoords(self):
+        dtype = self._dtype
+        x = torch.arange(0, self.Nact, device=self.device, dtype=dtype) - self.Nact / 2 + 0.5
+        x, y = torch.meshgrid(x, x, indexing='xy')
+        self.grid = (x**2 + y**2) < ((self.Nact / 2 + self.offset_to_fit_number_of_actuators)**2)
         self.totalAct = self.grid.sum()
-        self.actuator_positions = torch.stack((x,y))[:, self.grid].permute(1,0)
+        self.actuator_positions = torch.stack((x, y))[:, self.grid].permute(1, 0)
         # Actuator pitch in pupil pixels: the outermost actuators of a row sit on
         # the pupil edge (OOPAO convention), so Nact actuators span Nact - 1 pitches.
         # The influence-function width in MakeZonalModes uses this same pitch.
         self.pitch = self.Nres / (self.Nact - 1)
         self.actuator_positions = self.actuator_positions * self.pitch
 
-        x = torch.arange(0, self.Nres, device = self.device) - self.Nres/2 + 0.5
-        x,y = torch.meshgrid(x,x, indexing = 'xy')
-        self.positions = torch.stack((x,y)).repeat(self.totalAct,1,1,1)
+        x = torch.arange(0, self.Nres, device=self.device, dtype=dtype) - self.Nres / 2 + 0.5
+        x, y = torch.meshgrid(x, x, indexing='xy')
+        self.positions = torch.stack((x, y)).repeat(self.totalAct, 1, 1, 1)
 
+    def MakeActGrid(self):
+        self._BuildActGridCoords()
         print(f"Total number of actuators: {self.totalAct}")
 
     
@@ -241,10 +261,11 @@ class DeformableMirror(nn.Module):
 
         r2 = (a*X**2 + 2*b*X*Y + c*Y**2)
 
-        self.IF = effective_sign * 1 / (1 + r2/effective_moffat)**effective_moffat
+        if_raw = effective_sign * 1 / (1 + r2/effective_moffat)**effective_moffat
 
-        self.IF *= self.pupil
-        self.IF[:, self.pupil] -= self.IF[:, self.pupil].mean(dim=(-1), keepdim=True)
+        if_masked = if_raw * self.pupil
+        piston = if_masked[:, self.pupil].mean(dim=(-1), keepdim=True).unsqueeze(-1)
+        self.IF = torch.where(self.pupil, if_masked - piston, if_masked)
 
 
     def GetMisreg(self):
@@ -281,7 +302,7 @@ class DeformableMirror(nn.Module):
     def RoughCalibration(self, wfs, bench_iMat, M2C):
         index = torch.arange(0, 5, device = self.device)
         target = bench_iMat[index]
-        rotations = torch.arange(0,4, device = self.device) * 360/8
+        rotations = torch.arange(0,4, device = self.device, dtype=self._dtype) * 360/8
         old_sign = self.sign
         signs = [-old_sign, old_sign]
         flips_lr = [False, True]
@@ -333,7 +354,7 @@ class DeformableMirror(nn.Module):
             nModes = self.nModes
         with torch.no_grad():
             z, _ = Zernike(self.pupil, nModes)
-            z /= self.wavenumber
+            z = z.to(dtype=self._dtype) / self.wavenumber
             inv_IF = torch.linalg.pinv(self.IF[:, self.pupil])
 
             M2C = z @ inv_IF
@@ -423,7 +444,7 @@ class DeformableMirror(nn.Module):
     @rotationAngle.setter
     def rotationAngle(self, value):
         with torch.no_grad():
-            self._rotationAngle.copy_(torch.as_tensor(value, device=self.device) / 180.0)
+            self._rotationAngle.copy_(torch.as_tensor(value, device=self.device, dtype=self._dtype) / 180.0)
         self._RebuildAfterSet()
 
     # ---------- Shift ----------
@@ -433,7 +454,7 @@ class DeformableMirror(nn.Module):
     @grid_shift.setter
     def grid_shift(self, value):
         with torch.no_grad():
-            self._grid_shift.copy_(torch.as_tensor(value, device=self.device) / 5.0)
+            self._grid_shift.copy_(torch.as_tensor(value, device=self.device, dtype=self._dtype) / 5.0)
         self._RebuildAfterSet()
 
     # ---------- Amplitude ----------
@@ -444,7 +465,7 @@ class DeformableMirror(nn.Module):
         return self._sign * 1e-6            # train around O(1), output in m
     @sign.setter
     def sign(self, value):
-        value = torch.broadcast_to(torch.as_tensor(value, device=self.device), (self.totalAct,)).clone()
+        value = torch.broadcast_to(torch.as_tensor(value, device=self.device, dtype=self._dtype), (self.totalAct,)).clone()
         with torch.no_grad():
             self._sign.copy_(value / 1e-6)
         self._RebuildAfterSet()
@@ -456,7 +477,7 @@ class DeformableMirror(nn.Module):
     @radialScaling.setter
     def radialScaling(self, value):
         with torch.no_grad():
-            self._radialScaling.copy_(torch.as_tensor(value, device=self.device) * 10)
+            self._radialScaling.copy_(torch.as_tensor(value, device=self.device, dtype=self._dtype) * 10)
         self._RebuildAfterSet()
 
     # ---------- Tangential Scaling ----------
@@ -466,7 +487,7 @@ class DeformableMirror(nn.Module):
     @tangentialScaling.setter
     def tangentialScaling(self, value):
         with torch.no_grad():
-            self._tangentialScaling.copy_(torch.as_tensor(value, device=self.device) * 10)
+            self._tangentialScaling.copy_(torch.as_tensor(value, device=self.device, dtype=self._dtype) * 10)
         self._RebuildAfterSet()
 
     # ---------- Anamorphosis Angle ----------
@@ -476,7 +497,7 @@ class DeformableMirror(nn.Module):
     @anamorphosisAngle.setter
     def anamorphosisAngle(self, value):
         with torch.no_grad():
-            self._anamorphosisAngle.copy_(torch.as_tensor(value, device=self.device) / 180.0)
+            self._anamorphosisAngle.copy_(torch.as_tensor(value, device=self.device, dtype=self._dtype) / 180.0)
         self._RebuildAfterSet()
 
 
@@ -487,7 +508,7 @@ class DeformableMirror(nn.Module):
         return torch.exp(self._moffatParameter)
     @moffatParameter.setter
     def moffatParameter(self, value):
-        value = torch.broadcast_to(torch.as_tensor(value, device=self.device), (self.totalAct,)).clone()
+        value = torch.broadcast_to(torch.as_tensor(value, device=self.device, dtype=self._dtype), (self.totalAct,)).clone()
         if torch.any(value <= 0):
             raise ValueError("moffatParameter must be strictly positive.")
         value = torch.log(value)
@@ -502,7 +523,7 @@ class DeformableMirror(nn.Module):
         return torch.sigmoid(self._mechCoupling)
     @mechCoupling.setter
     def mechCoupling(self, value):
-        value = torch.broadcast_to(torch.as_tensor(value, device=self.device), (self.totalAct,)).clone()
+        value = torch.broadcast_to(torch.as_tensor(value, device=self.device, dtype=self._dtype), (self.totalAct,)).clone()
         if torch.any(value <= 0) or torch.any(value >= 1):
             raise ValueError("mechCoupling must be between 0 and 1.")
         value = torch.log(value / (1 - value))

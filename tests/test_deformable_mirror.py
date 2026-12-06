@@ -439,3 +439,127 @@ def test_load_state_dict_rebuilds_the_influence_functions(tiny_wfs_params, tiny_
     assert not torch.allclose(target(commands) * um, source(commands) * um)
     target.load_state_dict(source.state_dict())
     torch.testing.assert_close(target(commands) * um, source(commands) * um)
+
+
+# ---------------------------------------------------------------------------
+# Double precision (.double()), masked pupils, and gradcheck (Task 1.1)
+# ---------------------------------------------------------------------------
+
+def test_double_precision_propagates_dtype_and_preserves_state_dict_keys(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    """Calling .double() switches all internal buffers, IFs, and outputs to
+    float64 without altering state_dict keys or default float32 outputs."""
+    dm_f32 = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).eval()
+    keys_before = list(dm_f32.state_dict().keys())
+    total_act = int(dm_f32.totalAct.item())
+    coefs_f32 = torch.randn(2, total_act, device=device, dtype=torch.float32)
+    out_f32_ref = dm_f32(coefs_f32)
+    assert out_f32_ref.dtype == torch.float32
+
+    # Second independent float32 DM must be bit-identical
+    dm_f32_b = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).eval()
+    assert torch.equal(dm_f32_b(coefs_f32), out_f32_ref)
+
+    dm_f64 = dm_f32.double()
+    assert list(dm_f64.state_dict().keys()) == keys_before
+    assert dm_f64.IF.dtype == torch.float64
+    assert dm_f64.actuator_positions.dtype == torch.float64
+    assert dm_f64.positions.dtype == torch.float64
+
+    coefs_f64 = coefs_f32.double()
+    out_f64 = dm_f64(coefs_f64)
+    assert out_f64.dtype == torch.float64
+    assert torch.allclose(out_f64, out_f32_ref.double(), rtol=1e-5, atol=1e-11)
+
+    # Stay in float64 across setters, ApplyMisreg, train/eval, and MakeZernikeM2C
+    dm_f64.ApplyMisreg({
+        "rotationAngle": 5.0,
+        "shiftX": 0.01,
+        "shiftY": -0.02,
+        "radialScaling": 2.0,
+        "tangentialScaling": -1.5,
+        "anamorphosisAngle": 12.0,
+    })
+    assert dm_f64.IF.dtype == torch.float64
+    assert dm_f64.MakeZernikeM2C().dtype == torch.float64
+    dm_f64.train()
+    assert dm_f64(coefs_f64).dtype == torch.float64
+    dm_f64.eval()
+    assert dm_f64(coefs_f64).dtype == torch.float64
+
+
+def test_deformable_mirror_masked_pupil_finite_gradients(tiny_wfs_params, tiny_dm_params, device):
+    """Gradients wrt commands and all DM parameters stay finite on an annular
+    + half-occluded pupil."""
+    from AI4AO.Utils import MakePupil
+
+    dm = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).double().train()
+    annular = MakePupil(dm.Nres, device, central_obstruction=0.3)
+    annular[:, dm.Nres // 2:] = False
+    dm.pupil = annular
+    dm.radialScaling = torch.tensor([0.04], device=device, dtype=torch.float64)
+    dm.MakeZonalModes()
+
+    total_act = int(dm.totalAct.item())
+    coefs = torch.randn(2, total_act, device=device, dtype=torch.float64, requires_grad=True)
+    surface = dm(coefs)
+    loss = (surface ** 2).sum()
+    loss.backward()
+
+    assert coefs.grad is not None and torch.isfinite(coefs.grad).all()
+    for name, param in dm.named_parameters():
+        assert param.grad is not None, f"{name} missing grad"
+        assert torch.isfinite(param.grad).all(), f"{name} has non-finite grad"
+
+
+@pytest.mark.parametrize("per_actuator", [False, True])
+def test_deformable_mirror_double_precision_gradcheck(
+    tiny_wfs_params, tiny_dm_params, device, per_actuator
+):
+    """Double-precision torch.autograd.gradcheck on DeformableMirror wrt
+    commands and all misreg/intrinsic parameters."""
+    misreg = {
+        "rotationAngle": 7.5,
+        "shiftX": 0.02,
+        "shiftY": -0.015,
+        "radialScaling": 4.0,
+        "tangentialScaling": -2.0,
+        "anamorphosisAngle": 18.0,
+    }
+    dm = DeformableMirror(
+        tiny_wfs_params(),
+        tiny_dm_params,
+        device,
+        misreg=misreg,
+        per_actuator_calibration=per_actuator,
+    ).double().train()
+
+    total_act = int(dm.totalAct.item())
+    coefs = torch.randn(2, total_act, device=device, dtype=torch.float64, requires_grad=True)
+    weights = torch.randn(2, dm.Nres, dm.Nres, device=device, dtype=torch.float64)
+
+    # Scale up output by 1e5 so finite differences are O(1) instead of O(1e-5 m)
+    def fn(c, rot, shift, rad, tan, anam, sign, moffat, mech):
+        dm._parameters["_rotationAngle"] = rot
+        dm._parameters["_grid_shift"] = shift
+        dm._parameters["_radialScaling"] = rad
+        dm._parameters["_tangentialScaling"] = tan
+        dm._parameters["_anamorphosisAngle"] = anam
+        dm._parameters["_sign"] = sign
+        dm._parameters["_moffatParameter"] = moffat
+        dm._parameters["_mechCoupling"] = mech
+        return (dm(c) * weights).sum() * 1e5
+
+    inputs = (
+        coefs,
+        dm._rotationAngle.detach().clone().requires_grad_(True),
+        dm._grid_shift.detach().clone().requires_grad_(True),
+        dm._radialScaling.detach().clone().requires_grad_(True),
+        dm._tangentialScaling.detach().clone().requires_grad_(True),
+        dm._anamorphosisAngle.detach().clone().requires_grad_(True),
+        dm._sign.detach().clone().requires_grad_(True),
+        dm._moffatParameter.detach().clone().requires_grad_(True),
+        dm._mechCoupling.detach().clone().requires_grad_(True),
+    )
+    assert torch.autograd.gradcheck(fn, inputs, eps=1e-6, atol=1e-4, rtol=1e-3)

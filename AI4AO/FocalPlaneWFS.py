@@ -278,7 +278,7 @@ class FocalPlaneWFS(WFS):
             self._RegisterMask(f"mask_{plane}_phase", None if phase is None else _as_plane_mask(phase, "phase"))
             logit = None
             if transmission is not None:
-                t = _as_plane_mask(transmission, "transmission").float()
+                t = _as_plane_mask(transmission, "transmission").to(dtype=self._real_dtype)
                 eps = self._LOGIT_EPS
                 logit = (torch.logit(t.clamp(eps, 1 - eps)) if t.shape[-3] == 1
                          else torch.log((t ** 2).clamp_min(eps)))
@@ -309,7 +309,8 @@ class FocalPlaneWFS(WFS):
         if value is None:
             self._parameters.pop(name, None)
             return
-        self.register_parameter(name, nn.Parameter(value.detach().clone().to(self.device)))
+        target_dtype = self._complex_dtype if value.is_complex() else self._real_dtype
+        self.register_parameter(name, nn.Parameter(value.detach().clone().to(device=self.device, dtype=target_dtype)))
 
     def _BuildPlaneMask(self, plane):
         """The plane's derived masks from its learnable parameters."""
@@ -346,7 +347,7 @@ class FocalPlaneWFS(WFS):
         fov_pix = None if fov_pix is None else int(fov_pix)
         n_out = self._OutputSize(sampling, fov, fov_pix)  # raises before anything changes
 
-        new = torch.as_tensor(wavelength, device=self.device, dtype=torch.float32).reshape(-1)
+        new = torch.as_tensor(wavelength, device=self.device, dtype=self._real_dtype).reshape(-1)
         old = self._wavelength
         if not (new.shape == old.shape and new.requires_grad == old.requires_grad
                 and torch.equal(new.detach(), old.detach())):
