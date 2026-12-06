@@ -19,4 +19,6 @@ from .Temporal import (
     catmull_rom_interp,
     DifferentiableDelayLine,
     MeanRevertingDelay,
+    DMSettlingFilter,
+    DMEpochSchedule,
 )

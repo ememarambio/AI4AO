@@ -6,6 +6,9 @@ import pytest
 import torch
 
 from AI4AO import (
+    DMEpochSchedule,
+    DMSettlingFilter,
+    DeformableMirror,
     DifferentiableDelayLine,
     MeanRevertingDelay,
     catmull_rom_interp,
@@ -279,3 +282,254 @@ def test_mean_reverting_double_precision_gradcheck(device):
         return mrd.kl_divergence(m_in, s_in)
 
     assert torch.autograd.gradcheck(kl_fn, (m, s, mu0, ra0, rs0), eps=1e-6, atol=1e-5, rtol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# DMSettlingFilter (Task 2.1)
+# ---------------------------------------------------------------------------
+
+def test_settling_unit_step_follows_analytical_exponential(device):
+    """From a_{-1} = 0 with constant u_t = 1.0 and beta = 0.4, a_t matches
+    1.0 - (1.0 - 0.4)**(t + 1) within atol=1e-6 for t = 0..6."""
+    total_act = 13
+    beta = 0.4
+    filt = DMSettlingFilter(total_act=total_act, beta=beta, device=device, dtype=torch.float64)
+    u = torch.ones(1, total_act, device=device, dtype=torch.float64)
+
+    for t in range(7):
+        a_t = filt.step(u)
+        expected = torch.full((1, total_act), 1.0 - (1.0 - beta) ** (t + 1), device=device, dtype=torch.float64)
+        assert torch.allclose(a_t, expected, atol=1e-6, rtol=0.0)
+
+    # unroll matches step-by-step identically
+    filt.reset()
+    u_seq = torch.ones(1, 7, total_act, device=device, dtype=torch.float64)
+    a_seq = filt.unroll(u_seq)
+    for t in range(7):
+        expected = 1.0 - (1.0 - beta) ** (t + 1)
+        assert torch.allclose(
+            a_seq[:, t],
+            torch.full((1, total_act), expected, device=device, dtype=torch.float64),
+            atol=1e-6,
+            rtol=0.0,
+        )
+
+
+def test_settling_instantaneous_limit_matches_static_dm(tiny_wfs_params, tiny_dm_params, device):
+    """At beta = 1.0, DMSettlingFilter paired with a float64 DM reproduces
+    static dm(u_t) in meters within atol=1e-7."""
+    dm = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).double().eval()
+    total_act = int(dm.totalAct.item())
+    filt = DMSettlingFilter(total_act=total_act, beta=1.0, device=device, dtype=torch.float64)
+    assert filt.instantaneous is True
+
+    u_seq = torch.randn(2, 4, total_act, device=device, dtype=torch.float64)
+    for t in range(4):
+        opd_settled = filt.surface_step(u_seq[:, t], dm=dm)
+        opd_static = dm(u_seq[:, t])
+        assert opd_settled.dtype == torch.float64
+        assert torch.allclose(opd_settled, opd_static, atol=1e-7, rtol=0.0)
+
+    filt.reset()
+    opd_unrolled = filt.unroll(u_seq, dm=dm)
+    for t in range(4):
+        assert torch.allclose(opd_unrolled[:, t], dm(u_seq[:, t]), atol=1e-7, rtol=0.0)
+
+
+@pytest.mark.parametrize("per_actuator", [False, True])
+def test_settling_masked_pupil_finite_gradients_and_gradcheck(
+    tiny_wfs_params, tiny_dm_params, device, per_actuator
+):
+    """Masked-pupil finite gradients and float64 gradcheck at beta=0.65 over a
+    4-step sequence (2, 4, totalAct) wrt commands and _logit_beta."""
+    from AI4AO.Utils import MakePupil
+
+    dm = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).double().eval()
+    annular = MakePupil(dm.Nres, device, central_obstruction=0.3)
+    annular[:, dm.Nres // 2:] = False
+    dm.pupil = annular
+    dm.MakeZonalModes()
+
+    total_act = int(dm.totalAct.item())
+    init_beta = (
+        torch.linspace(0.45, 0.85, total_act, device=device, dtype=torch.float64)
+        if per_actuator
+        else 0.65
+    )
+    filt = DMSettlingFilter(
+        total_act=total_act,
+        beta=init_beta,
+        per_actuator=per_actuator,
+        device=device,
+        dtype=torch.float64,
+    )
+
+    u_seq = torch.randn(2, 4, total_act, device=device, dtype=torch.float64, requires_grad=True)
+    opd_seq = filt.unroll(u_seq, dm=dm)
+    weights = torch.randn_like(opd_seq)
+    ((opd_seq * weights).sum() * 1e5).backward()
+
+    assert u_seq.grad is not None and torch.isfinite(u_seq.grad).all()
+    assert filt._logit_beta.grad is not None and torch.isfinite(filt._logit_beta.grad).all()
+    assert filt._logit_beta.grad.abs().sum().item() > 0.0
+
+    # Double-precision gradcheck wrt both commands and _logit_beta
+    u0 = torch.randn(2, 4, total_act, device=device, dtype=torch.float64, requires_grad=True)
+    lb0 = filt._logit_beta.detach().clone().requires_grad_(True)
+
+    def fn(u_in, lb_in):
+        f = DMSettlingFilter(
+            total_act=total_act,
+            beta=0.65,
+            per_actuator=per_actuator,
+            device=device,
+            dtype=torch.float64,
+        )
+        f._parameters["_logit_beta"] = lb_in
+        return (f.unroll(u_in, dm=dm) * weights).sum() * 1e5
+
+    assert torch.autograd.gradcheck(fn, (u0, lb0), eps=1e-6, atol=1e-5, rtol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# DMEpochSchedule (Task 2.2)
+# ---------------------------------------------------------------------------
+
+def test_epoch_schedule_single_if_build_and_isolated_epoch_gradients(
+    tiny_wfs_params, tiny_dm_params, device, monkeypatch
+):
+    """K=3 epochs over T=30 frames (10 frames/epoch): propagating a 10-frame
+    single-epoch batch calls MakeZonalModes once, returns (totalAct, Nres, Nres)
+    IFs, and routes non-zero gradients exclusively to epoch k."""
+    dm = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).double().train()
+    orig_rot = dm._rotationAngle.detach().clone()
+    orig_mech = dm._mechCoupling.detach().clone()
+    orig_if = dm.IF.detach().clone()
+
+    sched = DMEpochSchedule(
+        dm,
+        num_epochs=3,
+        active_params=("rotationAngle", "mechCoupling"),
+        epoch_times=[5.0, 15.0, 25.0],
+    )
+    sched.set_epoch_values("rotationAngle", [0.0, 2.0, 4.0])
+    sched.set_epoch_values("mechCoupling", [0.30, 0.36, 0.42])
+
+    call_count = 0
+    orig_make_zonal = dm.MakeZonalModes
+
+    def counting_make_zonal():
+        nonlocal call_count
+        call_count += 1
+        return orig_make_zonal()
+
+    monkeypatch.setattr(dm, "MakeZonalModes", counting_make_zonal)
+
+    total_act = int(dm.totalAct.item())
+    a_epoch = torch.randn(10, total_act, device=device, dtype=torch.float64, requires_grad=True)
+
+    IF_1 = sched.build_epoch_if(1)
+    assert call_count == 1
+    assert IF_1.shape == (total_act, dm.Nres, dm.Nres)
+    assert IF_1.dtype == torch.float64
+
+    # Reset count and test forward_epoch directly on 10-frame single-epoch batch
+    call_count = 0
+    opd_batch = sched.forward_epoch(1, a_epoch)
+    assert call_count == 1
+    assert opd_batch.shape == (10, dm.Nres, dm.Nres)
+
+    weights = torch.randn_like(opd_batch)
+    ((opd_batch * weights).sum() * 1e5).backward()
+
+    # Underlying DM parameters and IF are untouched
+    assert torch.equal(dm._rotationAngle.detach(), orig_rot)
+    assert torch.equal(dm._mechCoupling.detach(), orig_mech)
+    assert torch.equal(dm.IF.detach(), orig_if)
+    assert dm._rotationAngle.grad is None
+    assert dm._mechCoupling.grad is None
+
+    # Gradients land ONLY in epoch 1 (zeros at epochs 0 and 2)
+    assert a_epoch.grad is not None and torch.isfinite(a_epoch.grad).all()
+    for name in ("rotationAngle", "mechCoupling"):
+        g = sched.epoch_params[name].grad
+        assert g is not None and torch.isfinite(g).all()
+        assert g[1].abs().sum().item() > 0.0
+        assert torch.equal(g[0], torch.zeros_like(g[0]))
+        assert torch.equal(g[2], torch.zeros_like(g[2]))
+
+
+def test_epoch_schedule_at_time_knots_midpoint_and_physical_units(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    """Post-fit Catmull-Rom .at_time(t) matches epoch knots within atol=1e-6
+    and midpoint t=20.0 s equals 1.5 deg within atol=1e-5."""
+    dm = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).double().eval()
+    times = [5.0, 15.0, 25.0, 35.0]
+    sched = DMEpochSchedule(
+        dm,
+        num_epochs=4,
+        active_params=("rotationAngle", "shiftX", "shiftY", "radialScaling", "mechCoupling", "beta"),
+        epoch_times=times,
+    )
+    rot_knots = [0.0, 1.0, 2.0, 3.0]
+    shift_knots = [0.0, 0.01, 0.02, 0.03]
+    scale_knots = [-2.0, 0.0, 2.0, 4.0]
+    mech_knots = [0.25, 0.30, 0.35, 0.40]
+    beta_knots = [0.5, 0.6, 0.7, 0.8]
+
+    sched.set_epoch_values("rotationAngle", rot_knots)
+    sched.set_epoch_values("shiftX", shift_knots)
+    sched.set_epoch_values("radialScaling", scale_knots)
+    sched.set_epoch_values("mechCoupling", mech_knots)
+    sched.set_epoch_values("beta", beta_knots)
+
+    at_knots = sched.at_time(torch.tensor(times, device=device, dtype=torch.float64))
+    assert torch.allclose(
+        at_knots["rotationAngle"],
+        torch.tensor(rot_knots, device=device, dtype=torch.float64),
+        atol=1e-6,
+        rtol=0.0,
+    )
+    assert torch.allclose(
+        at_knots["shiftX"],
+        torch.tensor(shift_knots, device=device, dtype=torch.float64),
+        atol=1e-6,
+        rtol=0.0,
+    )
+    assert torch.allclose(
+        at_knots["radialScaling"],
+        torch.tensor(scale_knots, device=device, dtype=torch.float64),
+        atol=1e-6,
+        rtol=0.0,
+    )
+    assert torch.allclose(
+        at_knots["mechCoupling"],
+        torch.tensor(mech_knots, device=device, dtype=torch.float64),
+        atol=1e-6,
+        rtol=0.0,
+    )
+    assert torch.allclose(
+        at_knots["beta"],
+        torch.tensor(beta_knots, device=device, dtype=torch.float64),
+        atol=1e-6,
+        rtol=0.0,
+    )
+
+    at_mid = sched.at_time(20.0)
+    assert abs(at_mid["rotationAngle"].item() - 1.5) < 1e-5
+    assert abs(at_mid["shiftX"].item() - 0.015) < 1e-5
+    assert abs(at_mid["radialScaling"].item() - 1.0) < 1e-5
+
+    # apply_to_dm syncs epoch k onto dm identically, and prior_loss penalizes jumps
+    assert sched.prior_loss().item() > 0.0
+    total_act = int(dm.totalAct.item())
+    coefs = torch.randn(2, total_act, device=device, dtype=torch.float64)
+    expected_opd = sched.forward_epoch(2, coefs).detach()
+    sched.apply_to_dm(2)
+    torch.testing.assert_close(dm(coefs), expected_opd, atol=1e-12, rtol=1e-12)
+
+    # Constant schedule has zero random-walk prior loss
+    sched_const = DMEpochSchedule(dm, num_epochs=3, active_params=("rotationAngle",))
+    assert sched_const.prior_loss().item() == 0.0
+

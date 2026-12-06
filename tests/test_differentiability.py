@@ -330,3 +330,105 @@ def test_masked_annular_half_occluded_pupil_finite_gradients_and_gradcheck(
         return (frame_out * weights).sum()
 
     assert torch.autograd.gradcheck(fn, (c0, rot0, mech0), eps=1e-6, atol=1e-4, rtol=1e-3)
+
+
+def test_temporal_optical_chain_masked_pupil_finite_gradients_and_gradcheck(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    """3-step unrolled temporal optical chain (DifferentiableDelayLine ->
+    DMSettlingFilter -> DMEpochSchedule -> PyramidWFS) in float64/complex128 on
+    an annular (centralObstruction=0.3) + half-occluded pupil yields finite
+    gradients everywhere and passes torch.autograd.gradcheck."""
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.Temporal import DMEpochSchedule, DMSettlingFilter, DifferentiableDelayLine
+
+    wfs_params = dict(
+        tiny_wfs_params(modulation=1.0),
+        Nres=8,
+        sampling=2.0,
+        centralObstruction=0.3,
+        useNoise=False,
+    )
+    dm_params = dict(tiny_dm_params, Nactuator=5)
+
+    wfs = PyramidWFS(wfs_params, device).double().eval()
+    dm = DeformableMirror(wfs_params, dm_params, device).double().eval()
+
+    half_pupil = wfs.pupil.clone()
+    half_pupil[:, wfs.Nres // 2:] = False
+    assert half_pupil.any() and not half_pupil.all()
+
+    total_act = int(dm.totalAct.item())
+    cmds = (0.015 * torch.randn(1, 3, total_act, device=device, dtype=torch.float64)).requires_grad_(True)
+    tau = torch.tensor(0.65, device=device, dtype=torch.float64, requires_grad=True)
+    settling = DMSettlingFilter(total_act=total_act, beta=0.65, device=device, dtype=torch.float64)
+    schedule = DMEpochSchedule(
+        dm,
+        num_epochs=2,
+        active_params=("rotationAngle", "mechCoupling", "shiftX"),
+    )
+    schedule.set_epoch_values("rotationAngle", [0.0, 2.5])
+    weights = torch.randn(3, 1, wfs.Npix, wfs.Npix, device=device, dtype=torch.float64)
+
+    # Forward rollout + finite gradient check across all inputs & parameters
+    delay = DifferentiableDelayLine(D_max=5)
+    IF_epochs = [schedule.build_epoch_if(0), schedule.build_epoch_if(1)]
+    frames = []
+    for t in range(3):
+        u_t = delay.step(cmds[:, t], tau)
+        a_t = settling.step(u_t)
+        epoch_k = 0 if t < 2 else 1
+        opd_t = schedule.forward_epoch(epoch_k, a_t, IF_k=IF_epochs[epoch_k])
+        frames.append(wfs(opd_t, pupil=half_pupil.unsqueeze(0)))
+    frames_t = torch.stack(frames, dim=0)
+    assert frames_t.dtype == torch.float64
+
+    loss = (frames_t * weights).sum()
+    loss.backward()
+
+    for label, grad in [
+        ("cmds", cmds.grad),
+        ("tau", tau.grad),
+        ("_logit_beta", settling._logit_beta.grad),
+        ("rotationAngle", schedule.epoch_params["rotationAngle"].grad),
+        ("mechCoupling", schedule.epoch_params["mechCoupling"].grad),
+        ("shiftX", schedule.epoch_params["shiftX"].grad),
+    ]:
+        assert grad is not None, f"{label} got no gradient"
+        assert torch.isfinite(grad).all(), f"{label} has non-finite gradient"
+        assert grad.abs().sum().item() > 0.0, f"{label} got zero gradient"
+
+    # Double-precision gradcheck on the 3-step masked-pupil optical rollout
+    c0 = cmds.detach().clone().requires_grad_(True)
+    tau0 = tau.detach().clone().requires_grad_(True)
+    lb0 = settling._logit_beta.detach().clone().requires_grad_(True)
+    rot0 = schedule.epoch_params["rotationAngle"].detach().clone().requires_grad_(True)
+    mech0 = schedule.epoch_params["mechCoupling"].detach().clone().requires_grad_(True)
+    sx0 = schedule.epoch_params["shiftX"].detach().clone().requires_grad_(True)
+
+    def rollout_fn(c_in, tau_in, lb_in, rot_in, mech_in, sx_in):
+        dline = DifferentiableDelayLine(D_max=5)
+        sfilt = DMSettlingFilter(total_act=total_act, beta=0.65, device=device, dtype=torch.float64)
+        sfilt._parameters["_logit_beta"] = lb_in
+        schedule.epoch_params._parameters["rotationAngle"] = rot_in
+        schedule.epoch_params._parameters["mechCoupling"] = mech_in
+        schedule.epoch_params._parameters["shiftX"] = sx_in
+
+        if0 = schedule.build_epoch_if(0)
+        if1 = schedule.build_epoch_if(1)
+        out_frames = []
+        for t in range(3):
+            u_t = dline.step(c_in[:, t], tau_in)
+            a_t = sfilt.step(u_t)
+            opd_t = schedule.forward_epoch(0 if t < 2 else 1, a_t, IF_k=if0 if t < 2 else if1)
+            out_frames.append(wfs(opd_t, pupil=half_pupil.unsqueeze(0)))
+        return (torch.stack(out_frames, dim=0) * weights).sum()
+
+    assert torch.autograd.gradcheck(
+        rollout_fn,
+        (c0, tau0, lb0, rot0, mech0, sx0),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )

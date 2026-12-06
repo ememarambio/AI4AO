@@ -2,9 +2,11 @@
 
 Provides :math:`C^1`-smooth fractional subsystem delay lines
 (:func:`catmull_rom_weights`, :func:`catmull_rom_interp`,
-:class:`DifferentiableDelayLine`) and reparameterized mean-reverting stochastic
-latency processes (:class:`MeanRevertingDelay`). All operations are out-of-place
-and preserve ``float64`` precision for ``torch.autograd.gradcheck``.
+:class:`DifferentiableDelayLine`), reparameterized mean-reverting stochastic
+latency processes (:class:`MeanRevertingDelay`), 1st-order deformable mirror
+actuator settling dynamics (:class:`DMSettlingFilter`), and epoch-scheduled
+time-varying DM physics (:class:`DMEpochSchedule`). All operations are
+out-of-place and preserve ``float64`` precision for ``torch.autograd.gradcheck``.
 """
 
 import math
@@ -711,9 +713,728 @@ class MeanRevertingDelay(nn.Module):
         return kl
 
 
+class DMSettlingFilter(nn.Module):
+    """Stateful 1st-order exponential actuator settling filter.
+
+    Advances the settled actuator state ``a_t`` of shape ``(B, totalAct)``
+    out-of-place via
+
+    .. math::
+
+        a_t = (1 - \\beta)\\, a_{t-1} + \\beta\\, u_t,
+
+    starting from zero initial actuator state :math:`a_{-1} = 0`, with
+    learnable global (``per_actuator=False``) or per-actuator
+    (``per_actuator=True``) settling rate :math:`\\beta \\in (0, 1]`. When
+    ``instantaneous=True`` (the default when ``beta == 1.0``), ``step(u)``
+    follows the exact instantaneous limit :math:`a_t = u_t` so pairing with a
+    :class:`AI4AO.DeformableMirror` reproduces static ``dm(u_t)`` exactly.
+
+    Parameters
+    ----------
+    total_act : int
+        Number of DM actuators (trailing command dimension ``totalAct``).
+    beta : float or torch.Tensor, optional
+        Initial settling rate in ``(0, 1]`` (default ``1.0``). A scalar or a
+        length-``total_act`` sequence/tensor when ``per_actuator=True``.
+    per_actuator : bool, optional
+        If ``True``, learn an independent ``_logit_beta`` per actuator
+        ``(totalAct,)``; otherwise share a single scalar ``(1,)`` (default).
+    instantaneous : bool, optional
+        Force exact instantaneous mode (``a_t = u_t``). Defaults to ``True``
+        when every element of ``beta`` equals ``1.0`` and ``False`` otherwise.
+    dm : DeformableMirror, optional
+        Optional DM reference used by :meth:`surface_step` (not registered as a
+        child submodule so its parameters are not duplicated).
+    device : str or torch.device, optional
+        Parameter device.
+    dtype : torch.dtype, optional
+        Parameter dtype.
+
+    Examples
+    --------
+    >>> import torch
+    >>> from AI4AO.Temporal import DMSettlingFilter
+    >>> filt = DMSettlingFilter(total_act=4, beta=0.4)
+    >>> u = torch.ones(1, 4)
+    >>> round(filt.step(u)[0, 0].item(), 6)
+    0.4
+    >>> round(filt.step(u)[0, 0].item(), 6)
+    0.64
+    """
+
+    _INSTANT_LOGIT = 20.0
+
+    def __init__(
+        self,
+        total_act: int,
+        beta=1.0,
+        *,
+        per_actuator: bool = False,
+        instantaneous=None,
+        dm=None,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__()
+        total_act = int(total_act)
+        if total_act < 1:
+            raise ValueError(f"total_act must be >= 1, got {total_act}")
+        self.total_act = total_act
+        self.per_actuator = bool(per_actuator)
+        self._dm_holder = (dm,)
+        self.state = None
+
+        shape = (total_act,) if self.per_actuator else (1,)
+        target_dtype = dtype if dtype is not None else torch.get_default_dtype()
+        beta_t = torch.as_tensor(beta, device=device, dtype=target_dtype)
+        if beta_t.ndim == 0:
+            beta_t = beta_t.expand(shape).clone()
+        elif beta_t.shape == shape:
+            beta_t = beta_t.clone()
+        elif beta_t.numel() == 1:
+            beta_t = beta_t.reshape(1).expand(shape).clone()
+        else:
+            raise ValueError(
+                f"beta shape {tuple(beta_t.shape)} incompatible with expected shape {shape}"
+            )
+
+        if torch.any(beta_t <= 0.0) or torch.any(beta_t > 1.0):
+            raise ValueError("beta must lie in (0, 1].")
+
+        all_one = bool(torch.all(beta_t == 1.0).item())
+        if instantaneous is None:
+            self.instantaneous = all_one
+        else:
+            self.instantaneous = bool(instantaneous)
+
+        if self.instantaneous:
+            raw = torch.full(shape, self._INSTANT_LOGIT, device=device, dtype=target_dtype)
+        else:
+            if torch.any(beta_t >= 1.0):
+                raise ValueError(
+                    "beta must be strictly in (0, 1) when instantaneous=False."
+                )
+            raw = torch.logit(beta_t)
+
+        self._logit_beta = nn.Parameter(raw)
+
+    @property
+    def dm(self):
+        """Optional :class:`AI4AO.DeformableMirror` attached for OPD mapping."""
+        return self._dm_holder[0]
+
+    @dm.setter
+    def dm(self, value):
+        self._dm_holder = (value,)
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        if self.state is not None and torch.is_tensor(self.state):
+            self.state = fn(self.state)
+        return self
+
+    @property
+    def beta(self):
+        """Settling rate :math:`\\beta \\in (0, 1]` of shape ``(1,)`` or ``(totalAct,)``."""
+        if self.instantaneous:
+            return torch.ones_like(self._logit_beta)
+        return torch.sigmoid(self._logit_beta)
+
+    @beta.setter
+    def beta(self, value):
+        shape = self._logit_beta.shape
+        val = torch.as_tensor(
+            value, device=self._logit_beta.device, dtype=self._logit_beta.dtype
+        )
+        if val.ndim == 0 or val.numel() == 1:
+            val = val.reshape(1).expand(shape).clone()
+        elif val.shape != shape:
+            raise ValueError(
+                f"beta shape {tuple(val.shape)} incompatible with expected shape {shape}"
+            )
+        if torch.any(val <= 0.0) or torch.any(val > 1.0):
+            raise ValueError("beta must lie in (0, 1].")
+        if bool(torch.all(val == 1.0).item()):
+            self.instantaneous = True
+            with torch.no_grad():
+                self._logit_beta.fill_(self._INSTANT_LOGIT)
+        else:
+            if torch.any(val >= 1.0):
+                raise ValueError("Mixed beta == 1.0 and beta < 1.0 requires beta in (0, 1).")
+            self.instantaneous = False
+            with torch.no_grad():
+                self._logit_beta.copy_(torch.logit(val))
+
+    def reset(self, state=None):
+        """Reset settled actuator state (``None`` resets to zero initial state ``a_{-1} = 0``)."""
+        self.state = state
+        return self
+
+    def detach_state(self):
+        """Detach the current actuator state from the autograd graph."""
+        if self.state is not None:
+            self.state = self.state.detach()
+        return self
+
+    def step(self, u, *, beta=None):
+        """Advance actuator state by one frame out-of-place.
+
+        Parameters
+        ----------
+        u : torch.Tensor
+            Target zonal commands of shape ``(B, totalAct)``.
+        beta : float or torch.Tensor, optional
+            Optional settling-rate override for this frame (e.g. from
+            :class:`DMEpochSchedule`).
+
+        Returns
+        -------
+        torch.Tensor
+            Settled actuator state ``a_t`` of shape ``(B, totalAct)``.
+        """
+        if not torch.is_tensor(u) or u.ndim < 1 or u.shape[-1] != self.total_act:
+            raise ValueError(
+                f"u must be a tensor with trailing dim {self.total_act}, "
+                f"got {tuple(u.shape) if torch.is_tensor(u) else type(u).__name__}"
+            )
+
+        if beta is None and self.instantaneous:
+            a_next = u
+            self.state = a_next
+            return a_next
+
+        if beta is None:
+            b = self.beta.to(device=u.device, dtype=u.dtype)
+        else:
+            b = (
+                beta.to(device=u.device, dtype=u.dtype)
+                if torch.is_tensor(beta)
+                else torch.as_tensor(beta, device=u.device, dtype=u.dtype)
+            )
+
+        if self.state is None:
+            a_next = b * u
+        else:
+            a_next = (1.0 - b) * self.state + b * u
+
+        self.state = a_next
+        return a_next
+
+    def surface_step(self, u, dm=None, *, beta=None):
+        """Step the actuator state and map it through ``dm`` to OPD ``(B, Nres, Nres)`` in meters."""
+        target_dm = self.dm if dm is None else dm
+        if target_dm is None:
+            raise ValueError("surface_step requires a DeformableMirror via dm= or construction.")
+        a_t = self.step(u, beta=beta)
+        return target_dm(a_t)
+
+    def unroll(self, u_seq, dm=None, *, beta=None):
+        """Unroll the settling filter over a command sequence ``(B, T, totalAct)``.
+
+        Parameters
+        ----------
+        u_seq : torch.Tensor
+            Command sequence of shape ``(B, T, totalAct)``.
+        dm : DeformableMirror, optional
+            If provided (or attached at construction), maps settled actuator
+            states to OPD surfaces ``(B, T, Nres, Nres)`` in meters.
+        beta : float or torch.Tensor, optional
+            Optional constant or per-step ``(T,)`` / ``(T, totalAct)`` settling
+            rate override.
+
+        Returns
+        -------
+        torch.Tensor
+            Settled commands ``(B, T, totalAct)`` or OPD surfaces
+            ``(B, T, Nres, Nres)`` in meters when a DM is supplied.
+        """
+        if not torch.is_tensor(u_seq) or u_seq.ndim != 3 or u_seq.shape[-1] != self.total_act:
+            raise ValueError(
+                f"u_seq must have shape (B, T, {self.total_act}), "
+                f"got {tuple(u_seq.shape) if torch.is_tensor(u_seq) else type(u_seq).__name__}"
+            )
+        B, T, _ = u_seq.shape
+        if beta is not None and torch.is_tensor(beta) and beta.ndim >= 1 and beta.shape[0] == T and (
+            beta.ndim == 2 or (beta.ndim == 1 and T != self.total_act)
+        ):
+            step_betas = [beta[t] for t in range(T)]
+        else:
+            step_betas = [beta] * T
+
+        settled = torch.stack([self.step(u_seq[:, t], beta=step_betas[t]) for t in range(T)], dim=1)
+        target_dm = self.dm if dm is None else dm
+        if target_dm is None:
+            return settled
+        surfaces = target_dm(settled.reshape(B * T, self.total_act))
+        return surfaces.reshape(B, T, *surfaces.shape[1:])
+
+    def forward(self, u, dm=None, *, beta=None):
+        """Step ``(B, totalAct)`` or unroll ``(B, T, totalAct)`` commands.
+
+        Maps through ``dm`` (or ``self.dm``) to OPD surfaces in meters when a
+        DM is provided; otherwise returns settled actuator states.
+        """
+        if u.ndim == 3:
+            return self.unroll(u, dm=dm, beta=beta)
+        target_dm = self.dm if dm is None else dm
+        if target_dm is not None:
+            return self.surface_step(u, dm=target_dm, beta=beta)
+        return self.step(u, beta=beta)
+
+
+class DMEpochSchedule(nn.Module):
+    """Piecewise-constant epoch parameterization of time-varying DM physics.
+
+    Stores ``K`` epoch states for any selected subset of DM parameters in the
+    DM's native scaled parameter space (``rotationAngle``, ``grid_shift`` or
+    ``shiftX``/``shiftY``, ``radialScaling``, ``tangentialScaling``,
+    ``anamorphosisAngle``, ``sign``, ``moffatParameter``, ``mechCoupling``, and
+    settling ``beta``). Evaluating an epoch calls ``dm.MakeZonalModes()``
+    **once** to build ``IF_k`` ``(totalAct, Nres, Nres)`` in meters per unit
+    command on the active autograd graph without mutating ``dm``'s own
+    parameters, so all frames in epoch ``k`` share a single influence-function
+    build.
+
+    Post-fit continuous evaluation via :meth:`at_time` applies
+    :func:`catmull_rom_interp` across ``epoch_times`` and maps back to physical
+    units (``deg``, ``m``, ``%``).
+
+    Parameters
+    ----------
+    dm : DeformableMirror
+        Underlying DM providing grid geometry, pupil, flip flags, and
+        ``MakeZonalModes()`` (held by reference, not registered as a submodule).
+    num_epochs : int
+        Number of piecewise-constant epochs ``K >= 1``.
+    active_params : sequence of str, optional
+        Subset of parameter names to optimize per epoch. Defaults to
+        ``("rotationAngle", "shiftX", "shiftY", "radialScaling",
+        "tangentialScaling", "anamorphosisAngle", "mechCoupling", "beta")``.
+    epoch_times : sequence or torch.Tensor, optional
+        Strictly increasing epoch center timestamps of length ``K`` (in seconds
+        or frames). Derived from ``epoch_edges`` if omitted, or defaults to
+        ``0, 1, ..., K - 1``.
+    epoch_edges : sequence or torch.Tensor, optional
+        Optional strictly increasing epoch boundary timestamps of length
+        ``K + 1``.
+    init_beta : float, optional
+        Initial settling rate in ``(0, 1)`` when ``"beta"`` is active
+        (default ``0.8``).
+    per_actuator : bool, optional
+        Whether ``sign`` / ``moffatParameter`` / ``mechCoupling`` are stored
+        per actuator ``(K, totalAct)`` or globally tied ``(K, 1)``. Defaults to
+        ``dm.per_actuator_calibration``.
+    per_actuator_beta : bool, optional
+        Whether ``beta`` is stored per actuator ``(K, totalAct)`` or globally
+        ``(K, 1)`` (default ``False``).
+
+    Examples
+    --------
+    >>> import torch
+    >>> from mmengine import Config
+    >>> from AI4AO import DeformableMirror
+    >>> from AI4AO.Temporal import DMEpochSchedule
+    >>> p = Config.fromfile("Tutorials/basics/wfs_params_exp.py")
+    >>> dm = DeformableMirror(p.WFSParams, p.DMParams, "cpu").eval()
+    Total number of actuators: 101
+    Total number of actuators: 101
+    >>> sched = DMEpochSchedule(
+    ...     dm, num_epochs=4, active_params=("rotationAngle",),
+    ...     epoch_times=[5.0, 15.0, 25.0, 35.0],
+    ... )
+    >>> _ = sched.set_epoch_values("rotationAngle", [0.0, 1.0, 2.0, 3.0])
+    >>> round(sched.at_time(20.0)["rotationAngle"].item(), 6)
+    1.5
+    """
+
+    VALID_PARAMS = (
+        "rotationAngle",
+        "grid_shift",
+        "shiftX",
+        "shiftY",
+        "radialScaling",
+        "tangentialScaling",
+        "anamorphosisAngle",
+        "sign",
+        "moffatParameter",
+        "mechCoupling",
+        "beta",
+    )
+    DEFAULT_ACTIVE_PARAMS = (
+        "rotationAngle",
+        "shiftX",
+        "shiftY",
+        "radialScaling",
+        "tangentialScaling",
+        "anamorphosisAngle",
+        "mechCoupling",
+        "beta",
+    )
+    _PER_ACT_PARAMS = ("sign", "moffatParameter", "mechCoupling")
+
+    def __init__(
+        self,
+        dm,
+        num_epochs: int,
+        active_params=None,
+        *,
+        epoch_times=None,
+        epoch_edges=None,
+        init_beta: float = 0.8,
+        per_actuator=None,
+        per_actuator_beta: bool = False,
+    ):
+        super().__init__()
+        if isinstance(num_epochs, bool) or int(num_epochs) != num_epochs or num_epochs < 1:
+            raise ValueError(f"num_epochs must be an integer >= 1, got {num_epochs!r}")
+        K = int(num_epochs)
+        self.num_epochs = K
+        self._dm_holder = (dm,)
+        self.total_act = int(dm.totalAct.item())
+        self.per_actuator = (
+            bool(dm.per_actuator_calibration) if per_actuator is None else bool(per_actuator)
+        )
+        self.per_actuator_beta = bool(per_actuator_beta)
+
+        active = tuple(self.DEFAULT_ACTIVE_PARAMS if active_params is None else active_params)
+        unknown = [p for p in active if p not in self.VALID_PARAMS]
+        if unknown:
+            raise ValueError(f"Unknown DM epoch parameter(s): {unknown}. Valid: {self.VALID_PARAMS}")
+        if "grid_shift" in active and ("shiftX" in active or "shiftY" in active):
+            raise ValueError("Specify either 'grid_shift' or 'shiftX'/'shiftY', not both.")
+        # Preserve caller order, deduplicated
+        self.active_params = tuple(dict.fromkeys(active))
+
+        dtype = dm._dtype
+        device = dm.device
+
+        if epoch_edges is not None:
+            edges = torch.as_tensor(epoch_edges, device=device, dtype=dtype).reshape(-1)
+            if edges.shape[0] != K + 1:
+                raise ValueError(f"epoch_edges must have length K + 1 = {K + 1}, got {edges.shape[0]}")
+            if torch.any(edges[1:] <= edges[:-1]):
+                raise ValueError("epoch_edges must be strictly increasing.")
+            self.epoch_edges = edges
+        else:
+            self.epoch_edges = None
+
+        if epoch_times is not None:
+            times = torch.as_tensor(epoch_times, device=device, dtype=dtype).reshape(-1)
+            if times.shape[0] != K:
+                raise ValueError(f"epoch_times must have length K = {K}, got {times.shape[0]}")
+            if K > 1 and torch.any(times[1:] <= times[:-1]):
+                raise ValueError("epoch_times must be strictly increasing.")
+            self.epoch_times = times
+        elif self.epoch_edges is not None:
+            self.epoch_times = 0.5 * (self.epoch_edges[:-1] + self.epoch_edges[1:])
+        else:
+            self.epoch_times = torch.arange(K, device=device, dtype=dtype)
+
+        if not (0.0 < init_beta < 1.0):
+            raise ValueError(f"init_beta must lie strictly in (0, 1), got {init_beta}")
+
+        params = nn.ParameterDict()
+        for name in self.active_params:
+            if name == "rotationAngle":
+                base = dm._rotationAngle.detach().clone().reshape(1)
+            elif name == "anamorphosisAngle":
+                base = dm._anamorphosisAngle.detach().clone().reshape(1)
+            elif name == "radialScaling":
+                base = dm._radialScaling.detach().clone().reshape(1)
+            elif name == "tangentialScaling":
+                base = dm._tangentialScaling.detach().clone().reshape(1)
+            elif name == "grid_shift":
+                base = dm._grid_shift.detach().clone()  # (1, 2, 1, 1)
+            elif name == "shiftX":
+                base = dm._grid_shift.detach()[:, 0, 0, 0].clone().reshape(1)
+            elif name == "shiftY":
+                base = dm._grid_shift.detach()[:, 1, 0, 0].clone().reshape(1)
+            elif name in self._PER_ACT_PARAMS:
+                raw_dm = getattr(dm, f"_{name}").detach()
+                if self.per_actuator:
+                    base = raw_dm.clone().reshape(self.total_act)
+                else:
+                    base = raw_dm.mean().reshape(1).clone()
+            elif name == "beta":
+                logit_b = math.log(init_beta / (1.0 - init_beta))
+                b_shape = (self.total_act,) if self.per_actuator_beta else (1,)
+                base = torch.full(b_shape, logit_b, device=device, dtype=dtype)
+            else:  # pragma: no cover - guarded by VALID_PARAMS check
+                raise ValueError(name)
+
+            stacked = base.unsqueeze(0).expand(K, *base.shape).clone()
+            params[name] = nn.Parameter(stacked)
+
+        self.epoch_params = params
+
+    @property
+    def dm(self):
+        """Underlying :class:`AI4AO.DeformableMirror` reference."""
+        return self._dm_holder[0]
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        if hasattr(self, "epoch_times") and torch.is_tensor(self.epoch_times):
+            self.epoch_times = fn(self.epoch_times)
+        if getattr(self, "epoch_edges", None) is not None and torch.is_tensor(self.epoch_edges):
+            self.epoch_edges = fn(self.epoch_edges)
+        return self
+
+    def _to_raw(self, name: str, physical):
+        """Convert physical-unit tensor/values for ``name`` to DM native scaled space."""
+        dm = self.dm
+        ref = self.epoch_params[name]
+        val = torch.as_tensor(physical, device=ref.device, dtype=ref.dtype)
+        if name in ("rotationAngle", "anamorphosisAngle"):
+            return val / 180.0
+        if name in ("radialScaling", "tangentialScaling"):
+            # physical is % of diameter; raw = (pct / 100) * 10 = pct / 10
+            return val / 10.0
+        if name in ("shiftX", "shiftY"):
+            # physical is meters; pixel shift = m * Nres / D; raw = px / 5.0
+            return val * (dm.Nres / dm.D) / 5.0
+        if name == "grid_shift":
+            # physical pixel shift (1, 2, 1, 1) -> raw = px / 5.0
+            return val / 5.0
+        if name == "sign":
+            return val / 1e-6
+        if name == "moffatParameter":
+            if torch.any(val <= 0):
+                raise ValueError("moffatParameter must be strictly positive.")
+            return torch.log(val)
+        if name in ("mechCoupling", "beta"):
+            if torch.any(val <= 0) or torch.any(val >= 1):
+                raise ValueError(f"{name} must lie strictly in (0, 1).")
+            return torch.logit(val)
+        raise ValueError(f"Unknown parameter name {name!r}")
+
+    def _to_physical(self, name: str, raw):
+        """Convert DM native scaled tensor ``raw`` back to physical units."""
+        dm = self.dm
+        if name in ("rotationAngle", "anamorphosisAngle"):
+            return raw * 180.0
+        if name in ("radialScaling", "tangentialScaling"):
+            return raw * 10.0  # % of diameter
+        if name in ("shiftX", "shiftY"):
+            return raw * (5.0 * dm.D / dm.Nres)  # meters
+        if name == "grid_shift":
+            return raw * 5.0  # pupil pixels
+        if name == "sign":
+            return raw * 1e-6  # meters
+        if name == "moffatParameter":
+            return torch.exp(raw)
+        if name in ("mechCoupling", "beta"):
+            return torch.sigmoid(raw)
+        raise ValueError(f"Unknown parameter name {name!r}")
+
+    def set_epoch_values(self, name: str, values):
+        """Set physical-unit epoch values for active parameter ``name`` under ``no_grad``."""
+        if name not in self.epoch_params:
+            raise KeyError(f"Parameter {name!r} is not active in this DMEpochSchedule.")
+        param = self.epoch_params[name]
+        raw = self._to_raw(name, values)
+        if raw.shape == (self.num_epochs,) and param.ndim == 2 and param.shape[1] == 1:
+            raw = raw.unsqueeze(-1)
+        elif raw.shape == (self.num_epochs,) and param.ndim == 2:
+            raw = raw.unsqueeze(-1).expand_as(param)
+        elif raw.ndim == 0:
+            raw = raw.expand_as(param)
+        elif raw.shape != param.shape:
+            raw = torch.broadcast_to(raw, param.shape)
+        with torch.no_grad():
+            param.copy_(raw)
+        return self
+
+    def get_epoch_values(self, name: str, k=None):
+        """Return physical-unit tensor for active parameter ``name`` (all epochs or epoch ``k``)."""
+        if name not in self.epoch_params:
+            raise KeyError(f"Parameter {name!r} is not active in this DMEpochSchedule.")
+        raw = self.epoch_params[name] if k is None else self.epoch_params[name][k]
+        phys = self._to_physical(name, raw)
+        if phys.ndim >= 1 and phys.shape[-1] == 1 and name != "grid_shift":
+            phys = phys.squeeze(-1)
+        return phys
+
+    def epoch_beta(self, k: int):
+        """Return epoch ``k``'s settling rate ``beta`` in ``(0, 1)``, or ``None`` if inactive."""
+        if "beta" not in self.epoch_params:
+            return None
+        return torch.sigmoid(self.epoch_params["beta"][k])
+
+    def _epoch_dm_overrides(self, k: int):
+        """Map DM raw parameter names to epoch ``k``'s differentiable slices."""
+        dm = self.dm
+        overrides = {}
+        for name in ("rotationAngle", "anamorphosisAngle", "radialScaling", "tangentialScaling"):
+            if name in self.epoch_params:
+                overrides[f"_{name}"] = self.epoch_params[name][k]
+
+        if "grid_shift" in self.epoch_params:
+            overrides["_grid_shift"] = self.epoch_params["grid_shift"][k]
+        elif "shiftX" in self.epoch_params or "shiftY" in self.epoch_params:
+            base = dm._grid_shift.detach()
+            sx = (
+                self.epoch_params["shiftX"][k].reshape(1)
+                if "shiftX" in self.epoch_params
+                else base[:, 0, 0, 0]
+            )
+            sy = (
+                self.epoch_params["shiftY"][k].reshape(1)
+                if "shiftY" in self.epoch_params
+                else base[:, 1, 0, 0]
+            )
+            overrides["_grid_shift"] = torch.stack((sx, sy), dim=1).view(1, 2, 1, 1)
+
+        for name in self._PER_ACT_PARAMS:
+            if name in self.epoch_params:
+                slice_k = self.epoch_params[name][k]
+                if slice_k.shape == (1,):
+                    slice_k = slice_k.expand(self.total_act)
+                overrides[f"_{name}"] = slice_k
+        return overrides
+
+    def build_epoch_if(self, k: int):
+        """Build epoch ``k``'s influence functions ``IF_k`` ``(totalAct, Nres, Nres)`` once.
+
+        Temporarily binds epoch ``k``'s raw parameter slices into ``self.dm``,
+        invokes ``self.dm.MakeZonalModes()`` once on the active autograd graph,
+        and restores ``self.dm`` without mutating its own parameters or cached
+        ``IF``.
+        """
+        if not (0 <= k < self.num_epochs):
+            raise IndexError(f"Epoch index {k} out of range for K={self.num_epochs}.")
+        dm = self.dm
+        overrides = self._epoch_dm_overrides(k)
+        saved_params = {key: dm._parameters[key] for key in overrides}
+        saved_if = dm.IF
+        saved_per_act = dm._per_actuator_calibration
+        try:
+            for key, tensor in overrides.items():
+                dm._parameters[key] = tensor
+            dm._per_actuator_calibration = self.per_actuator
+            dm.MakeZonalModes()
+            if_k = dm.IF
+        finally:
+            for key, orig in saved_params.items():
+                dm._parameters[key] = orig
+            dm._per_actuator_calibration = saved_per_act
+            dm.IF = saved_if
+        return if_k
+
+    def forward_epoch(self, k: int, a_epoch, *, IF_k=None):
+        """Map settled actuator commands ``(..., totalAct)`` in epoch ``k`` to OPD ``(..., Nres, Nres)`` in meters."""
+        if IF_k is None:
+            IF_k = self.build_epoch_if(k)
+        return torch.einsum("...c,cwh->...wh", a_epoch, IF_k)
+
+    def forward(self, k: int, a_epoch):
+        """Alias for :meth:`forward_epoch`."""
+        return self.forward_epoch(k, a_epoch)
+
+    def apply_to_dm(self, k: int):
+        """Copy epoch ``k``'s active parameters onto ``self.dm`` under ``no_grad`` and rebuild ``IF``."""
+        if not (0 <= k < self.num_epochs):
+            raise IndexError(f"Epoch index {k} out of range for K={self.num_epochs}.")
+        dm = self.dm
+        overrides = self._epoch_dm_overrides(k)
+        with torch.no_grad():
+            for key, tensor in overrides.items():
+                dm._parameters[key].copy_(tensor.detach())
+            dm._per_actuator_calibration = self.per_actuator
+            dm.MakeZonalModes()
+        return dm
+
+    def prior_loss(self, weights=None):
+        """Random-walk smoothness penalty across adjacent epochs in native scaled space.
+
+        .. math::
+
+            \\mathcal{R}_{\\mathrm{rw}}
+            = \\sum_{\\text{name}} w_{\\text{name}}
+              \\sum_{k=1}^{K-1} \\|\\tilde{\\theta}_{k,\\text{name}}
+              - \\tilde{\\theta}_{k-1,\\text{name}}\\|^2.
+        """
+        ref = next(iter(self.epoch_params.values()), None)
+        if ref is None:
+            return torch.zeros((), device=self.epoch_times.device, dtype=self.epoch_times.dtype)
+        loss = torch.zeros((), device=ref.device, dtype=ref.dtype)
+        if self.num_epochs <= 1:
+            return loss
+        weights = {} if weights is None else weights
+        for name, param in self.epoch_params.items():
+            w = float(weights.get(name, 1.0))
+            if w != 0.0:
+                diff = param[1:] - param[:-1]
+                loss = loss + w * diff.pow(2).sum()
+        return loss
+
+    def at_time(self, t, params=None):
+        """Evaluate :math:`C^1` Catmull-Rom parameter trajectories at continuous time(s) ``t``.
+
+        Parameters
+        ----------
+        t : float or torch.Tensor
+            Scalar or tensor of timestamps in the same units as ``epoch_times``.
+            Timestamps outside ``[epoch_times[0], epoch_times[-1]]`` are clamped
+            to the boundary epochs.
+        params : sequence of str, optional
+            Subset of active parameter names to evaluate (defaults to all
+            ``active_params``).
+
+        Returns
+        -------
+        dict[str, torch.Tensor]
+            Mapping from parameter name to interpolated physical-unit tensor
+            (``deg`` for angles, ``m`` for shifts and ``sign``, ``%`` for
+            radial/tangential scalings, ``(0, 1)`` for ``mechCoupling``/``beta``).
+        """
+        times = self.epoch_times
+        t_tensor = (
+            t.to(device=times.device, dtype=times.dtype)
+            if torch.is_tensor(t)
+            else torch.as_tensor(t, device=times.device, dtype=times.dtype)
+        )
+        is_scalar = t_tensor.ndim == 0
+
+        if self.num_epochs == 1:
+            pos = torch.zeros_like(t_tensor)
+        else:
+            t_clamped = t_tensor.clamp(min=times[0], max=times[-1])
+            flat = t_clamped.reshape(-1)
+            j = (torch.searchsorted(times, flat, right=True) - 1).clamp(0, self.num_epochs - 2)
+            t0 = times[j]
+            t1 = times[j + 1]
+            pos = (j.to(times.dtype) + (flat - t0) / (t1 - t0)).reshape(t_tensor.shape)
+
+        names = self.active_params if params is None else tuple(params)
+        result = {}
+        for name in names:
+            if name not in self.epoch_params:
+                raise KeyError(f"Parameter {name!r} is not active in this DMEpochSchedule.")
+            raw_interp = catmull_rom_interp(self.epoch_params[name], pos, dim=0)
+            phys = self._to_physical(name, raw_interp)
+            if name == "grid_shift":
+                # (..., 1, 2, 1, 1) -> (..., 2) in pixels, plus shiftX/shiftY in meters
+                gs_px = phys.squeeze(-1).squeeze(-1).squeeze(-2)
+                result["grid_shift"] = gs_px
+                scale_m = self.dm.D / self.dm.Nres
+                result["shiftX"] = gs_px[..., 0] * scale_m
+                result["shiftY"] = gs_px[..., 1] * scale_m
+            else:
+                if phys.ndim >= 1 and phys.shape[-1] == 1:
+                    phys = phys.squeeze(-1)
+                if is_scalar and phys.ndim == 1 and phys.shape[0] == 1:
+                    phys = phys.squeeze(0)
+                result[name] = phys
+        return result
+
+
 __all__ = [
     "catmull_rom_weights",
     "catmull_rom_interp",
     "DifferentiableDelayLine",
     "MeanRevertingDelay",
+    "DMSettlingFilter",
+    "DMEpochSchedule",
 ]
