@@ -116,3 +116,55 @@ When no WFS is available, `rough_calibrate_dm_to_psfs`, `fit_dm_to_psfs` and
 `estimate_ncpa` fit the DM geometry and the non-common-path aberrations from focal-plane
 images taken while poking the DM. See their API documentation in
 {mod}`AI4AO.TwinCalibrator`.
+
+## Dynamic twin calibration and online reconstructor refresh
+
+When DM alignment drifts over time or subsystem latency is fractional and stochastic,
+{class}`~AI4AO.DynamicTwinCalibrator.DynamicTwinCalibrator` extends static twin calibration
+with two modes:
+
+- `fit_stream_variational` jointly recovers epoch-scheduled DM geometry, actuator settling
+  `beta`, and an AR(1) stochastic delay law from unsettled turbulence-free command/frame
+  streams.
+- `ProbeLagAccumulator` + `fit_lag_demodulated` / `step_online` demodulates white modal
+  dither probes during closed-loop operation and refreshes `wfs.reconstructionMatrix`
+  online without pausing the loop.
+
+```python
+from AI4AO import (
+    DifferentiableDelayLine,
+    DynamicTwinCalibrator,
+    ProbeLagAccumulator,
+)
+
+dyn_wfs_p = dict(p.WFSParams, Nres=12, sampling=3.0, useNoise=False, Modulation=2.0)
+dyn_dm_p = dict(p.DMParams, Nactuator=5, Nmodes=4)
+wfs_dyn = PyramidWFS(dyn_wfs_p, device).eval()
+dm_truth = DeformableMirror(
+    dyn_wfs_p, dyn_dm_p, device,
+    misreg=dict(rotationAngle=3.0, shiftX=0.0, shiftY=0.0,
+                anamorphosisAngle=0.0, radialScaling=0.0, tangentialScaling=0.0),
+).eval()
+dm_dyn = DeformableMirror(dyn_wfs_p, dyn_dm_p, device).eval()
+M2C_dyn = dm_dyn.MakeZernikeM2C(4)
+
+acc = ProbeLagAccumulator(L_max=4, n_probes=4, frame_shape=(wfs_dyn.Ndet, wfs_dyn.Ndet),
+                          probe_std=0.1, command_sign=1.0, device=device)
+dline = DifferentiableDelayLine(D_max=6)
+with torch.no_grad():
+    for _ in range(40):
+        probe = 0.1 * torch.randn(1, 4, device=device)
+        delayed = dline.step(probe @ M2C_dyn.T, tau=1.3)
+        acc.update(wfs_dyn(dm_truth(delayed)), probe)
+
+dyn_cal = DynamicTwinCalibrator(wfs_dyn, dm_dyn, device)
+res = dyn_cal.step_online(
+    acc, M2C_dyn, M2C_dyn,
+    active_params=("rotationAngle",),
+    loop_step_offset=0,
+    n_iter=25,
+)
+print(f"fitted rotation={dm_dyn.GetMisreg()[0]['rotationAngle']:.2f} deg, "
+      f"mu_tau={res.mu_tau:.2f} frames, R shape={tuple(res.reconstruction_matrix.shape)}")
+```
+

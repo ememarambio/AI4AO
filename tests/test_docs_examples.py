@@ -42,6 +42,7 @@ DOCTEST_MODULES = [
     "AI4AO.Trainer",
     "AI4AO.GDReconstructor",
     "AI4AO.TwinCalibrator",
+    "AI4AO.DynamicTwinCalibrator",
     "AI4AO.LossFunctions",
     "AI4AO.CNNDiagnostics",
 ]
