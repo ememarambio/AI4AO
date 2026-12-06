@@ -90,12 +90,19 @@ class FramePreprocess:
         )
         frame = frame * self.bin_factor ** 2
 
+        ref = self.reference
+        norm = self.normalization
+        if torch.is_tensor(ref) and ref.dtype != frame.dtype:
+            ref = ref.to(dtype=frame.dtype)
+        if torch.is_tensor(norm) and norm.dtype != frame.dtype:
+            norm = norm.to(dtype=frame.dtype)
+
         if self.Substract_reference:
-            frame = frame - self.reference
-            frame = frame / self.normalization
+            frame = frame - ref
+            frame = frame / norm
         else:
             frame = frame - frame.mean(dim=(-2, -1), keepdim=True)
-            frame = frame / self.normalization
+            frame = frame / norm
 
         return frame
 
@@ -104,20 +111,21 @@ class FramePreprocess:
         B = images.shape[0]
         C = self.wfs.pupil_centers.shape[0]
         W_in = images.shape[-1]
+        img_dtype = images.dtype
 
-        centers = torch.as_tensor(self.wfs.pupil_centers, device=self.device, dtype=torch.float32)
+        centers = torch.as_tensor(self.wfs.pupil_centers, device=self.device, dtype=img_dtype)
         centers = centers[None].expand(B, C, 2).clone()  # (B,C,2) as [y,x]
 
         if add_position_noise:
-            pos_noise = (torch.rand(B, C, 2, device=self.device) * 2 - 1) * self.Centering_noise
+            pos_noise = (torch.rand(B, C, 2, device=self.device, dtype=img_dtype) * 2 - 1) * self.Centering_noise
             centers = centers + pos_noise
 
         if add_size_noise:
-            jitter = torch.empty(B, C, device=self.device).uniform_(
+            jitter = torch.empty(B, C, device=self.device, dtype=img_dtype).uniform_(
                 1 - self.Pupil_size_noise, 1 + self.Pupil_size_noise
             )
         else:
-            jitter = torch.ones(B, C, device=self.device)
+            jitter = torch.ones(B, C, device=self.device, dtype=img_dtype)
 
         centers = centers - self.crop_center_offset
         crop_size = self.Ncrop * jitter  # (B,C) crop window size in raw (unbinned) pixels
@@ -126,7 +134,7 @@ class FramePreprocess:
         ty = ((2 * centers[..., 0] + 1 - W_in) / W_in).reshape(B * C)
         tx = ((2 * centers[..., 1] + 1 - W_in) / W_in).reshape(B * C)
 
-        theta = torch.zeros(B * C, 2, 3, device=self.device, dtype=torch.float32)
+        theta = torch.zeros(B * C, 2, 3, device=self.device, dtype=img_dtype)
         theta[:, 0, 0] = scale
         theta[:, 1, 1] = scale
         theta[:, 0, 2] = tx

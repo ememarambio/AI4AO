@@ -201,3 +201,42 @@ print(evaluation.table())
 
 The WFS and DM must be in eval mode. The model frame is always noise-free, even when the
 WFS has `useNoise=True`, so measurement noise in the frames is not modelled by the fit.
+
+## Multi-step BPTT, stochastic latency, and DM settling
+
+By default `train_many` and `train` detach the closed-loop state between iterations
+(`bptt=False`) and use a fixed scalar delay. For systems with fractional or stochastic
+latency and finite DM actuator settling, pass opt-in temporal modules from
+{mod}`AI4AO.Temporal` (`DifferentiableDelayLine`, `MeanRevertingDelay`,
+`DMSettlingFilter`) and optionally enable cross-step backpropagation (`bptt=True`,
+with `checkpoint_wfs=True` to trade one extra WFS forward for lower activation memory):
+
+```python
+from AI4AO import MeanRevertingDelay, DMSettlingFilter
+
+stoch_delay = MeanRevertingDelay(tau_max=3.0, mu_z=0.0, alpha=0.8, sigma_z=0.25, device=device)
+settling = DMSettlingFilter(total_act=int(dm.totalAct.item()), beta=0.75, device=device)
+
+bptt_net = small_cnn()
+bptt_report = trainer.train_many(
+    [TrainingRun("bptt_stoch", bptt_net, recipes=Recipe(lr=3e-4))],
+    [Stage(frames=6, closed_loop_iterations=3)],
+    delay=stoch_delay,
+    dm_settling=settling,
+    bptt=True,
+    checkpoint_wfs=True,
+    seed=0,
+)
+bptt_eval = trainer.evaluate_many(
+    {"bptt_stoch": bptt_net},
+    seeds=(1,),
+    n_steps=15,
+    delay=stoch_delay,
+    dm_settling=settling,
+    references=("linear",),
+    baseline="linear",
+)
+print(round(bptt_report.runs["bptt_stoch"].loss[0][-1].item(), 3),
+      round(bptt_eval.nm_rms["bptt_stoch"][0], 1))
+```
+

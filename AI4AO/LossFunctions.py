@@ -289,6 +289,8 @@ class LogResidualVarianceLoss(AOLoss):
     def __init__(self, pupil, wavelength, device=None):
         super().__init__()
         self.pupil = torch.clone(pupil).bool()
+        wl_f64 = torch.as_tensor(wavelength, device=self.pupil.device, dtype=torch.float64).reshape(-1)
+        self._wavenumber_f64 = 2 * torch.pi / wl_f64.mean()
         wavelength = torch.as_tensor(wavelength, device=self.pupil.device, dtype=torch.float32).reshape(-1)
         self.wavenumber = 2 * torch.pi / wavelength.mean()
 
@@ -300,7 +302,8 @@ class LogResidualVarianceLoss(AOLoss):
         Returns:
             Tensor: Scalar loss value.
         """
-        corrected_residual_phase = self.wavenumber * corrected_residual_opd
+        wavenumber = self._wavenumber_f64 if corrected_residual_opd.dtype == torch.float64 else self.wavenumber
+        corrected_residual_phase = wavenumber * corrected_residual_opd
         residual_variance = torch.var(
             corrected_residual_phase[..., self.pupil], dim=-1, keepdim=True
         )

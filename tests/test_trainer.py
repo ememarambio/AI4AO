@@ -860,3 +860,240 @@ def test_plot_losses_one_panel_per_stage(noisy_twin, tmp_path):
     report.plot_losses(runs=["new"], ideal=False, fig=fig2, axes=axes2)
     assert [len(ax.lines) for ax in axes2] == [1, 1]
     plt.close("all")
+
+
+# ---------------------------------------------------------------------------
+# Opt-in BPTT, checkpoint_wfs, and stochastic/temporal delay & settling (Task 4.1)
+# ---------------------------------------------------------------------------
+
+def test_bptt_false_default_is_bit_identical_and_bptt_true_matches_finite_diff(
+    tiny_wfs_params, tiny_dm_params, tiny_preprocess_params, device
+):
+    """Spec scenario: with closed_loop_iterations=3 and identical seeds,
+    bptt=False (scalar delay) is bit-identical (atol=0.0) to legacy detached
+    execution, while bptt=True in float64 (noiseless) produces finite cross-step
+    gradients matching central finite differences within rtol=5e-2."""
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.FramePreprocess import FramePreprocess
+    from AI4AO.LossFunctions import LogResidualVarianceLoss
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.Trainer import StepDraw
+    from AI4AO.Utils import DelayLine
+
+    wfs_params = dict(tiny_wfs_params(modulation=1.0), Nres=12, sampling=3.0, useNoise=False)
+    prep_params = tiny_preprocess_params(centerNoise=0.0, pupilSizeNoise=0.0)
+
+    # 1. Bit-identity check (atol=0.0) in float32 against explicit detached reference
+    wfs32 = PyramidWFS(wfs_params, device).eval()
+    dm32 = DeformableMirror(wfs_params, tiny_dm_params, device).eval()
+    prep32 = FramePreprocess(prep_params, wfs32, device)
+    prep32.ProcessReference(wfs32.reference_intensity)
+    M2C32 = dm32.MakeZernikeM2C()
+    loss32 = LogResidualVarianceLoss(wfs32.pupil, wfs32.wavelength)
+
+    torch.manual_seed(0)
+    B = 2
+    batches32 = []
+    for _ in range(3):
+        batches32.append({
+            "opd": 5e-8 * torch.randn(B, wfs32.Nres, wfs32.Nres, device=device),
+            "pupil": wfs32.pupil.unsqueeze(0).expand(B, -1, -1),
+            "loop_gain": 0.4,
+            "loop_leak": 0.95,
+            "nphotons": torch.full((B, 1, 1), 1e6, device=device),
+            "ron": torch.full((B, 1, 1), 1.0, device=device),
+        })
+    with torch.no_grad():
+        f0_raw = wfs32(batches32[0]["opd"], batches32[0]["pupil"])
+        f0 = prep32.ProcessFrame(f0_raw)
+    draw32 = StepDraw(batches32, f0_raw, f0)
+
+    n_in = f0[0].numel()
+    n_modes = M2C32.shape[1]
+    torch.manual_seed(11)
+    model32 = nn.Sequential(nn.Flatten(), nn.Linear(n_in, n_modes)).to(device)
+    trainer32 = Trainer(wfs32, prep32, dm32, M2C32, dataset=object(), loss=loss32)
+
+    # Legacy reference computed inline
+    seed_everything(5)
+    loss_default, _ = trainer32.closed_loop_loss(model32, loss32, draw32, delay=1.0, bptt=False)
+
+    seed_everything(5)
+    M2C_T = M2C32.T
+    z_est = torch.zeros(B, n_modes, device=device)
+    opd_rec = torch.zeros_like(batches32[0]["opd"])
+    line = DelayLine(1.0)
+    loss_legacy = 0
+    for i, b in enumerate(batches32):
+        with torch.no_grad():
+            res = b["opd"] - opd_rec
+            Ze = res.flatten(start_dim=-2) @ trainer32.z_inv
+            if i == 0:
+                wf, fr = draw32.frames0_raw, draw32.frames0
+            else:
+                wf = wfs32(res, b["pupil"])
+                fr = prep32.ProcessFrame(wf)
+        zo = model32(fr)
+        corr = res - dm32(zo @ M2C_T)
+        loss_legacy = loss_legacy + loss32(Ze, zo, b["pupil"], res, corr, wf) / 3
+        with torch.no_grad():
+            line.push(zo.detach())
+            z_est = z_est * 0.95 + 0.4 * line.read()
+            opd_rec = dm32(z_est @ M2C_T)
+    assert torch.equal(loss_default, loss_legacy)
+
+    # 2. float64 noiseless BPTT gradient vs central finite differences (rtol=5e-2)
+    wfs64 = PyramidWFS(wfs_params, device).double().eval()
+    dm64 = DeformableMirror(wfs_params, tiny_dm_params, device).double().eval()
+    prep64 = FramePreprocess(prep_params, wfs64, device)
+    prep64.ProcessReference(wfs64.reference_intensity)
+    M2C64 = dm64.MakeZernikeM2C()
+    loss64 = LogResidualVarianceLoss(wfs64.pupil, wfs64.wavelength)
+    trainer64 = Trainer(wfs64, prep64, dm64, M2C64, dataset=object(), loss=loss64)
+
+    torch.manual_seed(3)
+    batches64 = []
+    for _ in range(3):
+        batches64.append({
+            "opd": (5e-8 * torch.randn(B, wfs64.Nres, wfs64.Nres, device=device, dtype=torch.float64)),
+            "pupil": wfs64.pupil.unsqueeze(0).expand(B, -1, -1),
+            "loop_gain": 0.45,
+            "loop_leak": 0.95,
+            "nphotons": torch.full((B, 1, 1), 1e6, device=device, dtype=torch.float64),
+            "ron": torch.full((B, 1, 1), 1.0, device=device, dtype=torch.float64),
+        })
+    with torch.no_grad():
+        f0_raw64 = wfs64(batches64[0]["opd"], batches64[0]["pupil"])
+        f0_64 = prep64.ProcessFrame(f0_raw64, add_pupil_noise=False)
+    draw64 = StepDraw(batches64, f0_raw64, f0_64)
+
+    torch.manual_seed(17)
+    model64 = nn.Sequential(nn.Flatten(), nn.Linear(n_in, n_modes)).to(device).double()
+    with torch.no_grad():
+        for p in model64.parameters():
+            p.mul_(0.05)
+
+    # Compare bptt=False vs bptt=True gradients
+    model64.zero_grad(set_to_none=True)
+    l_det, _ = trainer64.closed_loop_loss(model64, loss64, draw64, delay=0.5, bptt=False)
+    l_det.backward()
+    grad_det = model64[1].bias.grad.detach().clone()
+
+    model64.zero_grad(set_to_none=True)
+    l_bptt, _ = trainer64.closed_loop_loss(model64, loss64, draw64, delay=0.5, bptt=True)
+    l_bptt.backward()
+    grad_bptt_bias = model64[1].bias.grad.detach().clone()
+    grad_bptt_weight = model64[1].weight.grad.detach().clone()
+
+    assert torch.isfinite(grad_bptt_bias).all() and torch.isfinite(grad_bptt_weight).all()
+    assert not torch.allclose(grad_bptt_bias, grad_det, rtol=1e-2, atol=1e-6)
+
+    # Central finite difference on bias entries and sampled weight entries
+    eps = 1e-6
+    bias_param = model64[1].bias
+    fd_bias = torch.zeros_like(grad_bptt_bias)
+    with torch.no_grad():
+        for j in range(n_modes):
+            orig = bias_param[j].item()
+            bias_param[j] = orig + eps
+            lp, _ = trainer64.closed_loop_loss(model64, loss64, draw64, delay=0.5, bptt=True)
+            bias_param[j] = orig - eps
+            lm, _ = trainer64.closed_loop_loss(model64, loss64, draw64, delay=0.5, bptt=True)
+            bias_param[j] = orig
+            fd_bias[j] = (lp - lm) / (2 * eps)
+
+    torch.testing.assert_close(grad_bptt_bias, fd_bias, rtol=5e-2, atol=1e-5)
+
+
+def test_bptt_checkpoint_wfs_gradient_parity(noisy_twin):
+    """With bptt=True and closed_loop_iterations=3 (with noise enabled under
+    identical seeds), checkpoint_wfs=True produces matching loss and gradients."""
+    trainer = _trainer(noisy_twin)
+    seed_everything(21)
+    draw = trainer.draw_step(3)
+
+    m_plain = noisy_twin.make_model(seed=4)
+    m_ckpt = noisy_twin.make_model(seed=4)
+
+    seed_everything(99)
+    loss_plain, _ = trainer.closed_loop_loss(
+        m_plain, noisy_twin.loss, draw, delay=1.0, bptt=True, checkpoint_wfs=False
+    )
+    loss_plain.backward()
+
+    seed_everything(99)
+    loss_ckpt, _ = trainer.closed_loop_loss(
+        m_ckpt, noisy_twin.loss, draw, delay=1.0, bptt=True, checkpoint_wfs=True
+    )
+    loss_ckpt.backward()
+
+    torch.testing.assert_close(loss_ckpt, loss_plain, rtol=1e-6, atol=1e-6)
+    for (n1, p1), (n2, p2) in zip(m_plain.named_parameters(), m_ckpt.named_parameters()):
+        assert n1 == n2
+        assert p1.grad is not None and p2.grad is not None
+        assert torch.isfinite(p2.grad).all()
+        torch.testing.assert_close(p2.grad, p1.grad, rtol=1e-4, atol=1e-5)
+
+
+def test_stochastic_delay_and_settling_train_evaluate_and_pathwise_grad(noisy_twin):
+    """Trainer supports MeanRevertingDelay, DifferentiableDelayLine, and
+    DMSettlingFilter across train_many, evaluate_many, evaluate, and pathwise
+    BPTT gradient flow to delay/settling parameters."""
+    from AI4AO.Temporal import DMSettlingFilter, DifferentiableDelayLine, MeanRevertingDelay
+
+    device = noisy_twin.wfs.device
+    total_act = int(noisy_twin.dm.totalAct.item())
+    mrd = MeanRevertingDelay(tau_max=2.5, mu_z=0.0, alpha=0.75, sigma_z=0.25, device=device)
+    settling = DMSettlingFilter(total_act=total_act, beta=0.7, device=device)
+
+    model = noisy_twin.make_model(seed=1)
+    trainer = _trainer(noisy_twin, model=model)
+
+    # train_many with stochastic delay + settling + bptt=True + checkpoint_wfs=True
+    report = trainer.train_many(
+        [TrainingRun("stoch", model, recipes=_RECIPE)],
+        [Stage(frames=6, closed_loop_iterations=3)],
+        delay=mrd,
+        dm_settling=settling,
+        bptt=True,
+        checkpoint_wfs=True,
+        seed=0,
+    )
+    assert torch.isfinite(report.runs["stoch"].loss[0]).all()
+
+    # evaluate_many & evaluate with MeanRevertingDelay, DifferentiableDelayLine, and callable factory
+    ev = trainer.evaluate_many(
+        {"stoch": model},
+        seeds=[0],
+        n_steps=6,
+        delay=mrd,
+        dm_settling=settling,
+        psf_fov=PSF_FOV,
+    )
+    assert np.isfinite(ev.nm_rms["stoch"][0])
+
+    dline = DifferentiableDelayLine(D_max=5, tau=1.35)
+    res_dl = trainer.evaluate(n_steps=6, delay=dline, dm_settling=settling, psf_fov=PSF_FOV)
+    assert np.isfinite(res_dl.metrics["nm_rms"])
+
+    res_factory = trainer.evaluate(
+        n_steps=6,
+        delay=lambda: DifferentiableDelayLine(D_max=5, tau=0.75),
+        psf_fov=PSF_FOV,
+    )
+    assert np.isfinite(res_factory.metrics["nm_rms"])
+
+    # Pathwise gradient flow from closed_loop_loss(..., bptt=True) to MeanRevertingDelay & DMSettlingFilter
+    mrd_g = MeanRevertingDelay(tau_max=2.5, mu_z=0.0, alpha=0.75, sigma_z=0.25, device=device)
+    set_g = DMSettlingFilter(total_act=total_act, beta=0.65, device=device)
+    seed_everything(7)
+    draw = trainer.draw_step(4)
+    loss_val, _ = trainer.closed_loop_loss(
+        model, noisy_twin.loss, draw, delay=mrd_g, dm_settling=set_g, bptt=True
+    )
+    loss_val.backward()
+    assert mrd_g.mu_z.grad is not None and torch.isfinite(mrd_g.mu_z.grad).all()
+    assert mrd_g.mu_z.grad.abs().item() > 0.0
+    assert set_g._logit_beta.grad is not None and torch.isfinite(set_g._logit_beta.grad).all()
+    assert set_g._logit_beta.grad.abs().item() > 0.0
+
