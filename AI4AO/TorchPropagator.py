@@ -115,6 +115,63 @@ class WFS(nn.Module):
         )
         self.pupil_logical = torch.where(self.pupil.reshape(self.Nres * self.Nres) > 0)
 
+    def SetPupil(self, pupil):
+        """
+        Attach a custom 2-D ``(Nres, Nres)`` real, non-negative pupil amplitude
+        map (e.g. a smooth spidered aperture from :func:`AI4AO.Utils.MakeSpiderPupil`).
+
+        Validates shape, finiteness, non-negativity, and positive total
+        transmission, updates ``self.pupil`` and ``self.pupil_logical``, and
+        refreshes the sensor mask / reference intensity.
+        """
+        if torch.is_tensor(pupil):
+            if torch.is_complex(pupil):
+                raise ValueError("pupil must be real-valued, got complex tensor")
+        else:
+            if np.iscomplexobj(np.asarray(pupil)):
+                raise ValueError("pupil must be real-valued, got complex array")
+
+        target_device = (
+            self._current_device() if hasattr(self, "_current_device") else self.device
+        )
+        default_dtype = (
+            self._default_float_dtype()
+            if hasattr(self, "_default_float_dtype")
+            else torch.float32
+        )
+        if torch.is_tensor(pupil) and pupil.is_floating_point():
+            target_dtype = torch.promote_types(pupil.dtype, default_dtype)
+            pupil_t = pupil.to(device=target_device, dtype=target_dtype)
+        else:
+            pupil_t = torch.as_tensor(pupil, device=target_device, dtype=default_dtype)
+
+        if pupil_t.dim() != 2 or tuple(pupil_t.shape) != (self.Nres, self.Nres):
+            raise ValueError(
+                f"pupil must have 2-D shape ({self.Nres}, {self.Nres}), "
+                f"got {tuple(pupil_t.shape)}"
+            )
+        if not torch.isfinite(pupil_t).all():
+            raise ValueError("pupil must contain only finite values")
+        if torch.any(pupil_t < 0):
+            raise ValueError("pupil must be non-negative")
+        if not torch.any(pupil_t > 0):
+            raise ValueError("pupil must have positive total transmission")
+
+        if "pupil" in self._buffers:
+            self.register_buffer("pupil", pupil_t)
+        else:
+            self.pupil = pupil_t
+        self.pupil_logical = torch.where(self.pupil.reshape(self.Nres * self.Nres) > 0)
+
+        if getattr(self, "initialized", False):
+            self.RebuildMaskAndReference()
+        elif self.reference_intensity is not None:
+            if self.training:
+                self.BuildReferenceIntensity()
+            else:
+                with torch.no_grad():
+                    self.BuildReferenceIntensity()
+
     def FFTPropagator(self, uin_padded):
         ufocal = fft2(fftshift(uin_padded, [-2, -1]))
         upupil = ifft2(ufocal * fftshift(self.mask, [-2, -1]), norm="forward")  # Multiplication to the phase mask and propagation to the detector

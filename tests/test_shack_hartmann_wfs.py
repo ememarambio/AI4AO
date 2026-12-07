@@ -1370,3 +1370,237 @@ def test_twin_calibrator_bench_calibration_shack_hartmann(
     assert dm_misreg_loaded["rotationAngle"] == pytest.approx(
         dm_misreg_orig["rotationAngle"], abs=1e-3
     )
+
+
+# ---------------------------------------------------------------------------
+# Runtime SetPupil attachment & differentiable MakeSpiderPupil -> SH-WFS
+# ---------------------------------------------------------------------------
+
+def test_set_pupil_refreshes_valid_subaps_reference_and_occluded_slopes(device):
+    from AI4AO.Utils import MakeSpiderPupil
+
+    params = {
+        "Nres": 32,
+        "D": 8.0,
+        "Wavelength": 700e-9,
+        "nSubap": 8,
+        "nPixPerSubap": 6,
+        "sampling": 2.0,
+        "centralObstruction": 0.0,
+        "lightThreshold": 0.5,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+    n_valid_before = wfs.nValidSubap
+    ref_before = wfs.reference_intensity.clone()
+
+    spider_pupil = MakeSpiderPupil(
+        32,
+        device=device,
+        D=8.0,
+        central_obstruction=0.35,
+        spider_angles=(0.0, 90.0, 180.0, 270.0),
+        spider_widths=0.8,
+    )
+    wfs.SetPupil(spider_pupil)
+
+    assert wfs.nValidSubap < n_valid_before
+    assert wfs.reference_intensity.shape == (48, 48)
+    assert float(wfs.reference_intensity.sum().item()) == pytest.approx(1.0, abs=1e-5)
+    assert not torch.allclose(wfs.reference_intensity, ref_before)
+
+    # Occluded subapertures must output exact 0.0 px in ExtractSlopes(reference_intensity)
+    ref_slopes = wfs.ExtractSlopes(wfs.reference_intensity)
+    assert ref_slopes.shape == (2, 8, 8)
+    assert torch.all(ref_slopes[:, ~wfs.valid_subaps] == 0.0)
+
+    # Float64 preservation when attaching a float64 pupil
+    wfs_f64 = ShackHartmannWFS(params, device).double().eval()
+    wfs_f64.SetPupil(spider_pupil.double())
+    assert wfs_f64.pupil.dtype == torch.float64
+    assert wfs_f64.reference_intensity.dtype == torch.float64
+
+
+def test_set_pupil_flags_base_wfs_and_validation(
+    tiny_sh_wfs_params, tiny_wfs_params, device
+):
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.TorchPropagator import WFS
+    from AI4AO.Utils import MakeSpiderPupil
+
+    # update_valid_subaps=False preserves existing valid_subaps mask
+    wfs = ShackHartmannWFS(
+        tiny_sh_wfs_params(n_subap=4, n_pix_per_subap=6, n_res=16), device
+    ).eval()
+    orig_valid = wfs.valid_subaps.clone()
+    sp16 = MakeSpiderPupil(
+        16,
+        device=device,
+        D=1.0,
+        central_obstruction=0.45,
+        spider_angles=(0.0, 90.0, 180.0, 270.0),
+        spider_widths=0.15,
+    )
+    wfs.SetPupil(sp16, update_valid_subaps=False)
+    assert torch.equal(wfs.valid_subaps, orig_valid)
+
+    # Explicit validSubaps override stays locked even when update_valid_subaps=True
+    locked_mask = torch.zeros((4, 4), dtype=torch.bool, device=device)
+    locked_mask[1:3, 1:3] = True
+    wfs_locked = ShackHartmannWFS(
+        tiny_sh_wfs_params(
+            n_subap=4, n_pix_per_subap=6, n_res=16, validSubaps=locked_mask
+        ),
+        device,
+    ).eval()
+    wfs_locked.SetPupil(sp16, update_valid_subaps=True)
+    assert torch.equal(wfs_locked.valid_subaps, locked_mask)
+
+    # Base WFS and PyramidWFS SetPupil updates pupil, pupil_logical, GetPSF, reference
+    pyr_params = tiny_wfs_params()
+    base_wfs = WFS(pyr_params, device)
+    sp12 = MakeSpiderPupil(
+        pyr_params["Nres"],
+        device=device,
+        D=1.0,
+        central_obstruction=0.35,
+        spider_angles=(45.0, 135.0, 225.0, 315.0),
+        spider_widths=0.1,
+    )
+    psf_before = base_wfs.GetPSF(torch.zeros(1, 12, 12, device=device))
+    base_wfs.SetPupil(sp12)
+    assert torch.allclose(base_wfs.pupil, sp12)
+    assert base_wfs.pupil_logical[0].numel() == int((sp12 > 0).sum().item())
+    psf_after = base_wfs.GetPSF(torch.zeros(1, 12, 12, device=device))
+    assert not torch.allclose(psf_before, psf_after)
+
+    pyr_wfs = PyramidWFS(pyr_params, device).eval()
+    ref_pyr_before = pyr_wfs.reference_intensity.clone()
+    pyr_wfs.SetPupil(sp12)
+    assert torch.allclose(pyr_wfs.pupil, sp12)
+    assert not torch.allclose(pyr_wfs.reference_intensity, ref_pyr_before)
+
+    # Invalid pupils raise ValueError on both ShackHartmannWFS and base WFS
+    for sensor, n_res in [(wfs, 16), (base_wfs, 12)]:
+        with pytest.raises(ValueError, match="2-D shape"):
+            sensor.SetPupil(torch.ones(n_res + 1, n_res, device=device))
+        with pytest.raises(ValueError, match="2-D shape"):
+            sensor.SetPupil(torch.ones(1, n_res, n_res, device=device))
+        with pytest.raises(ValueError, match="non-negative"):
+            bad_neg = torch.ones(n_res, n_res, device=device)
+            bad_neg[0, 0] = -0.1
+            sensor.SetPupil(bad_neg)
+        with pytest.raises(ValueError, match="positive total transmission"):
+            sensor.SetPupil(torch.zeros(n_res, n_res, device=device))
+        with pytest.raises(ValueError, match="finite"):
+            bad_nan = torch.ones(n_res, n_res, device=device)
+            bad_nan[0, 0] = float("nan")
+            sensor.SetPupil(bad_nan)
+        with pytest.raises(ValueError, match="real-valued"):
+            sensor.SetPupil(torch.ones(n_res, n_res, device=device, dtype=torch.complex64))
+
+
+@pytest.mark.parametrize("output_kind", ["frame", "slopes"])
+def test_spider_pupil_through_shack_hartmann_gradcheck_float64(output_kind, device):
+    from AI4AO.Utils import MakeSpiderPupil
+
+    params = {
+        "Nres": 8,
+        "D": 8.0,
+        "Wavelength": 700e-9,
+        "nSubap": 2,
+        "nPixPerSubap": 4,
+        "sampling": 1.5,
+        "spotCrosstalk": True,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).double().eval()
+
+    opd_scale = 1e-7
+    opd_units = (
+        0.5 * torch.randn(1, 8, 8, device=device, dtype=torch.float64)
+    ).requires_grad_()
+    width = torch.tensor([0.35, 0.40], device=device, dtype=torch.float64, requires_grad=True)
+    angle = torch.tensor([37.0, 143.0], device=device, dtype=torch.float64, requires_grad=True)
+
+    def _pupil_fn(w, ang):
+        return MakeSpiderPupil(
+            8,
+            device=device,
+            D=8.0,
+            D_sec=1.5,
+            spider_angles=ang,
+            spider_widths=w,
+            grid_diameter=8.0,
+            dtype=torch.float64,
+        )
+
+    if output_kind == "frame":
+        fn = lambda o, w, ang: wfs(o * opd_scale, pupil=_pupil_fn(w, ang))
+    else:
+        fn = lambda o, w, ang: wfs.GetSlopes(o * opd_scale, pupil=_pupil_fn(w, ang))
+
+    sample = fn(opd_units, width, angle)
+    assert sample.dtype == torch.float64
+    assert torch.isfinite(sample).all()
+
+    assert torch.autograd.gradcheck(
+        fn,
+        (opd_units, width, angle),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+def test_spider_occluded_subapertures_finite_gradients_through_shwfs(device):
+    from AI4AO.Utils import MakeSpiderPupil
+
+    params = {
+        "Nres": 16,
+        "D": 8.0,
+        "Wavelength": 700e-9,
+        "nSubap": 4,
+        "nPixPerSubap": 4,
+        "sampling": 1.5,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+
+    opd = (50e-9 * torch.randn(2, 16, 16, device=device)).requires_grad_()
+    # Thick diagonal spiders + large secondary completely occlude diagonal & central lenslets
+    spider_widths = torch.tensor([2.4, 2.4, 2.4, 2.4], device=device, requires_grad=True)
+    spider_angles = torch.tensor([45.0, 135.0, 225.0, 315.0], device=device, requires_grad=True)
+
+    sp = MakeSpiderPupil(
+        16,
+        device=device,
+        D=8.0,
+        D_sec=4.2,
+        spider_angles=spider_angles,
+        spider_widths=spider_widths,
+        tau=0.05,
+        grid_diameter=8.0,
+    )
+    # Verify some subapertures are essentially dark/occluded
+    subap_illum = sp.detach().view(4, 4, 4, 4).permute(0, 2, 1, 3).mean(dim=(-2, -1))
+    assert (subap_illum < 1e-4).any()
+
+    frame = wfs(opd, pupil=sp)
+    slopes = wfs.GetSlopes(opd, pupil=sp)
+    assert torch.isfinite(frame).all()
+    assert torch.isfinite(slopes).all()
+
+    loss = frame.pow(2).sum() + slopes.pow(2).sum()
+    loss.backward()
+
+    for name, tensor in [
+        ("opd", opd),
+        ("spider_widths", spider_widths),
+        ("spider_angles", spider_angles),
+    ]:
+        assert tensor.grad is not None, f"{name} got no gradient"
+        assert torch.isfinite(tensor.grad).all(), f"{name} got non-finite gradient"
+        assert not torch.allclose(tensor.grad, torch.zeros_like(tensor.grad)), f"{name} got zero grad"

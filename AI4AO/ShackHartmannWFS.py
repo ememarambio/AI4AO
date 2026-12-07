@@ -316,6 +316,7 @@ class ShackHartmannWFS(WFS):
 
         # Valid subaperture boolean mask (nSubap, nSubap).
         valid_subaps_cfg = ParamsDict.get("validSubaps", None)
+        self._explicit_valid_subaps = valid_subaps_cfg is not None
         if valid_subaps_cfg is not None:
             valid_subaps = torch.as_tensor(
                 valid_subaps_cfg, device=self.device, dtype=torch.bool
@@ -411,6 +412,59 @@ class ShackHartmannWFS(WFS):
             self.pupil.reshape(self.Nres * self.Nres) > 0
         )
 
+    def SetPupil(self, pupil, update_valid_subaps=True):
+        """
+        Attach a custom 2-D ``(Nres, Nres)`` real, non-negative pupil amplitude
+        map, refreshing ``pupil``, ``pupil_logical``, ``valid_subaps`` (unless
+        explicitly locked via ``WFSParams["validSubaps"]`` or
+        ``update_valid_subaps=False``), and ``reference_intensity``.
+
+        Parameters
+        ----------
+        pupil : torch.Tensor or array-like
+            2-D real, finite, non-negative pupil amplitude map of shape
+            ``(Nres, Nres)`` with positive total transmission.
+        update_valid_subaps : bool, default True
+            When ``True`` and no explicit ``validSubaps`` mask was provided at
+            construction, recompute ``self.valid_subaps`` from ``lightThreshold``.
+        """
+        if torch.is_tensor(pupil):
+            if torch.is_complex(pupil):
+                raise ValueError("pupil must be real-valued, got complex tensor")
+        else:
+            if np.iscomplexobj(np.asarray(pupil)):
+                raise ValueError("pupil must be real-valued, got complex array")
+
+        target_device = self._current_device()
+        default_dtype = self._default_float_dtype()
+        if torch.is_tensor(pupil) and pupil.is_floating_point():
+            target_dtype = torch.promote_types(pupil.dtype, default_dtype)
+            pupil_t = pupil.to(device=target_device, dtype=target_dtype)
+        else:
+            pupil_t = torch.as_tensor(pupil, device=target_device, dtype=default_dtype)
+
+        if pupil_t.dim() != 2 or tuple(pupil_t.shape) != (self.Nres, self.Nres):
+            raise ValueError(
+                f"pupil must have 2-D shape ({self.Nres}, {self.Nres}), "
+                f"got {tuple(pupil_t.shape)}"
+            )
+        if not torch.isfinite(pupil_t).all():
+            raise ValueError("pupil must contain only finite values")
+        if torch.any(pupil_t < 0):
+            raise ValueError("pupil must be non-negative")
+        if not torch.any(pupil_t > 0):
+            raise ValueError("pupil must have positive total transmission")
+
+        self.register_buffer("pupil", pupil_t)
+        self.pupil_logical = torch.where(
+            self.pupil.reshape(self.Nres * self.Nres) > 0
+        )
+
+        if update_valid_subaps and not self._explicit_valid_subaps:
+            self.register_buffer("valid_subaps", self._compute_valid_subaps())
+
+        self._RebuildAfterSet()
+
     def _resample_to_subap_grid(self, x):
         """Resample a 4-D ``(B, C, Nres, Nres)`` tensor onto ``(B, C, N_eff, N_eff)``
         via differentiable bilinear interpolation when ``Nres % nSubap != 0``."""
@@ -425,7 +479,11 @@ class ShackHartmannWFS(WFS):
 
     def _compute_valid_subaps(self):
         """Compute ``(nSubap, nSubap)`` boolean mask from ``self.pupil`` illumination."""
-        pupil_4d = self.pupil.to(dtype=torch.float32).view(1, 1, self.Nres, self.Nres)
+        pupil_4d = (
+            self.pupil.detach()
+            .to(dtype=self._default_float_dtype())
+            .view(1, 1, self.Nres, self.Nres)
+        )
         pupil_eff = self._resample_to_subap_grid(pupil_4d)
         sub_pupil = (
             pupil_eff.view(self.nSubap, self.n_sub_px, self.nSubap, self.n_sub_px)
