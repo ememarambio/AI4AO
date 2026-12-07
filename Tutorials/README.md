@@ -16,13 +16,14 @@ A five-part series that builds the simulation pipeline one stage at a time, mean
 
 Notebooks 1–3 configure the same synthetic, uncalibrated instrument from `basics/wfs_params_exp.py`. Notebook 4 calibrates a synthetic twin and saves it to `Data/Tutorials/`; notebook 5 loads that calibrated twin to train on (falling back to the uncalibrated defaults if notebook 4 hasn't been run yet). There's no real optical bench behind any of it, which makes this series a good place to learn the pipeline — calibration included — without needing bench data, but notebooks 4 and 5 do need to be run in that order for notebook 5 to train against the calibrated twin.
 
-### Per-instrument folders (`Ekarus/`, `Oziriis/`, `Papyrus/`, `Rama/`)
+### Per-instrument folders (`Ekarus/`, `Oziriis/`, `Papyrus/`, `Rama/`, `UltimateSubaru/`)
 
 Each instrument folder configures the pipeline for a specific real or simulated instrument twin:
 
 - **`<Instrument>_params.py`** — that instrument's params file (see below).
 - **`CalibrateExample<Instrument>Twin.ipynb`** — calibrates the instrument twin (e.g. interaction matrix, DM misregistration) and writes the resulting artifacts.
 - **`TrainExample<Instrument>.ipynb`** — trains a reconstructor for that instrument using its calibrated twin. Present for `Ekarus`, `Oziriis`, and `Rama`; `Papyrus` currently only has the calibration notebook.
+- **`UltimateSubaru/`** — self-contained physical closed-loop `ShackHartmannWFS` benchmark (`UltimateSubaru_params.py` and `UltimateSubaruTutorial.ipynb`) replicating ULTIMATE-Subaru (`START-SCAO`) with a differentiable `256 x 256` Subaru `AO188+IRCS` spidered pupil (`MakeSpiderPupil`), pinned 7-layer Oya et al. (2014) frozen-flow atmosphere, `32 x 32` SH-WFS, `64 x 64` DM (`200` Zernike modes), and on-axis J/K science PSFs.
 
 ### `Advanced/`
 
