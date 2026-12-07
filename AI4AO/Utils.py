@@ -122,6 +122,254 @@ def MakePupil(nPx, device, Rpx=None, central_obstruction=0.0, shift_x=0.0, shift
     return pupil
 
 
+def MakeSpiderPupil(
+    nPx,
+    device="cpu",
+    D=1.0,
+    D_sec=0.0,
+    central_obstruction=None,
+    shift_x=0.0,
+    shift_y=0.0,
+    spider_angles=(),
+    spider_widths=0.0,
+    spider_offsets=None,
+    tau=None,
+    grid_diameter=None,
+    dtype=None,
+):
+    """
+    Generate a :math:`C^\\infty`-smooth, geometrically differentiable circular,
+    annular, and/or spidered telescope pupil transmission map in ``[0, 1]``.
+
+    Unlike :func:`MakePupil` (which uses hard boolean step comparisons), every
+    aperture and spider boundary uses a smooth ``torch.erf`` transition kernel
+    of width ``tau`` (m) and a kink-free three-half-space spider formulation
+    (no ``torch.abs`` or ``torch.where`` branches), preserving exact finite
+    gradients in ``float32`` and ``float64`` (including on odd-``nPx`` pixels
+    coinciding with the aperture center or spider hubs).
+
+    Parameters
+    ----------
+    nPx : int
+        Size of the square output array (pixels per side, ``> 0``).
+    device : str or torch.device, default "cpu"
+        Target device for the returned tensor.
+    D : float or torch.Tensor, default 1.0
+        Outer aperture diameter in meters (``> 0``).
+    D_sec : float or torch.Tensor, default 0.0
+        Secondary mirror obstruction diameter in meters (``>= 0``). Mutually
+        exclusive with ``central_obstruction``.
+    central_obstruction : float or torch.Tensor, optional
+        Secondary obstruction as a fraction of ``D`` in ``[0, 1)``. Mutually
+        exclusive with non-zero ``D_sec``.
+    shift_x, shift_y : float or torch.Tensor, default 0.0
+        Pupil center offset in meters along columns (``+x``, ``dim=-1``) and
+        rows (``+y``, ``dim=-2``).
+    spider_angles : sequence or torch.Tensor, default ()
+        Spider ray angles in degrees measured counter-clockwise from ``+x``
+        (length ``K``; empty means no spiders).
+    spider_widths : float, sequence, or torch.Tensor, default 0.0
+        Spider vane width(s) in meters (``>= 0``), scalar or length ``K``.
+    spider_offsets : sequence or torch.Tensor, optional
+        Spider hub anchor offsets ``(offset_x, offset_y)`` in meters relative
+        to ``(shift_x, shift_y)``; shape ``(2,)``, ``(1, 2)``, or ``(K, 2)``.
+        Defaults to ``(0.0, 0.0)`` for every vane.
+    tau : float or torch.Tensor, optional
+        Smooth edge transition width in meters (``> 0``). Defaults to
+        ``0.35 * (grid_diameter / nPx)``.
+    grid_diameter : float, optional
+        Physical width of the square sampling grid in meters (``> 0``).
+        Defaults to detached ``float(D)``, keeping the sampling lattice fixed
+        when differentiating with respect to ``D``.
+    dtype : torch.dtype, optional
+        Floating working precision. When ``None``, promotes across any floating
+        tensor inputs and defaults to ``torch.float32``.
+
+    Returns
+    -------
+    torch.Tensor
+        Smooth pupil amplitude/transmission map of shape ``(nPx, nPx)`` with
+        entries in ``[0.0, 1.0]``.
+
+    Examples
+    --------
+    >>> import torch
+    >>> from AI4AO.Utils import MakeSpiderPupil
+    >>> pupil = MakeSpiderPupil(
+    ...     64, "cpu", D=8.0, D_sec=2.4,
+    ...     spider_angles=(45.0, 135.0, 225.0, 315.0),
+    ...     spider_widths=0.25,
+    ... )
+    >>> pupil.shape, bool((pupil >= 0).all() and (pupil <= 1).all())
+    (torch.Size([64, 64]), True)
+    """
+    if isinstance(nPx, bool) or not isinstance(nPx, (int, np.integer)) or int(nPx) <= 0:
+        raise ValueError(f"nPx must be a positive integer, got {nPx!r}")
+    nPx = int(nPx)
+
+    # Promote floating precision across any tensor arguments so float64 inputs
+    # automatically stay in float64 for torch.autograd.gradcheck.
+    if dtype is not None:
+        if not dtype.is_floating_point:
+            raise ValueError(f"dtype must be a floating-point dtype, got {dtype}")
+        work_dtype = dtype
+    else:
+        work_dtype = None
+        for candidate in (
+            D, D_sec, central_obstruction, shift_x, shift_y,
+            spider_angles, spider_widths, spider_offsets, tau,
+        ):
+            if torch.is_tensor(candidate) and candidate.is_floating_point():
+                work_dtype = (
+                    candidate.dtype
+                    if work_dtype is None
+                    else torch.promote_types(work_dtype, candidate.dtype)
+                )
+        if work_dtype is None:
+            work_dtype = torch.float32
+
+    def _as_work_tensor(val):
+        if torch.is_tensor(val):
+            return val.to(device=device, dtype=work_dtype)
+        return torch.as_tensor(val, device=device, dtype=work_dtype)
+
+    D_t = _as_work_tensor(D)
+    if D_t.numel() != 1:
+        raise ValueError(f"D must be a scalar, got shape {tuple(D_t.shape)}")
+    D_scalar = D_t.reshape(())
+    D_val = float(D_scalar.detach().item())
+    if not math.isfinite(D_val) or D_val <= 0.0:
+        raise ValueError(f"D must be finite and positive, got {D_val}")
+
+    grid_d = D_val if grid_diameter is None else float(grid_diameter)
+    if not math.isfinite(grid_d) or grid_d <= 0.0:
+        raise ValueError(f"grid_diameter must be finite and positive, got {grid_d}")
+    dx = grid_d / float(nPx)
+
+    d_sec_t = _as_work_tensor(D_sec)
+    if d_sec_t.numel() != 1:
+        raise ValueError(f"D_sec must be a scalar, got shape {tuple(d_sec_t.shape)}")
+    d_sec_scalar = d_sec_t.reshape(())
+    d_sec_val = float(d_sec_scalar.detach().item())
+
+    if central_obstruction is not None:
+        if d_sec_val != 0.0 or (torch.is_tensor(D_sec) and D_sec.requires_grad):
+            raise ValueError(
+                "Specify either 'central_obstruction' or non-zero 'D_sec', not both."
+            )
+        co_t = _as_work_tensor(central_obstruction)
+        if co_t.numel() != 1:
+            raise ValueError(
+                f"central_obstruction must be a scalar, got shape {tuple(co_t.shape)}"
+            )
+        co_scalar = co_t.reshape(())
+        co_val = float(co_scalar.detach().item())
+        if not math.isfinite(co_val) or co_val < 0.0 or co_val >= 1.0:
+            raise ValueError(
+                f"central_obstruction must lie in [0, 1), got {co_val}"
+            )
+        d_inner = co_scalar * D_scalar
+        use_inner = bool(co_scalar.requires_grad) or co_val > 0.0
+    else:
+        if not math.isfinite(d_sec_val) or d_sec_val < 0.0:
+            raise ValueError(f"D_sec must be finite and non-negative, got {d_sec_val}")
+        d_inner = d_sec_scalar
+        use_inner = bool(d_sec_scalar.requires_grad) or d_sec_val > 0.0
+
+    if tau is None:
+        tau_t = torch.tensor(0.35 * dx, device=device, dtype=work_dtype)
+    else:
+        tau_raw = _as_work_tensor(tau)
+        if tau_raw.numel() != 1:
+            raise ValueError(f"tau must be a scalar, got shape {tuple(tau_raw.shape)}")
+        tau_t = tau_raw.reshape(())
+        tau_val = float(tau_t.detach().item())
+        if not math.isfinite(tau_val) or tau_val <= 0.0:
+            raise ValueError(f"tau must be finite and positive, got {tau_val}")
+
+    sx = _as_work_tensor(shift_x)
+    sy = _as_work_tensor(shift_y)
+    if sx.numel() != 1 or sy.numel() != 1:
+        raise ValueError("shift_x and shift_y must be scalars")
+    sx = sx.reshape(())
+    sy = sy.reshape(())
+
+    # Pixel-center physical coordinates in meters: x along cols (dim=-1), y along rows (dim=-2).
+    coords = (
+        torch.arange(nPx, device=device, dtype=work_dtype) - (nPx - 1) / 2.0
+    ) * dx
+    y, x = torch.meshgrid(coords, coords, indexing="ij")
+
+    x_rel = x - sx
+    y_rel = y - sy
+    eps = 1e-12 * dx
+    r = torch.sqrt(x_rel.pow(2) + y_rel.pow(2) + eps * eps)
+
+    def _smooth_step(d):
+        return 0.5 * (1.0 + torch.erf(d / tau_t))
+
+    A = _smooth_step(0.5 * D_scalar - r)
+    if use_inner:
+        A = A * _smooth_step(r - 0.5 * d_inner)
+
+    angles_raw = _as_work_tensor(spider_angles)
+    if angles_raw.dim() > 1:
+        raise ValueError(
+            f"spider_angles must be 0-D or 1-D, got shape {tuple(angles_raw.shape)}"
+        )
+    angles_deg = angles_raw.reshape(-1)
+    K = angles_deg.shape[0]
+
+    if K > 0:
+        w_raw = _as_work_tensor(spider_widths)
+        if w_raw.dim() == 0 or (w_raw.dim() == 1 and w_raw.numel() == 1):
+            w_k = w_raw.reshape(1).expand(K)
+        elif w_raw.dim() == 1 and w_raw.shape[0] == K:
+            w_k = w_raw
+        else:
+            raise ValueError(
+                f"spider_widths must be scalar or length {K}, got shape {tuple(w_raw.shape)}"
+            )
+        if not torch.isfinite(w_k.detach()).all() or torch.any(w_k.detach() < 0.0):
+            raise ValueError("spider_widths must be finite and non-negative")
+
+        if spider_offsets is None:
+            off_k = torch.zeros((K, 2), device=device, dtype=work_dtype)
+        else:
+            off_raw = _as_work_tensor(spider_offsets)
+            if off_raw.shape == (2,):
+                off_k = off_raw.view(1, 2).expand(K, 2)
+            elif off_raw.shape == (1, 2):
+                off_k = off_raw.expand(K, 2)
+            elif off_raw.shape == (K, 2):
+                off_k = off_raw
+            else:
+                raise ValueError(
+                    f"spider_offsets must have shape (2,), (1, 2), or ({K}, 2), "
+                    f"got {tuple(off_raw.shape)}"
+                )
+
+        theta = angles_deg * (math.pi / 180.0)
+        cos_t = torch.cos(theta).view(K, 1, 1)
+        sin_t = torch.sin(theta).view(K, 1, 1)
+
+        dx_k = x_rel.unsqueeze(0) - off_k[:, 0].view(K, 1, 1)
+        dy_k = y_rel.unsqueeze(0) - off_k[:, 1].view(K, 1, 1)
+
+        s_k = dx_k * cos_t + dy_k * sin_t
+        u_k = -dx_k * sin_t + dy_k * cos_t
+        half_w = (0.5 * w_k).view(K, 1, 1)
+
+        occ_k = (
+            _smooth_step(s_k)
+            * _smooth_step(half_w - u_k)
+            * _smooth_step(half_w + u_k)
+        )
+        A = A * torch.prod(1.0 - occ_k, dim=0)
+
+    return A
+
+
 def CenterCrop(image, size):
     """Square `size` x `size` crop of the last two axes that keeps pixel N // 2
     of the input (the optical axis of an fftshifted PSF) at pixel size // 2 of

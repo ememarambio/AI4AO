@@ -392,3 +392,181 @@ def test_save_gif_too_many_colormaps_raises(tmp_path):
     from AI4AO.Utils import save_gif
     with pytest.raises(ValueError):
         save_gif(_gif_frames(2), tmp_path / "a.gif", colors=20, cmaps=["RdBu_r", "viridis", "magma", "gray"])
+
+
+# ---------------------------------------------------------------------------
+# MakeSpiderPupil: analytical geometry, validation, and float64 gradcheck
+# ---------------------------------------------------------------------------
+
+def test_spider_pupil_subaru_ao188_ircs_geometry(device):
+    import AI4AO
+    from AI4AO.Utils import MakeSpiderPupil
+
+    assert AI4AO.MakeSpiderPupil is MakeSpiderPupil
+
+    n_res = 256
+    d_tel = 7.92223
+    d_sec = 2.59767
+    dx = d_tel / n_res
+    pupil = MakeSpiderPupil(
+        n_res,
+        device=device,
+        D=d_tel,
+        D_sec=d_sec,
+        spider_angles=(51.75, -51.75, 128.25, 231.75),
+        spider_widths=0.224,
+        spider_offsets=((0.639, 0.0), (0.639, 0.0), (-0.639, 0.0), (-0.639, 0.0)),
+        tau=0.35 * dx,
+    )
+
+    assert pupil.shape == (256, 256)
+    assert pupil.dtype == torch.float32
+    assert torch.isfinite(pupil).all()
+    assert float(pupil.min().item()) >= 0.0
+    assert float(pupil.max().item()) <= 1.0
+
+    # Effective illuminated area matches Subaru AO188+IRCS (41.54 m^2, rtol=0.01)
+    eff_area = float((pupil.sum() * (dx ** 2)).item())
+    assert eff_area == pytest.approx(41.54, rel=0.01)
+
+    # 32 x 32 Shack-Hartmann subapertures with mean transmission >= 0.5
+    subap_illum = pupil.view(32, 8, 32, 8).mean(dim=(1, 3))
+    n_valid = int((subap_illum >= 0.5).sum().item())
+    assert 680 <= n_valid <= 692
+
+    # Subaru asymmetric spider pair is symmetric across both x and y axes
+    assert torch.allclose(pupil, pupil.flip(-1), atol=1e-4)
+    assert torch.allclose(pupil, pupil.flip(-2), atol=1e-4)
+
+
+def test_spider_pupil_circular_limit_central_obstruction_and_validation(device):
+    from AI4AO.Utils import MakeSpiderPupil
+
+    n_res = 64
+    d_tel = 2.0
+    dx = d_tel / n_res
+    pupil = MakeSpiderPupil(n_res, device=device, D=d_tel)
+
+    assert pupil.shape == (64, 64)
+    coords = (torch.arange(n_res, device=device, dtype=torch.float32) - (n_res - 1) / 2.0) * dx
+    y, x = torch.meshgrid(coords, coords, indexing="ij")
+    r = torch.sqrt(x.pow(2) + y.pow(2))
+
+    assert torch.all(pupil[r < 0.9] > 0.999)
+    assert torch.all(pupil[r > 1.1] < 0.001)
+    assert torch.allclose(pupil, pupil.flip(-1), atol=1e-6)
+    assert torch.allclose(pupil, pupil.flip(-2), atol=1e-6)
+
+    # central_obstruction fraction matches explicit D_sec = central_obstruction * D
+    p_co = MakeSpiderPupil(n_res, device=device, D=4.0, central_obstruction=0.3)
+    p_ds = MakeSpiderPupil(n_res, device=device, D=4.0, D_sec=1.2)
+    assert torch.allclose(p_co, p_ds, atol=1e-7)
+
+    # Validation errors
+    with pytest.raises(ValueError, match="nPx"):
+        MakeSpiderPupil(0, device=device)
+    with pytest.raises(ValueError, match="D must be"):
+        MakeSpiderPupil(16, device=device, D=-1.0)
+    with pytest.raises(ValueError, match="not both"):
+        MakeSpiderPupil(16, device=device, D=2.0, D_sec=0.5, central_obstruction=0.25)
+    with pytest.raises(ValueError, match="tau"):
+        MakeSpiderPupil(16, device=device, D=2.0, tau=0.0)
+    with pytest.raises(ValueError, match="spider_widths"):
+        MakeSpiderPupil(16, device=device, D=2.0, spider_angles=(0.0,), spider_widths=-0.1)
+    with pytest.raises(ValueError, match="grid_diameter"):
+        MakeSpiderPupil(16, device=device, D=2.0, grid_diameter=-2.0)
+
+
+@pytest.mark.parametrize("n_res", [16, 17])
+def test_spider_pupil_gradcheck_float64_even_and_odd(n_res, device):
+    from AI4AO.Utils import MakeSpiderPupil
+
+    grid_d = 8.0
+    tau = 0.5 * (grid_d / n_res)
+
+    D = torch.tensor(7.6, device=device, dtype=torch.float64, requires_grad=True)
+    D_sec = torch.tensor(2.4, device=device, dtype=torch.float64, requires_grad=True)
+    shift_x = torch.tensor(0.23, device=device, dtype=torch.float64, requires_grad=True)
+    shift_y = torch.tensor(-0.17, device=device, dtype=torch.float64, requires_grad=True)
+    spider_angles = torch.tensor([37.0, 148.0], device=device, dtype=torch.float64, requires_grad=True)
+    spider_widths = torch.tensor([0.35, 0.42], device=device, dtype=torch.float64, requires_grad=True)
+    spider_offsets = torch.tensor(
+        [[0.45, -0.15], [-0.35, 0.25]],
+        device=device,
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+
+    def _fn(d, ds, sx, sy, ang, wid, off):
+        return MakeSpiderPupil(
+            n_res,
+            device=device,
+            D=d,
+            D_sec=ds,
+            shift_x=sx,
+            shift_y=sy,
+            spider_angles=ang,
+            spider_widths=wid,
+            spider_offsets=off,
+            tau=tau,
+            grid_diameter=grid_d,
+        )
+
+    out = _fn(D, D_sec, shift_x, shift_y, spider_angles, spider_widths, spider_offsets)
+    assert out.dtype == torch.float64
+    assert torch.isfinite(out).all()
+
+    assert torch.autograd.gradcheck(
+        _fn,
+        (D, D_sec, shift_x, shift_y, spider_angles, spider_widths, spider_offsets),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+def test_spider_pupil_odd_grid_center_hub_coincidence_finite_gradients(device):
+    from AI4AO.Utils import MakeSpiderPupil
+
+    n_res = 17  # center pixel (8, 8) sits at exact (0.0, 0.0)
+    grid_d = 8.0
+    tau = 0.5 * (grid_d / n_res)
+
+    D = torch.tensor(7.6, device=device, dtype=torch.float64, requires_grad=True)
+    D_sec = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
+    shift_x = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
+    shift_y = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
+    spider_angles = torch.tensor([35.0, 145.0], device=device, dtype=torch.float64, requires_grad=True)
+    spider_widths = torch.tensor([0.35, 0.40], device=device, dtype=torch.float64, requires_grad=True)
+    spider_offsets = torch.zeros((2, 2), device=device, dtype=torch.float64, requires_grad=True)
+
+    pupil = MakeSpiderPupil(
+        n_res,
+        device=device,
+        D=D,
+        D_sec=D_sec,
+        shift_x=shift_x,
+        shift_y=shift_y,
+        spider_angles=spider_angles,
+        spider_widths=spider_widths,
+        spider_offsets=spider_offsets,
+        tau=tau,
+        grid_diameter=grid_d,
+    )
+    # Use a non-symmetric spatial weight so shift_x/shift_y gradients are non-zero too.
+    wx = torch.linspace(0.5, 2.5, n_res, device=device, dtype=torch.float64).view(1, -1)
+    wy = torch.linspace(0.7, 1.9, n_res, device=device, dtype=torch.float64).view(-1, 1)
+    (pupil * wx * wy).sum().backward()
+
+    for name, param in [
+        ("D", D),
+        ("D_sec", D_sec),
+        ("shift_x", shift_x),
+        ("shift_y", shift_y),
+        ("spider_angles", spider_angles),
+        ("spider_widths", spider_widths),
+        ("spider_offsets", spider_offsets),
+    ]:
+        assert param.grad is not None, f"{name} got no gradient"
+        assert torch.isfinite(param.grad).all(), f"{name} got non-finite gradient"
+        assert not torch.allclose(param.grad, torch.zeros_like(param.grad)), f"{name} got zero gradient"

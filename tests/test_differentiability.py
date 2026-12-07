@@ -233,3 +233,79 @@ def test_gradient_flows_end_to_end_opd_to_reconstructor_loss(
     assert not torch.allclose(opd.grad, torch.zeros_like(opd.grad))
     assert reconstructor.weight.grad is not None
     assert torch.isfinite(reconstructor.weight.grad).all()
+
+
+def test_gradient_flows_through_make_spider_pupil_all_geometry_params(device):
+    from AI4AO.Utils import MakeSpiderPupil
+
+    # Odd grid with zero shift, zero hub offsets, and zero D_sec exercises exact
+    # pixel-center coincidence at the origin and spider hubs without NaNs.
+    n_res = 17
+    grid_d = 8.0
+    tau = 0.5 * (grid_d / n_res)
+
+    D = torch.tensor(7.6, device=device, dtype=torch.float64, requires_grad=True)
+    D_sec = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
+    shift_x = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
+    shift_y = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
+    spider_angles = torch.tensor([40.0, 140.0], device=device, dtype=torch.float64, requires_grad=True)
+    spider_widths = torch.tensor([0.35, 0.35], device=device, dtype=torch.float64, requires_grad=True)
+    spider_offsets = torch.zeros((2, 2), device=device, dtype=torch.float64, requires_grad=True)
+
+    pupil = MakeSpiderPupil(
+        n_res,
+        device=device,
+        D=D,
+        D_sec=D_sec,
+        shift_x=shift_x,
+        shift_y=shift_y,
+        spider_angles=spider_angles,
+        spider_widths=spider_widths,
+        spider_offsets=spider_offsets,
+        tau=tau,
+        grid_diameter=grid_d,
+    )
+    weight = torch.linspace(0.5, 2.0, n_res, device=device, dtype=torch.float64)
+    loss = (pupil * weight.view(1, -1) * weight.flip(0).view(-1, 1)).sum()
+    loss.backward()
+
+    for name, p in [
+        ("D", D),
+        ("D_sec", D_sec),
+        ("shift_x", shift_x),
+        ("shift_y", shift_y),
+        ("spider_angles", spider_angles),
+        ("spider_widths", spider_widths),
+        ("spider_offsets", spider_offsets),
+    ]:
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"{name} non-finite"
+        assert not torch.allclose(p.grad, torch.zeros_like(p.grad)), f"{name} zero grad"
+
+    # Double-precision gradcheck on odd grid across all 7 geometric parameters
+    D2 = torch.tensor(7.6, device=device, dtype=torch.float64, requires_grad=True)
+    D_sec2 = torch.tensor(2.4, device=device, dtype=torch.float64, requires_grad=True)
+    sx2 = torch.tensor(0.2, device=device, dtype=torch.float64, requires_grad=True)
+    sy2 = torch.tensor(-0.15, device=device, dtype=torch.float64, requires_grad=True)
+    ang2 = torch.tensor([51.75, 128.25], device=device, dtype=torch.float64, requires_grad=True)
+    wid2 = torch.tensor([0.35, 0.35], device=device, dtype=torch.float64, requires_grad=True)
+    off2 = torch.tensor([[0.6, 0.0], [-0.6, 0.0]], device=device, dtype=torch.float64, requires_grad=True)
+
+    assert torch.autograd.gradcheck(
+        lambda d, ds, sx, sy, a, w, o: MakeSpiderPupil(
+            n_res,
+            device=device,
+            D=d,
+            D_sec=ds,
+            shift_x=sx,
+            shift_y=sy,
+            spider_angles=a,
+            spider_widths=w,
+            spider_offsets=o,
+            tau=tau,
+            grid_diameter=grid_d,
+        ),
+        (D2, D_sec2, sx2, sy2, ang2, wid2, off2),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
