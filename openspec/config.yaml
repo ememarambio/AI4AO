@@ -1,0 +1,35 @@
+schema: spec-driven
+
+context: |
+  Project context: Brownfield scientific repository connected to AI4AO, a pytorch
+  implementation of differentiable optics for digital-twin fitting and AI controller
+  training.
+  Current objective: Implement a differentiable (torch.autograd-compatible)
+  Shack-Hartmann wavefront sensor (SH-WFS) in PyTorch that integrates cleanly
+  with the repository's existing optical conventions, pupil masks, and test suite.
+  It must be able to fit rotation between the MLA and detector, and possible 
+  aberrations from misalignments. For reference, see the existing deformable mirror
+  free parameters.
+
+rules:
+  proposal:
+    - Identify exact integration points with existing repository modules and classes.
+    - Keep changes scoped strictly to the feature without breaking existing public APIs.
+  specs:
+    - Specify explicit physical units (rad, m, nm, arcsec), coordinate axes, and tensor shapes.
+    - Express optical and autograd invariants as testable GIVEN/WHEN/THEN scenarios with numerical tolerances.
+  design:
+    - Document vectorized subaperture propagation (batched torch.fft) and FFT centering conventions.
+    - Specify how centroid/slope extraction preserves smooth gradients (e.g., weighted CoG, softplus thresholding, or correlation) and avoids NaN gradients on unilluminated/masked subapertures.
+  tasks:
+    - Pair every optical/PyTorch implementation step with an analytical or gradcheck pytest task.
+
+operations:
+  apply:
+    guidance:
+      - Follow existing repository code style, typing, device (cpu/cuda/mps), and dtype conventions.
+      - Run targeted pytest unit tests after each task before running the full test suite.
+      - Commit atomically after each logical task group in tasks.md once its pytest checks pass; never commit failing tests or mix unrelated refactors.
+  archive:
+    guidance:
+      - Ensure `openspec validate` and `pytest` pass cleanly before syncing specs.
