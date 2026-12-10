@@ -792,7 +792,7 @@ def test_misreg_shift_offsets_reference_centroids(device):
         "Wavelength": 500e-9,
         "nSubap": 4,
         "nPixPerSubap": 10,
-        "sampling": 1.25,
+        "sampling": 0.8,
         "centralObstruction": 0.0,
         "useNoise": False,
     }
@@ -1604,3 +1604,171 @@ def test_spider_occluded_subapertures_finite_gradients_through_shwfs(device):
         assert tensor.grad is not None, f"{name} got no gradient"
         assert torch.isfinite(tensor.grad).all(), f"{name} got non-finite gradient"
         assert not torch.allclose(tensor.grad, torch.zeros_like(tensor.grad)), f"{name} got zero grad"
+
+
+# ---------------------------------------------------------------------------
+# MFT propagator: wide-FoV auto-upsampling, weighted polychromatic, float32 & cache
+# ---------------------------------------------------------------------------
+
+def test_wide_fov_beyond_coarse_pupil_nyquist_no_grating_lobes(device):
+    # Exact spec.md scenario:
+    # Coarse pupil grid Nres = 16, nSubap = 4 (n_sub_px = 4 -> raw Nyquist = 4 lambda/d_sub),
+    # nPixPerSubap = 12, sampling = 1.0 (FoV = 12 lambda/d_sub > 4),
+    # pure linear +x tilt of +3.5 lambda/d_sub (+3.5 px, exceeding raw +-2 lambda/d_sub Nyquist).
+    d_tel = 1.0
+    n_subap = 4
+    n_res = 16
+    wl = 500e-9
+    d_sub = d_tel / n_subap
+    n_pix_per_subap = 12
+    sampling = 1.0
+
+    params = {
+        "Nres": n_res,
+        "D": d_tel,
+        "Wavelength": wl,
+        "nSubap": n_subap,
+        "nPixPerSubap": n_pix_per_subap,
+        "sampling": sampling,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+
+    # +3.5 lambda / d_sub across each subaperture -> alpha = 3.5 * wl / d_sub
+    alpha = 3.5 * wl / d_sub
+    opd_tilt = _linear_x_tilt_opd(2, n_res, d_tel, alpha, device)
+
+    with torch.no_grad():
+        frame = wfs(opd_tilt)
+        slopes = wfs.ExtractSlopes(frame)
+
+    sub_illum = (
+        wfs.pupil.float()
+        .view(n_subap, wfs.n_sub_px, n_subap, wfs.n_sub_px)
+        .permute(0, 2, 1, 3)
+        .mean(dim=(-2, -1))
+    )
+    interior = (sub_illum == 1.0) & wfs.valid_subaps
+    assert interior.sum().item() == 4
+
+    sx_int = slopes[:, 0, interior]
+    sy_int = slopes[:, 1, interior]
+    assert torch.allclose(sx_int, torch.full_like(sx_int, 3.5), atol=0.15)
+    assert torch.allclose(sy_int, torch.zeros_like(sy_int), atol=1e-4)
+
+    # No phantom grating-lobe peak on the negative-x side (cols 0..3 of each 12-px box)
+    P = n_pix_per_subap
+    boxes = frame.reshape(2, n_subap, P, n_subap, P).movedim(-3, -2)
+    int_boxes = boxes[:, interior]  # (2, 4, 12, 12)
+    assert float(int_boxes[..., :4].max().item()) < 0.05 * float(int_boxes.max().item())
+
+
+def test_polychromatic_weighted_band_and_set_wavelength_validation(device):
+    # Exact spec.md scenario:
+    # wavelength = [550e-9, 700e-9, 850e-9], wavelengthWeights = [0.2, 0.5, 0.3],
+    # useNoise = False -> wfs(opd) matches normalized 0.2 * I_0 + 0.5 * I_1 + 0.3 * I_2
+    # within atol = 1e-6.
+    wls = [550e-9, 700e-9, 850e-9]
+    weights = [0.2, 0.5, 0.3]
+
+    params = {
+        "Nres": 24,
+        "D": 1.0,
+        "Wavelength": wls,
+        "wavelengthWeights": weights,
+        "nSubap": 6,
+        "nPixPerSubap": 16,
+        "sampling": 0.5,  # wide unvignetted FoV captures >99.9% spot flux at all wavelengths
+        "spotCrosstalk": True,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+    opd = 40e-9 * torch.randn(2, 24, 24, device=device)
+
+    with torch.no_grad():
+        frame_weighted = wfs(opd)
+        per_channel = wfs.Propagator(opd, collapse_wvl=False)  # (2, 3, Npix, Npix)
+
+    assert per_channel.shape == (2, 3, wfs.Npix, wfs.Npix)
+    expected = (
+        0.2 * per_channel[:, 0]
+        + 0.5 * per_channel[:, 1]
+        + 0.3 * per_channel[:, 2]
+    )
+    expected = expected / expected.sum(dim=(-2, -1), keepdim=True)
+    assert torch.allclose(frame_weighted, expected, atol=1e-6)
+
+    # SetWavelength updates wavelength + weights atomically and clears MFT cache
+    wfs.SetWavelength([600e-9, 800e-9], weights=[0.25, 0.75])
+    assert wfs.wavelength.numel() == 2
+    assert torch.allclose(
+        wfs.wavelength_weights.cpu(), torch.tensor([0.25, 0.75]), atol=1e-7
+    )
+    assert len(wfs._mft_kernel_cache) == 1  # rebuilt once inside RebuildMaskAndReference
+
+    # Changing wavelength to a different length via property resets mismatched weights to None
+    wfs.wavelength = [500e-9, 650e-9, 800e-9]
+    assert wfs.wavelength_weights is None
+
+    # Validation errors on invalid wavelengthWeights
+    with pytest.raises(ValueError, match="length"):
+        wfs.wavelength_weights = [0.5, 0.5]
+    with pytest.raises(ValueError, match="non-negative"):
+        wfs.wavelength_weights = [0.5, -0.1, 0.6]
+    with pytest.raises(ValueError, match="positive total weight"):
+        wfs.wavelength_weights = [0.0, 0.0, 0.0]
+    with pytest.raises(ValueError, match="finite"):
+        wfs.wavelength_weights = [0.5, float("nan"), 0.5]
+    with pytest.raises(ValueError, match="real-valued"):
+        wfs.wavelength_weights = torch.tensor([1.0 + 0j, 1.0, 1.0])
+
+
+def test_mft_float32_native_oversample_and_kernel_cache(device):
+    params = {
+        "Nres": 32,
+        "D": 1.0,
+        "Wavelength": [600e-9, 800e-9],
+        "nSubap": 4,
+        "nPixPerSubap": 6,
+        "sampling": 1.5,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+    assert not hasattr(wfs, "_ResampleSubapSpots")
+
+    # Pure float32 forward and backward (no float64 intermediates)
+    opd = (50e-9 * torch.randn(2, 32, 32, device=device, dtype=torch.float32)).requires_grad_()
+    frame = wfs(opd)
+    assert frame.dtype == torch.float32
+    assert torch.isfinite(frame).all()
+    torch.var(frame, dim=(-2, -1)).sum().backward()
+    assert opd.grad is not None
+    assert opd.grad.dtype == torch.float32
+    assert torch.isfinite(opd.grad).all()
+    assert not torch.allclose(opd.grad, torch.zeros_like(opd.grad))
+
+    # Kernel LRU cache hits on repeated calls and clears on wavelength change
+    assert len(wfs._mft_kernel_cache) == 1
+    cached_key, cached_tensor = next(iter(wfs._mft_kernel_cache.items()))
+    with torch.no_grad():
+        _ = wfs(opd.detach())
+    assert len(wfs._mft_kernel_cache) == 1
+    assert wfs._mft_kernel_cache[cached_key] is cached_tensor
+
+    wfs.wavelength = [550e-9, 750e-9]
+    assert cached_key not in wfs._mft_kernel_cache
+
+    # Explicit mftOversample override and validation
+    wfs_os = ShackHartmannWFS(dict(params, mftOversample=4), device).eval()
+    assert wfs_os.mftOversample == 4
+    with torch.no_grad():
+        f_os = wfs_os(opd.detach())
+    assert f_os.dtype == torch.float32
+    assert torch.allclose(f_os.sum(dim=(-2, -1)), torch.ones(2, device=device), atol=1e-5)
+
+    for bad_os in (0, -2, True, 2.5):
+        with pytest.raises(ValueError, match="mftOversample"):
+            ShackHartmannWFS(dict(params, mftOversample=bad_os), device)

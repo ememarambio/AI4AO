@@ -1,10 +1,10 @@
+from collections import OrderedDict
 import math
 
 import numpy as np
 import torch  # type: ignore[import]
 import torch.nn as nn  # type: ignore[import]
 import torch.nn.functional as F  # type: ignore[import]
-from torch.fft import fft2, fftshift, ifftshift  # type: ignore[import]
 
 from .TorchPropagator import WFS
 from .Utils import CenterCrop, MakePupil
@@ -88,7 +88,9 @@ class ShackHartmannWFS(WFS):
     and ``Propagator(opd, pupil)`` always return flux-normalized 2D detector
     spot-array frames of shape ``(B, Npix, Npix)`` (or ``(B, Nwave, Npix, Npix)``
     when ``collapse_wvl=False``), propagating all batch elements, wavelengths,
-    and ``nSubap x nSubap`` lenslets via vectorized batched ``torch.fft.fft2``.
+    and ``nSubap x nSubap`` lenslets via a batched two-``bmm`` Matrix Fourier
+    Transform (MFT) with sub-pixel detector box integration and automatic
+    per-subaperture wide-FoV upsampling.
 
     Subaperture spot spacing on the detector is controlled either directly by
     ``WFSParams["sampling"]`` in pixels per ``lambda_c / d_sub`` (where
@@ -130,8 +132,11 @@ class ShackHartmannWFS(WFS):
             mask of shape ``(nSubap, nSubap)``), ``centroidThreshold``
             (default ``None``), ``centroidSoftness`` (default ``50.0``),
             ``centroidWindow`` (default ``None``), ``FlipLeftRight`` (default
-            ``False``), ``FlipTopBottom`` (default ``False``), and
-            ``nSubapModes`` (default ``3``: defocus and astigmatisms).
+            ``False``), ``FlipTopBottom`` (default ``False``), ``nSubapModes``
+            (default ``3``: defocus and astigmatisms), ``mftOversample``
+            (positive int sub-pixel factor or ``None`` for adaptive Nyquist),
+            and ``wavelengthWeights`` (optional 1-D non-negative spectral
+            weights matching ``Wavelength``).
         device : str or torch.device
             Device on which module buffers and parameters live.
         misreg : dict, optional
@@ -226,6 +231,20 @@ class ShackHartmannWFS(WFS):
                 f"nSubapModes must be non-negative, got {n_subap_modes}"
             )
 
+        raw_mft_os = ParamsDict.get("mftOversample", None)
+        if raw_mft_os is not None:
+            if (
+                isinstance(raw_mft_os, bool)
+                or not isinstance(raw_mft_os, (int, np.integer))
+                or int(raw_mft_os) < 1
+            ):
+                raise ValueError(
+                    f"mftOversample must be a positive integer >= 1 or None, got {raw_mft_os!r}"
+                )
+            mft_oversample = int(raw_mft_os)
+        else:
+            mft_oversample = None
+
         # Pass a minimal safe base dict to WFS.__init__ (avoiding unused large
         # Nres * sampling mask grids and missing 'sampling' keys).
         base_params = dict(ParamsDict)
@@ -245,6 +264,7 @@ class ShackHartmannWFS(WFS):
         self.f_lenslet = f_lenslet
         self.pixelSize = pixel_size
         self.sampling = sampling
+        self.mftOversample = mft_oversample
         self.spotCrosstalk = bool(ParamsDict.get("spotCrosstalk", False))
         self.lightThreshold = light_threshold
         self.centroidThreshold = centroid_threshold
@@ -254,6 +274,18 @@ class ShackHartmannWFS(WFS):
         self._flip_lr = bool(ParamsDict.get("FlipLeftRight", False))
         self._flip_tb = bool(ParamsDict.get("FlipTopBottom", False))
         self._per_subap_calibration = bool(per_subap_calibration)
+
+        # Bounded LRU caches for MFT kernels and per-subaperture upsampling matrices.
+        self._mft_kernel_cache = OrderedDict()
+        self._upsample_matrix_cache = OrderedDict()
+
+        # Optional per-wavelength spectral flux weights (non-persistent buffer).
+        self.register_buffer("_wavelength_weights", None, persistent=False)
+        raw_wl_weights = ParamsDict.get("wavelengthWeights", None)
+        if raw_wl_weights is not None:
+            self._buffers["_wavelength_weights"] = self._validate_wavelength_weights(
+                raw_wl_weights
+            )
 
         self.n_sub_px = math.ceil(self.Nres / self.nSubap)
         self.N_eff = self.nSubap * self.n_sub_px
@@ -357,14 +389,44 @@ class ShackHartmannWFS(WFS):
         """Number of valid illuminated subapertures."""
         return int(self.valid_subaps.sum().item())
 
-    @property
-    def wavelength(self):
-        return self._wavelength
+    def _validate_wavelength_weights(self, weights, n_wave=None):
+        """Validate optional 1-D real, finite, non-negative spectral weights."""
+        if weights is None:
+            return None
+        if n_wave is None:
+            n_wave = int(self._wavelength.numel())
+        if torch.is_tensor(weights):
+            if torch.is_complex(weights):
+                raise ValueError("wavelengthWeights must be real-valued, got complex tensor")
+            target_device = self._current_device()
+            if weights.is_floating_point():
+                w = weights.to(device=target_device)
+            else:
+                w = weights.to(device=target_device, dtype=self._default_float_dtype())
+        else:
+            if np.iscomplexobj(np.asarray(weights)):
+                raise ValueError("wavelengthWeights must be real-valued, got complex array")
+            w = torch.as_tensor(
+                weights, device=self._current_device(), dtype=self._default_float_dtype()
+            )
+        if w.dim() != 1 or w.shape[0] != n_wave:
+            raise ValueError(
+                f"wavelengthWeights must be a 1-D sequence of length {n_wave}, "
+                f"got shape {tuple(w.shape)}"
+            )
+        if not torch.isfinite(w).all():
+            raise ValueError("wavelengthWeights must contain only finite values")
+        if torch.any(w < 0):
+            raise ValueError("wavelengthWeights must be non-negative")
+        if not torch.any(w > 0):
+            raise ValueError("wavelengthWeights must have strictly positive total weight")
+        return w
 
-    @wavelength.setter
-    def wavelength(self, value):
-        """Scalar sensing wavelength (m) or 1-D tensor of wavelengths, preserving
-        floating precision (e.g. ``float64``) and autograd graphs."""
+    def _clear_mft_cache(self):
+        if hasattr(self, "_mft_kernel_cache"):
+            self._mft_kernel_cache.clear()
+
+    def _parse_wavelength_tensor(self, value):
         target_device = self._current_device()
         if torch.is_tensor(value):
             if torch.is_complex(value):
@@ -374,6 +436,8 @@ class ShackHartmannWFS(WFS):
             else:
                 t = value.to(device=target_device, dtype=self._default_float_dtype())
         else:
+            if np.iscomplexobj(np.asarray(value)):
+                raise ValueError("wavelength must be real and positive")
             t = torch.as_tensor(
                 value, device=target_device, dtype=self._default_float_dtype()
             )
@@ -381,14 +445,66 @@ class ShackHartmannWFS(WFS):
             raise ValueError(
                 "wavelength must be scalar (0-d) or a 1-D tensor of wavelengths"
             )
-        if not torch.all(t > 0):
+        if not torch.isfinite(t).all() or not torch.all(t > 0):
             raise ValueError("wavelength must be real and positive")
-        t = t.reshape(-1)
+        return t.reshape(-1)
+
+    @property
+    def wavelength(self):
+        return self._wavelength
+
+    @wavelength.setter
+    def wavelength(self, value):
+        """Scalar sensing wavelength (m) or 1-D tensor of wavelengths, preserving
+        floating precision (e.g. ``float64``) and autograd graphs."""
+        t = self._parse_wavelength_tensor(value)
         if "_wavelength" in self._buffers:
             self._buffers["_wavelength"] = t
         else:
             self.register_buffer("_wavelength", t, persistent=False)
 
+        self._clear_mft_cache()
+        if (
+            "_wavelength_weights" in self._buffers
+            and self._buffers["_wavelength_weights"] is not None
+            and self._buffers["_wavelength_weights"].numel() != t.numel()
+        ):
+            self._buffers["_wavelength_weights"] = None
+
+        if getattr(self, "initialized", False):
+            self.RebuildMaskAndReference()
+
+    @property
+    def wavelength_weights(self):
+        """Optional 1-D per-wavelength spectral flux weights, or ``None`` for equal weights."""
+        return self._wavelength_weights
+
+    @wavelength_weights.setter
+    def wavelength_weights(self, value):
+        w = self._validate_wavelength_weights(value)
+        if "_wavelength_weights" in self._buffers:
+            self._buffers["_wavelength_weights"] = w
+        else:
+            self.register_buffer("_wavelength_weights", w, persistent=False)
+        self._RebuildAfterSet()
+
+    def SetWavelength(self, wavelength, weights=None):
+        """
+        Atomically update sensing ``wavelength`` (m) and optional spectral
+        ``weights``, invalidating cached MFT kernels and refreshing the
+        reference frame once.
+        """
+        t = self._parse_wavelength_tensor(wavelength)
+        w = self._validate_wavelength_weights(weights, n_wave=int(t.numel()))
+        if "_wavelength" in self._buffers:
+            self._buffers["_wavelength"] = t
+        else:
+            self.register_buffer("_wavelength", t, persistent=False)
+        if "_wavelength_weights" in self._buffers:
+            self._buffers["_wavelength_weights"] = w
+        else:
+            self.register_buffer("_wavelength_weights", w, persistent=False)
+        self._clear_mft_cache()
         if getattr(self, "initialized", False):
             self.RebuildMaskAndReference()
 
@@ -855,93 +971,146 @@ class ShackHartmannWFS(WFS):
         finally:
             self.useNoise = temp_use_noise
 
-    def _ResampleSubapSpots(self, I_fft, scale_wl, M):
-        """Flux-conserving summed-area-table resampling of FFT subaperture spots.
+    def _get_upsample_matrices(self, n_eff, device, work_dtype):
+        """Build or fetch cached 1-D separable per-subaperture upsampling
+        matrices ``(L_opd, L_amp)`` of shape ``(n_eff, n_sub_px)``.
+
+        - ``L_amp`` uses border-clamped bilinear weights in ``[0, 1]`` (zero
+          bleed across adjacent lenslet boundaries).
+        - ``L_opd`` keeps fractional coordinate ``alpha`` unclamped on the outer
+          half-pixel so pure linear wavefront tilts extrapolate with exact slope
+          across ``[-1/2, +1/2]`` (falling back to ``L_amp`` when ``n_sub_px == 1``).
+        """
+        n_sub = self.n_sub_px
+        key = (n_sub, n_eff, str(device), work_dtype)
+        cached = self._upsample_matrix_cache.get(key)
+        if cached is not None:
+            self._upsample_matrix_cache.move_to_end(key)
+            return cached
+
+        x_r = (
+            torch.arange(n_eff, device=device, dtype=work_dtype)
+            - (n_eff - 1) / 2.0
+        ) / float(n_eff)
+        t = x_r * float(n_sub) + (n_sub - 1) / 2.0
+
+        if n_sub == 1:
+            L_amp = torch.ones((n_eff, 1), device=device, dtype=work_dtype)
+            L_opd = L_amp
+        else:
+            rows = torch.arange(n_eff, device=device)
+
+            t_c = t.clamp(0.0, float(n_sub - 1))
+            i0_a = torch.floor(t_c).long().clamp(0, n_sub - 2)
+            alpha_a = t_c - i0_a.to(dtype=work_dtype)
+            L_amp = torch.zeros((n_eff, n_sub), device=device, dtype=work_dtype)
+            L_amp[rows, i0_a] = 1.0 - alpha_a
+            L_amp[rows, i0_a + 1] = alpha_a
+
+            i0_o = torch.floor(t).long().clamp(0, n_sub - 2)
+            alpha_o = t - i0_o.to(dtype=work_dtype)
+            L_opd = torch.zeros((n_eff, n_sub), device=device, dtype=work_dtype)
+            L_opd[rows, i0_o] = 1.0 - alpha_o
+            L_opd[rows, i0_o + 1] = alpha_o
+
+        self._upsample_matrix_cache[key] = (L_opd, L_amp)
+        if len(self._upsample_matrix_cache) > 16:
+            self._upsample_matrix_cache.popitem(last=False)
+        return L_opd, L_amp
+
+    def _get_mft_kernel(self, n_eff, N_f, k, s_wl, device, work_dtype):
+        """Build or fetch cached polychromatic 1-D MFT kernel ``K`` of shape
+        ``(Nwave, n_eff, N_f)`` with ``K[w, p, j] = exp(-2*pi*i * x_p * u_j(w))``."""
+        cacheable = not s_wl.requires_grad
+        if cacheable:
+            s_key = tuple(float(v) for v in s_wl.detach().cpu().tolist())
+            key = (n_eff, N_f, k, s_key, str(device), work_dtype)
+            cached = self._mft_kernel_cache.get(key)
+            if cached is not None:
+                self._mft_kernel_cache.move_to_end(key)
+                return cached
+
+        x_p = (
+            torch.arange(n_eff, device=device, dtype=work_dtype)
+            - (n_eff - 1) / 2.0
+        ) / float(n_eff)  # (n_eff,)
+        u_px = (
+            torch.arange(N_f, device=device, dtype=work_dtype)
+            - (N_f - 1) / 2.0
+        ) / float(k)  # (N_f,) in detector pixels relative to center
+        u_j = u_px.view(1, 1, N_f) / s_wl.view(-1, 1, 1)  # (Nwave, 1, N_f) in lambda/d_sub
+        ang = (-2.0 * math.pi) * (x_p.view(1, n_eff, 1) * u_j)  # (Nwave, n_eff, N_f)
+        K = torch.complex(torch.cos(ang), torch.sin(ang)).contiguous()
+
+        if cacheable:
+            self._mft_kernel_cache[key] = K
+            if len(self._mft_kernel_cache) > 16:
+                self._mft_kernel_cache.popitem(last=False)
+        return K
+
+    def _PropagateSubapsMFT(
+        self, u_sub, s_wl, M, k, collapse_wvl, work_dtype
+    ):
+        """Propagate subaperture fields via two dense ``torch.bmm`` MFT GEMMs
+        with exact ``k x k`` sub-pixel box integration and Parseval scaling.
 
         Parameters
         ----------
-        I_fft : torch.Tensor
-            FFT-plane intensities of shape
-            ``(B, Nwave, nSubap, nSubap, N_fft, N_fft)``, with the zero-frequency
-            optical axis at index ``N_fft // 2``.
-        scale_wl : torch.Tensor
-            FFT bins per detector pixel for each wavelength, shape ``(Nwave,)``:
-            ``(N_fft / n_sub_px) / s_wl``.
+        u_sub : torch.Tensor
+            Complex subaperture pupil fields of shape
+            ``(B, Nwave, nSubap, nSubap, n_eff, n_eff)``.
+        s_wl : torch.Tensor
+            Effective detector sampling per wavelength ``(Nwave,)`` in
+            pixels per ``lambda / d_sub``.
         M : int
             Target square MLA tile width in detector pixels.
+        k : int
+            Sub-pixel oversampling factor per detector pixel (``N_f = k * M``).
+        collapse_wvl : bool
+            When ``True``, apply normalized ``wavelengthWeights`` (if set) and
+            collapse across ``Nwave`` prior to MLA assembly / detector warping.
+        work_dtype : torch.dtype
+            Real working floating dtype (``float32`` or ``float64``).
 
         Returns
         -------
         torch.Tensor
-            Resampled subaperture spot tiles of shape
-            ``(B, Nwave, nSubap, nSubap, M, M)``, in ``I_fft.dtype``, with
-            unaberrated spots centered symmetrically at ``(M - 1) / 2``.
+            Subaperture spot tiles of shape
+            ``(B, 1 if (collapse_wvl and Nwave > 1) else Nwave, nSubap, nSubap, M, M)``.
         """
-        B, Nwave, n_sy, n_sx, N_fft, _ = I_fft.shape
-        device = I_fft.device
-        orig_dtype = I_fft.dtype
+        B, Nwave, n_sy, n_sx, n_eff, _ = u_sub.shape
+        device = u_sub.device
+        N_f = k * M
+        n_tiles = n_sy * n_sx
 
-        # Append the periodic Nyquist row/col (index 0) at index N_fft so the
-        # (N_fft + 1) x (N_fft + 1) grid is strictly symmetric around N_fft // 2,
-        # preserving both exact even/odd reflection symmetry and Parseval energy
-        # across the full Nyquist band [0, N_fft].
-        I_sym = torch.cat([I_fft, I_fft[..., :1]], dim=-1)
-        I_sym = torch.cat([I_sym, I_sym[..., :1, :]], dim=-2)
-        N_sym = N_fft + 1
+        K = self._get_mft_kernel(n_eff, N_f, k, s_wl, device, work_dtype)  # (Nwave, n_eff, N_f)
 
-        # Move Nwave to dim 0 so all B * nSubap * nSubap tiles per wavelength
-        # share one (M + 1, M + 1, 2) sampling grid in a single grid_sample call.
-        flat = (
-            I_sym.permute(1, 0, 2, 3, 4, 5)
-            .reshape(Nwave, B * n_sy * n_sx, N_sym, N_sym)
-            .to(dtype=torch.float64)
+        # Two-bmm separable 2-D MFT: ufocal = K^T @ u_sub @ K
+        u1 = u_sub.permute(1, 4, 0, 2, 3, 5).reshape(
+            Nwave, n_eff, B * n_tiles * n_eff
+        )
+        y1 = torch.bmm(K.transpose(-1, -2).contiguous(), u1)
+        e2 = torch.bmm(y1.reshape(Nwave, N_f * B * n_tiles, n_eff), K)
+        ufocal = e2.reshape(Nwave, N_f, B, n_sy, n_sx, N_f).permute(
+            2, 0, 3, 4, 1, 5
         )
 
-        # sat[..., a, b] integrates pixels [0, a) x [0, b), i.e., up to
-        # coordinate (a - 0.5, b - 0.5).
-        sat = F.pad(flat.cumsum(dim=-2).cumsum(dim=-1), (1, 0, 1, 0))
+        # Parseval-normalized sub-pixel intensity (real^2 + imag^2 avoids 0/0
+        # abs() gradient singularities on dark/occluded subapertures).
+        inv_scale2 = 1.0 / (
+            float(n_eff * k) * s_wl.view(1, Nwave, 1, 1, 1, 1)
+        ).pow(2)
+        if collapse_wvl and self._wavelength_weights is not None:
+            w_spec = self._wavelength_weights.to(device=device, dtype=work_dtype)
+            w_hat = w_spec / w_spec.sum()
+            inv_scale2 = inv_scale2 * w_hat.view(1, Nwave, 1, 1, 1, 1)
 
-        # Pixel edges anchored at geometric center M / 2.0:
-        # edges(k, wl) = N_fft // 2 + (k - M / 2.0) * scale_wl
-        k = torch.arange(M + 1, device=device, dtype=torch.float64)
-        edges = (N_fft // 2) + (k.view(1, -1) - M / 2.0) * scale_wl.to(
-            dtype=torch.float64
-        ).view(-1, 1)  # (Nwave, M + 1)
+        I_subpx = (ufocal.real.pow(2) + ufocal.imag.pow(2)) * inv_scale2
+        spots = I_subpx.reshape(B, Nwave, n_sy, n_sx, M, k, M, k).sum(dim=(-3, -1))
 
-        # sat index a = edges + 0.5; align_corners=True maps [0, N_sym] -> [-1, 1].
-        norm = 2.0 * (edges + 0.5) / N_sym - 1.0  # (Nwave, M + 1)
-        grid = torch.stack(
-            [
-                norm.unsqueeze(1).expand(-1, M + 1, -1),  # x varies along cols
-                norm.unsqueeze(2).expand(-1, -1, M + 1),  # y varies along rows
-            ],
-            dim=-1,
-        )  # (Nwave, M + 1, M + 1, 2)
-
-        corners = F.grid_sample(
-            sat,
-            grid,
-            mode="bilinear",
-            align_corners=True,
-            padding_mode="border",
-        )  # (Nwave, B * n_sy * n_sx, M + 1, M + 1)
-
-        out = (
-            corners[..., 1:, 1:]
-            - corners[..., :-1, 1:]
-            - corners[..., 1:, :-1]
-            + corners[..., :-1, :-1]
-        )
-        # Guard tiny negative floating-point cancellation (~ -1e-17) in zero regions.
-        out = out.clamp_min(0.0)
-
-        out = (
-            out.to(dtype=orig_dtype)
-            .reshape(Nwave, B, n_sy, n_sx, M, M)
-            .permute(1, 0, 2, 3, 4, 5)
-            .contiguous()
-        )
-        return out
+        if collapse_wvl and spots.shape[1] > 1:
+            spots = spots.sum(dim=1, keepdim=True)
+        return spots
 
     def _assemble_mla_plane(self, spots):
         """Assemble subaperture spot tiles into the ``(B, Nwave, N_mla, N_mla)``
@@ -1097,6 +1266,13 @@ class ShackHartmannWFS(WFS):
         work_dtype = opd.dtype if opd.is_floating_point() else torch.float32
         if self._wavelength.is_floating_point():
             work_dtype = torch.promote_types(work_dtype, self._wavelength.dtype)
+        if (
+            self._wavelength_weights is not None
+            and self._wavelength_weights.is_floating_point()
+        ):
+            work_dtype = torch.promote_types(
+                work_dtype, self._wavelength_weights.dtype
+            )
         if pupil_in.is_floating_point():
             work_dtype = torch.promote_types(work_dtype, pupil_in.dtype)
         if self.pupil.is_floating_point():
@@ -1108,6 +1284,34 @@ class ShackHartmannWFS(WFS):
         wl = self._wavelength.to(dtype=work_dtype)
         Nwave = wl.shape[0]
         wavenumber = 2.0 * torch.pi / wl.view(1, Nwave, 1, 1)
+
+        # Per-wavelength detector sampling (px / (lambda / d_sub)) and MFT sizing.
+        lambda_c = 0.5 * (wl.min() + wl.max())
+        s_wl = self.sampling * (wl / lambda_c)
+
+        P = self.nPixPerSubap
+        # For crosstalk, use 2*P when P is even and 2*P - 1 when P is odd so
+        # every tile remains symmetrically centered on (P - 1) / 2 after cropping.
+        M = (2 * P - (P % 2)) if self.spotCrosstalk else P
+
+        s_min = float(s_wl.detach().min().item())
+        n_eff = (
+            self.n_sub_px
+            if (M / s_min <= self.n_sub_px)
+            else (math.ceil(M / s_min) + 2)
+        )
+        k = (
+            int(self.mftOversample)
+            if self.mftOversample is not None
+            else max(2, math.ceil(2.0 / s_min))
+        )
+        N_f = k * M
+        if n_eff > 2048 or N_f > 2048:
+            raise ValueError(
+                f"Derived subaperture MFT/N_fft grid (n_eff={n_eff}, N_f={N_f}) exceeds the "
+                f"2048 safety limit (n_sub_px={self.n_sub_px}, M={M}, sampling={self.sampling:.4g}). "
+                "Check 'sampling' or 'f_lenslet'/'pixelSize'/'D' units (all in meters)."
+            )
 
         amp = (
             self.pupil.to(dtype=work_dtype).view(1, 1, self.Nres, self.Nres)
@@ -1162,53 +1366,22 @@ class ShackHartmannWFS(WFS):
         else:
             total_opd_sub = opd_sub
 
+        # Automatic per-subaperture upsampling before phasor formation whenever
+        # the requested tile FoV exceeds the coarse pupil Nyquist M / s_min > n_sub_px.
+        if n_eff > self.n_sub_px:
+            L_opd, L_amp = self._get_upsample_matrices(n_eff, opd.device, work_dtype)
+            total_opd_sub = L_opd @ total_opd_sub @ L_opd.transpose(-1, -2)
+            amp_sub = L_amp @ amp_sub @ L_amp.transpose(-1, -2)
+
         # Form complex subaperture field in float32->complex64 or float64->complex128.
         phase_sub = wavenumber.view(1, Nwave, 1, 1, 1, 1) * total_opd_sub
         u_sub = torch.complex(
             amp_sub * torch.cos(phase_sub), amp_sub * torch.sin(phase_sub)
         ).contiguous()
-        B = u_sub.shape[0]
 
-        # Per-wavelength detector sampling (px / (lambda / d_sub)) and FFT grid.
-        lambda_c = 0.5 * (wl.min() + wl.max())
-        s_wl = self.sampling * (wl / lambda_c)
-
-        P = self.nPixPerSubap
-        # For crosstalk, use 2*P when P is even and 2*P - 1 when P is odd so
-        # every tile remains symmetrically centered on (P - 1) / 2 after cropping.
-        M = (2 * P - (P % 2)) if self.spotCrosstalk else P
-
-        s_max = float(s_wl.max().detach().item())
-        s_min = float(s_wl.min().detach().item())
-        N_fft = 2 * math.ceil(
-            0.5
-            * max(
-                2.0 * self.n_sub_px * s_max,
-                M * self.n_sub_px / s_min,
-                float(self.n_sub_px),
-            )
+        spots = self._PropagateSubapsMFT(
+            u_sub, s_wl, M, k, collapse_wvl, work_dtype
         )
-        if N_fft > 2048:
-            raise ValueError(
-                f"Derived subaperture FFT size N_fft={N_fft} exceeds the 2048 safety "
-                f"limit (n_sub_px={self.n_sub_px}, M={M}, sampling={self.sampling:.4g}). "
-                "Check 'sampling' or 'f_lenslet'/'pixelSize'/'D' units (all in meters)."
-            )
-
-        pad_before = N_fft // 2 - self.n_sub_px // 2
-        pad_after = N_fft - self.n_sub_px - pad_before
-        u_pad = F.pad(u_sub, (pad_before, pad_after, pad_before, pad_after))
-
-        # Batched Fraunhofer propagation per subaperture.
-        ufocal = fftshift(
-            fft2(ifftshift(u_pad, dim=(-2, -1)), dim=(-2, -1)), dim=(-2, -1)
-        )
-        # Use real^2 + imag^2 instead of abs()^2 to avoid 0/0 NaN gradients on
-        # dark/occluded subapertures where ufocal == 0 + 0j.
-        I_fft = (ufocal.real.pow(2) + ufocal.imag.pow(2)) / float(N_fft * N_fft)
-
-        scale_wl = (float(N_fft) / float(self.n_sub_px)) / s_wl
-        spots = self._ResampleSubapSpots(I_fft, scale_wl, M)
 
         I_mla = self._assemble_mla_plane(spots)
         I_det = self._warp_mla_to_detector(I_mla)
