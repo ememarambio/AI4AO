@@ -13,11 +13,10 @@ import numpy as np
 
 
 # Subaru AO188+IRCS pupil and 32 x 32 Shack-Hartmann WFS parameters
-_PI = 3.141592653589793
 _D = 7.92223            # Primary diameter [m]
 _D_SEC = 2.59767        # Secondary obstruction diameter [m]
 _N_SUBAP = 32           # Lenslets across pupil diameter
-_WAVELENGTH = 700e-9    # R-band sensing wavelength [m]
+_WAVELENGTH = 700e-9    # R-band band-center sensing wavelength [m] (scalar for DM/Atmos)
 _PIXEL_SCALE_ARCSEC = 0.57  # Detector plate scale [arcsec / px]
 
 WFSParams = dict(
@@ -26,13 +25,8 @@ WFSParams = dict(
         "D": _D,
         "Wavelength": _WAVELENGTH,
         "nSubap": _N_SUBAP,
-        "nPixPerSubap": 7,  # 32 * 7 = 224 x 224 SH detector frame
-        # Pixels per (lambda / d_sub), matching SPECULA's 0.57"/px (~1.023178)
-        "sampling": (
-            (_WAVELENGTH / (_D / _N_SUBAP))
-            * (180.0 * 3600.0 / _PI)
-            / _PIXEL_SCALE_ARCSEC
-        ),
+        "nPixPerSubap": 7,  # 32 * 7 = 224 x 224 SH detector frame (3.99" subap FoV)
+        "pixelScale": _PIXEL_SCALE_ARCSEC,  # Direct sky plate scale [arcsec/px] (~1.02318 px/(lambda/d_sub) @ 700 nm)
         "spotCrosstalk": True,  # 2x subaperture FoV overlap-add (fov_ovs_coeff = 2.0)
         "centralObstruction": _D_SEC / _D,
         "lightThreshold": 0.5,
