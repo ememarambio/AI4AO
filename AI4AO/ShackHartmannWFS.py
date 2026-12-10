@@ -10,6 +10,35 @@ from .TorchPropagator import WFS
 from .Utils import CenterCrop, MakePupil
 from .paths import ensure_parent
 
+_RAD2ARCSEC = 180.0 * 3600.0 / math.pi
+
+
+def _parse_positive_scale(value, name, device=None):
+    """Validate a positive finite real scalar (Python number or scalar tensor),
+    preserving tensor dtype and ``requires_grad`` when ``value`` requires grad."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive real number, got {value!r}")
+    if torch.is_tensor(value):
+        if value.dtype == torch.bool or torch.is_complex(value):
+            raise ValueError(f"{name} must be real and positive, got {value.dtype} tensor")
+        if value.numel() != 1:
+            raise ValueError(f"{name} must be scalar, got shape {tuple(value.shape)}")
+        val_scalar = float(value.detach().item())
+        if not math.isfinite(val_scalar) or val_scalar <= 0.0:
+            raise ValueError(f"{name} must be finite and positive, got {val_scalar}")
+        if value.requires_grad:
+            out = value.reshape(())
+            if device is not None and out.device != torch.device(device):
+                out = out.to(device=device)
+            return out
+        return val_scalar
+    if isinstance(value, complex):
+        raise ValueError(f"{name} must be real and positive, got {value!r}")
+    val_scalar = float(value)
+    if not math.isfinite(val_scalar) or val_scalar <= 0.0:
+        raise ValueError(f"{name} must be finite and positive, got {val_scalar}")
+    return val_scalar
+
 
 def _noll_to_nm(j):
     """Return Zernike radial order ``n`` and signed azimuthal order ``m`` for Noll index ``j >= 1``."""
@@ -92,12 +121,14 @@ class ShackHartmannWFS(WFS):
     Transform (MFT) with sub-pixel detector box integration and automatic
     per-subaperture wide-FoV upsampling.
 
-    Subaperture spot spacing on the detector is controlled either directly by
-    ``WFSParams["sampling"]`` in pixels per ``lambda_c / d_sub`` (where
-    ``d_sub = D / nSubap`` and ``lambda_c = 0.5 * (wl.min() + wl.max())``), or
-    physically by providing both ``WFSParams["f_lenslet"]`` (m) and
-    ``WFSParams["pixelSize"]`` (m), which derive
-    ``sampling = (lambda_c * f_lenslet / d_sub) / pixelSize``.
+    Subaperture angular scale on the detector is configured via one of five
+    mutually exclusive specifications in ``WFSParams``:
+
+    - ``sampling``: pixels per ``lambda_c / d_sub`` (``d_sub = D / nSubap``),
+    - ``subapFoV``: dimensionless subaperture field of view in ``lambda_c / d_sub``,
+    - ``pixelScale``: fixed sky plate scale in ``arcsec / px``,
+    - ``subapFoV_arcsec``: fixed sky subaperture field of view in ``arcsec``,
+    - ``f_lenslet`` and ``pixelSize``: physical focal length and pixel pitch in ``m``.
 
     Examples
     --------
@@ -124,7 +155,9 @@ class ShackHartmannWFS(WFS):
             grid pixels), ``D`` (telescope diameter, m), ``Wavelength`` (scalar
             or 1-D sensing wavelengths, m), ``nSubap`` (lenslets per side),
             ``nPixPerSubap`` (detector pixels per lenslet side), ``useNoise``
-            (bool), and either ``sampling`` (pixels per ``lambda_c / d_sub``)
+            (bool), and exactly one angular scale specification: ``sampling``
+            (pixels per ``lambda_c / d_sub``), ``subapFoV`` (``lambda_c / d_sub``),
+            ``pixelScale`` (``arcsec / px``), ``subapFoV_arcsec`` (``arcsec``),
             or both ``f_lenslet`` (m) and ``pixelSize`` (m). Optional keys:
             ``centralObstruction`` (default ``0.0``), ``Npix`` (default
             ``nSubap * nPixPerSubap``), ``spotCrosstalk`` (default ``False``),
@@ -163,36 +196,75 @@ class ShackHartmannWFS(WFS):
             raise ValueError(f"nPixPerSubap must be positive, got {n_pix_per_subap}")
 
         d_sub = d_tel / n_subap
-        f_lenslet = ParamsDict.get("f_lenslet", None)
-        pixel_size = ParamsDict.get("pixelSize", None)
-        if (f_lenslet is not None) != (pixel_size is not None):
+        raw_sampling = ParamsDict.get("sampling", None)
+        raw_subap_fov = ParamsDict.get("subapFoV", None)
+        raw_pixel_scale = ParamsDict.get("pixelScale", None)
+        raw_subap_fov_arcsec = ParamsDict.get("subapFoV_arcsec", None)
+        raw_f_lenslet = ParamsDict.get("f_lenslet", None)
+        raw_pixel_size = ParamsDict.get("pixelSize", None)
+
+        if (raw_f_lenslet is not None) != (raw_pixel_size is not None):
             raise ValueError(
                 "Both 'f_lenslet' and 'pixelSize' must be provided together."
             )
 
-        if f_lenslet is not None and pixel_size is not None:
-            f_lenslet = float(f_lenslet)
-            pixel_size = float(pixel_size)
-            if f_lenslet <= 0:
-                raise ValueError(f"f_lenslet must be positive, got {f_lenslet}")
-            if pixel_size <= 0:
-                raise ValueError(f"pixelSize must be positive, got {pixel_size}")
-            wl_init = torch.as_tensor(ParamsDict["Wavelength"], dtype=torch.float64)
-            if torch.is_complex(wl_init) or wl_init.dim() > 1 or not torch.all(wl_init > 0):
-                raise ValueError("Wavelength must be a positive real scalar or 1-D sequence.")
-            wl_init = wl_init.reshape(-1)
-            lambda_c = float(0.5 * (wl_init.min() + wl_init.max()).item())
-            sampling = (lambda_c * f_lenslet / d_sub) / pixel_size
-        else:
-            raw_sampling = ParamsDict.get("sampling", None)
-            if raw_sampling is None:
-                raise ValueError(
-                    "WFSParams must specify 'sampling' or both 'f_lenslet' and 'pixelSize'."
-                )
-            sampling = float(raw_sampling)
+        provided_scales = []
+        if raw_sampling is not None:
+            provided_scales.append("sampling")
+        if raw_subap_fov is not None:
+            provided_scales.append("subapFoV")
+        if raw_pixel_scale is not None:
+            provided_scales.append("pixelScale")
+        if raw_subap_fov_arcsec is not None:
+            provided_scales.append("subapFoV_arcsec")
+        if raw_f_lenslet is not None:
+            provided_scales.append("f_lenslet/pixelSize")
 
-        if sampling <= 0:
-            raise ValueError(f"sampling must be positive, got {sampling}")
+        if len(provided_scales) == 0:
+            raise ValueError(
+                "WFSParams must specify one of 'sampling', 'subapFoV', "
+                "'pixelScale', 'subapFoV_arcsec', or both 'f_lenslet' and 'pixelSize'."
+            )
+        if len(provided_scales) > 1:
+            raise ValueError(
+                "WFSParams angular scale keys are mutually exclusive; got "
+                f"{', '.join(provided_scales)}."
+            )
+
+        wl_init = torch.as_tensor(ParamsDict["Wavelength"], dtype=torch.float64)
+        if (
+            torch.is_complex(wl_init)
+            or wl_init.dim() > 1
+            or not torch.isfinite(wl_init).all()
+            or not torch.all(wl_init > 0)
+        ):
+            raise ValueError("Wavelength must be a positive real scalar or 1-D sequence.")
+        wl_init = wl_init.reshape(-1)
+        lambda_c = float(0.5 * (wl_init.min() + wl_init.max()).item())
+
+        f_lenslet = None
+        pixel_size = None
+        pixel_scale_rad = None
+        if raw_sampling is not None:
+            sampling = _parse_positive_scale(raw_sampling, "sampling", device=device)
+        elif raw_subap_fov is not None:
+            subap_fov = _parse_positive_scale(raw_subap_fov, "subapFoV", device=device)
+            sampling = float(n_pix_per_subap) / subap_fov
+        elif raw_pixel_scale is not None:
+            ps_arcsec = _parse_positive_scale(raw_pixel_scale, "pixelScale", device=device)
+            pixel_scale_rad = ps_arcsec / _RAD2ARCSEC
+            sampling = (lambda_c / d_sub) / pixel_scale_rad
+        elif raw_subap_fov_arcsec is not None:
+            fov_arcsec = _parse_positive_scale(
+                raw_subap_fov_arcsec, "subapFoV_arcsec", device=device
+            )
+            pixel_scale_rad = (fov_arcsec / float(n_pix_per_subap)) / _RAD2ARCSEC
+            sampling = (lambda_c / d_sub) / pixel_scale_rad
+        else:
+            f_lenslet = _parse_positive_scale(raw_f_lenslet, "f_lenslet", device=device)
+            pixel_size = _parse_positive_scale(raw_pixel_size, "pixelSize", device=device)
+            pixel_scale_rad = pixel_size / f_lenslet
+            sampling = (lambda_c / d_sub) / pixel_scale_rad
 
         n_mla = n_subap * n_pix_per_subap
         n_pix = int(ParamsDict.get("Npix", n_mla))
@@ -263,6 +335,7 @@ class ShackHartmannWFS(WFS):
         self.d_sub = d_sub
         self.f_lenslet = f_lenslet
         self.pixelSize = pixel_size
+        self._pixel_scale_rad = pixel_scale_rad
         self.sampling = sampling
         self.mftOversample = mft_oversample
         self.spotCrosstalk = bool(ParamsDict.get("spotCrosstalk", False))
@@ -426,6 +499,19 @@ class ShackHartmannWFS(WFS):
         if hasattr(self, "_mft_kernel_cache"):
             self._mft_kernel_cache.clear()
 
+    def _sync_sampling_from_pixel_scale(self, wl_tensor):
+        """Recompute ``self.sampling`` from fixed sky ``self._pixel_scale_rad``
+        whenever wavelength changes."""
+        ps_rad = getattr(self, "_pixel_scale_rad", None)
+        if ps_rad is None or not hasattr(self, "d_sub"):
+            return
+        lambda_c = 0.5 * (wl_tensor.min() + wl_tensor.max())
+        s_val = (lambda_c / float(self.d_sub)) / ps_rad
+        if torch.is_tensor(s_val) and not s_val.requires_grad:
+            self.sampling = float(s_val.detach().item())
+        else:
+            self.sampling = s_val
+
     def _parse_wavelength_tensor(self, value):
         target_device = self._current_device()
         if torch.is_tensor(value):
@@ -463,6 +549,7 @@ class ShackHartmannWFS(WFS):
         else:
             self.register_buffer("_wavelength", t, persistent=False)
 
+        self._sync_sampling_from_pixel_scale(t)
         self._clear_mft_cache()
         if (
             "_wavelength_weights" in self._buffers
@@ -504,6 +591,7 @@ class ShackHartmannWFS(WFS):
             self._buffers["_wavelength_weights"] = w
         else:
             self.register_buffer("_wavelength_weights", w, persistent=False)
+        self._sync_sampling_from_pixel_scale(t)
         self._clear_mft_cache()
         if getattr(self, "initialized", False):
             self.RebuildMaskAndReference()
@@ -512,6 +600,99 @@ class ShackHartmannWFS(WFS):
     def wavenumber(self):
         """Wavenumber ``2 * pi / wavelength`` with shape ``(1, Nwavelength, 1, 1)``."""
         return 2.0 * torch.pi / self._wavelength.reshape(1, -1, 1, 1)
+
+    @property
+    def subapFoV(self):
+        """Subaperture field of view in ``lambda_c / d_sub`` (``nPixPerSubap / sampling``)."""
+        val = float(self.nPixPerSubap) / self.sampling
+        if torch.is_tensor(val) and not val.requires_grad:
+            return float(val.detach().item())
+        return val
+
+    @subapFoV.setter
+    def subapFoV(self, value):
+        self.SetSubapFoV(value)
+
+    @property
+    def pixelScale(self):
+        """Detector pixel angular plate scale in ``arcsec / px``."""
+        if self._pixel_scale_rad is not None:
+            val = self._pixel_scale_rad * _RAD2ARCSEC
+        else:
+            wl = self._wavelength
+            lambda_c = 0.5 * (wl.min() + wl.max())
+            val = ((lambda_c / float(self.d_sub)) / self.sampling) * _RAD2ARCSEC
+        if torch.is_tensor(val) and not val.requires_grad:
+            return float(val.detach().item())
+        return val
+
+    @pixelScale.setter
+    def pixelScale(self, value):
+        self.SetPixelScale(value)
+
+    @property
+    def subapFoV_arcsec(self):
+        """Subaperture field of view in ``arcsec`` (``nPixPerSubap * pixelScale``)."""
+        val = float(self.nPixPerSubap) * self.pixelScale
+        if torch.is_tensor(val) and not val.requires_grad:
+            return float(val.detach().item())
+        return val
+
+    @subapFoV_arcsec.setter
+    def subapFoV_arcsec(self, value):
+        self.SetSubapFoVArcsec(value)
+
+    def SetSampling(self, sampling):
+        """
+        Update band-center detector sampling (``px / (lambda_c / d_sub)``) at runtime.
+
+        Accepts a positive float or a differentiable scalar ``torch.Tensor``.
+        Clears fixed sky-angle anchoring, invalidates cached MFT kernels, and
+        refreshes ``reference_intensity``.
+        """
+        val = _parse_positive_scale(sampling, "sampling", device=self._current_device())
+        self.sampling = val
+        self._pixel_scale_rad = None
+        self.f_lenslet = None
+        self.pixelSize = None
+        self._clear_mft_cache()
+        self._RebuildAfterSet()
+
+    def SetSubapFoV(self, subap_fov):
+        """
+        Update subaperture angular FoV in ``lambda_c / d_sub`` at runtime
+        (sets ``sampling = nPixPerSubap / subap_fov``).
+        """
+        val = _parse_positive_scale(subap_fov, "subapFoV", device=self._current_device())
+        self.SetSampling(float(self.nPixPerSubap) / val)
+
+    def SetPixelScale(self, pixel_scale_arcsec):
+        """
+        Update detector plate scale in ``arcsec / px`` at runtime.
+
+        Anchors ``_pixel_scale_rad`` so the physical sky plate scale remains
+        invariant if ``wavelength`` is updated later. Accepts a positive float
+        or a differentiable scalar ``torch.Tensor``.
+        """
+        val = _parse_positive_scale(
+            pixel_scale_arcsec, "pixelScale", device=self._current_device()
+        )
+        self._pixel_scale_rad = val / _RAD2ARCSEC
+        self.f_lenslet = None
+        self.pixelSize = None
+        self._sync_sampling_from_pixel_scale(self._wavelength)
+        self._clear_mft_cache()
+        self._RebuildAfterSet()
+
+    def SetSubapFoVArcsec(self, subap_fov_arcsec):
+        """
+        Update subaperture angular FoV in ``arcsec`` at runtime
+        (sets ``pixelScale = subap_fov_arcsec / nPixPerSubap``).
+        """
+        val = _parse_positive_scale(
+            subap_fov_arcsec, "subapFoV_arcsec", device=self._current_device()
+        )
+        self.SetPixelScale(val / float(self.nPixPerSubap))
 
     def MakePupil(self):
         """Build and register the telescope pupil buffer."""
@@ -807,11 +988,28 @@ class ShackHartmannWFS(WFS):
             "radialScaling": float(self.radialScaling.detach().cpu().item() * 100.0),
             "tangentialScaling": float(self.tangentialScaling.detach().cpu().item() * 100.0),
         }
+        sampling_val = (
+            float(self.sampling.detach().cpu().item())
+            if torch.is_tensor(self.sampling)
+            else float(self.sampling)
+        )
+        pixel_scale_rad_val = (
+            None
+            if self._pixel_scale_rad is None
+            else (
+                float(self._pixel_scale_rad.detach().cpu().item())
+                if torch.is_tensor(self._pixel_scale_rad)
+                else float(self._pixel_scale_rad)
+            )
+        )
         wfs_dict = {
             "FlipLeftRight": bool(self._flip_lr),
             "FlipTopBottom": bool(self._flip_tb),
             "nSubapModes": int(self.nSubapModes),
             "per_subap_calibration": bool(self._per_subap_calibration),
+            "mftOversample": self.mftOversample,
+            "sampling": sampling_val,
+            "pixelScale_rad": pixel_scale_rad_val,
             "subapAberrations": (
                 self.subapAberrations.detach().mean(dim=0).cpu().tolist()
                 if self.nSubapModes > 0
@@ -948,6 +1146,21 @@ class ShackHartmannWFS(WFS):
                 config.get("per_subap_calibration", self._per_subap_calibration),
             )
         )
+        if "mftOversample" in config:
+            raw_mft_os = config["mftOversample"]
+            self.mftOversample = None if raw_mft_os is None else int(raw_mft_os)
+        if "pixelScale_rad" in config:
+            ps_rad = config["pixelScale_rad"]
+            if ps_rad is not None:
+                self._pixel_scale_rad = float(ps_rad)
+                self._sync_sampling_from_pixel_scale(self._wavelength)
+            else:
+                self._pixel_scale_rad = None
+                if "sampling" in config and config["sampling"] is not None:
+                    self.sampling = float(config["sampling"])
+        elif "sampling" in config and config["sampling"] is not None:
+            self.sampling = float(config["sampling"])
+        self._clear_mft_cache()
         self.load_state_dict(checkpoint["model"])
         with torch.no_grad():
             if "misreg" in checkpoint:
@@ -1279,6 +1492,13 @@ class ShackHartmannWFS(WFS):
             work_dtype = torch.promote_types(work_dtype, self.pupil.dtype)
         work_dtype = torch.promote_types(work_dtype, self._rotationAngle.dtype)
         work_dtype = torch.promote_types(work_dtype, self._subapAberrations.dtype)
+        if torch.is_tensor(self.sampling) and self.sampling.is_floating_point():
+            work_dtype = torch.promote_types(work_dtype, self.sampling.dtype)
+        if (
+            torch.is_tensor(self._pixel_scale_rad)
+            and self._pixel_scale_rad.is_floating_point()
+        ):
+            work_dtype = torch.promote_types(work_dtype, self._pixel_scale_rad.dtype)
 
         opd = opd.to(dtype=work_dtype)
         wl = self._wavelength.to(dtype=work_dtype)
@@ -1286,8 +1506,21 @@ class ShackHartmannWFS(WFS):
         wavenumber = 2.0 * torch.pi / wl.view(1, Nwave, 1, 1)
 
         # Per-wavelength detector sampling (px / (lambda / d_sub)) and MFT sizing.
-        lambda_c = 0.5 * (wl.min() + wl.max())
-        s_wl = self.sampling * (wl / lambda_c)
+        if self._pixel_scale_rad is not None:
+            ps_rad = (
+                self._pixel_scale_rad.to(device=opd.device, dtype=work_dtype)
+                if torch.is_tensor(self._pixel_scale_rad)
+                else self._pixel_scale_rad
+            )
+            s_wl = (wl / float(self.d_sub)) / ps_rad
+        else:
+            lambda_c = 0.5 * (wl.min() + wl.max())
+            s_base = (
+                self.sampling.to(device=opd.device, dtype=work_dtype)
+                if torch.is_tensor(self.sampling)
+                else self.sampling
+            )
+            s_wl = s_base * (wl / lambda_c)
 
         P = self.nPixPerSubap
         # For crosstalk, use 2*P when P is even and 2*P - 1 when P is odd so
@@ -1307,9 +1540,14 @@ class ShackHartmannWFS(WFS):
         )
         N_f = k * M
         if n_eff > 2048 or N_f > 2048:
+            sampling_val = (
+                float(self.sampling.detach().item())
+                if torch.is_tensor(self.sampling)
+                else float(self.sampling)
+            )
             raise ValueError(
                 f"Derived subaperture MFT/N_fft grid (n_eff={n_eff}, N_f={N_f}) exceeds the "
-                f"2048 safety limit (n_sub_px={self.n_sub_px}, M={M}, sampling={self.sampling:.4g}). "
+                f"2048 safety limit (n_sub_px={self.n_sub_px}, M={M}, sampling={sampling_val:.4g}). "
                 "Check 'sampling' or 'f_lenslet'/'pixelSize'/'D' units (all in meters)."
             )
 

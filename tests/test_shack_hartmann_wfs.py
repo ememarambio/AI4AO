@@ -1,4 +1,6 @@
 """Tests for AI4AO.ShackHartmannWFS."""
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -1772,3 +1774,417 @@ def test_mft_float32_native_oversample_and_kernel_cache(device):
     for bad_os in (0, -2, True, 2.5):
         with pytest.raises(ValueError, match="mftOversample"):
             ShackHartmannWFS(dict(params, mftOversample=bad_os), device)
+
+
+# ---------------------------------------------------------------------------
+# Angular FoV / sky pixel-scale API, runtime setters, and full float64 gradcheck
+# ---------------------------------------------------------------------------
+
+def test_fov_and_pixel_scale_equivalent_configs_and_runtime_setter(device):
+    # Exact spec.md scenario:
+    # D = 8.0 m, nSubap = 16 (d_sub = 0.5 m), Wavelength = 700e-9 m, nPixPerSubap = 8
+    d_tel = 8.0
+    n_subap = 16
+    d_sub = d_tel / n_subap
+    wl = 700e-9
+    n_pix_per_subap = 8
+    n_res = 128
+    rad2arcsec = 180.0 * 3600.0 / math.pi
+
+    pixel_scale_arcsec = 0.5 * (wl / d_sub) * rad2arcsec
+    subap_fov_arcsec = n_pix_per_subap * pixel_scale_arcsec
+    f_lenslet = 20.0
+    pixel_size = f_lenslet * (0.5 * wl / d_sub)
+
+    base = {
+        "Nres": n_res,
+        "D": d_tel,
+        "Wavelength": wl,
+        "nSubap": n_subap,
+        "nPixPerSubap": n_pix_per_subap,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+
+    wfs_sampling = ShackHartmannWFS(dict(base, sampling=2.0), device).eval()
+    wfs_fov = ShackHartmannWFS(dict(base, subapFoV=4.0), device).eval()
+    wfs_ps = ShackHartmannWFS(dict(base, pixelScale=pixel_scale_arcsec), device).eval()
+    wfs_fov_as = ShackHartmannWFS(
+        dict(base, subapFoV_arcsec=subap_fov_arcsec), device
+    ).eval()
+    wfs_phys = ShackHartmannWFS(
+        dict(base, f_lenslet=f_lenslet, pixelSize=pixel_size), device
+    ).eval()
+
+    all_wfs = [wfs_sampling, wfs_fov, wfs_ps, wfs_fov_as, wfs_phys]
+    for w in all_wfs:
+        assert w.sampling == pytest.approx(2.0, rel=1e-6)
+        assert w.subapFoV == pytest.approx(4.0, rel=1e-6)
+        assert w.pixelScale == pytest.approx(pixel_scale_arcsec, rel=1e-6)
+        assert w.subapFoV_arcsec == pytest.approx(subap_fov_arcsec, rel=1e-6)
+
+    opd = 60e-9 * torch.randn(2, n_res, n_res, device=device)
+    with torch.no_grad():
+        ref_frame = wfs_sampling(opd)
+        ref_slopes = wfs_sampling.ExtractSlopes(ref_frame)
+        for w in all_wfs[1:]:
+            frame = w(opd)
+            slopes = w.ExtractSlopes(frame)
+            assert torch.allclose(frame, ref_frame, atol=1e-6)
+            assert torch.allclose(slopes, ref_slopes, atol=1e-6)
+
+    # Pure linear +x tilt of 0.3 lambda/d_sub (well inside the 4 lambda/d_sub box)
+    # -> +0.6 px at sampling=2.0, +0.3 px at sampling=1.0
+    alpha = 0.3 * wl / d_sub
+    opd_tilt = _linear_x_tilt_opd(1, n_res, d_tel, alpha, device)
+    sub_illum = (
+        wfs_fov.pupil.float()
+        .view(n_subap, wfs_fov.n_sub_px, n_subap, wfs_fov.n_sub_px)
+        .permute(0, 2, 1, 3)
+        .mean(dim=(-2, -1))
+    )
+    interior = (sub_illum == 1.0) & wfs_fov.valid_subaps
+    assert interior.sum().item() > 0
+
+    n_params_before = sum(p.numel() for p in wfs_fov.parameters())
+    with torch.no_grad():
+        slopes_narrow = wfs_fov.GetSlopes(opd_tilt)
+
+    # Double angular FoV at runtime via SetSubapFoV(8.0) -> sampling = 1.0
+    wfs_fov.SetSubapFoV(8.0)
+    assert wfs_fov.sampling == pytest.approx(1.0, rel=1e-6)
+    assert wfs_fov.subapFoV == pytest.approx(8.0, rel=1e-6)
+    assert wfs_fov.reference_intensity is not None
+    assert torch.allclose(
+        wfs_fov.reference_intensity.sum(),
+        torch.tensor(1.0, device=device),
+        atol=1e-5,
+    )
+    assert sum(p.numel() for p in wfs_fov.parameters()) == n_params_before
+
+    with torch.no_grad():
+        slopes_wide = wfs_fov.GetSlopes(opd_tilt)
+
+    ratio = slopes_wide[:, 0, interior] / slopes_narrow[:, 0, interior]
+    assert torch.allclose(ratio, torch.full_like(ratio, 0.5), rtol=0.05)
+
+    # Property setters mirror runtime methods without adding nn.Parameters
+    wfs_fov.subapFoV = 4.0
+    assert wfs_fov.sampling == pytest.approx(2.0, rel=1e-6)
+    wfs_fov.pixelScale = pixel_scale_arcsec * 2.0
+    assert wfs_fov.sampling == pytest.approx(1.0, rel=1e-6)
+    wfs_fov.subapFoV_arcsec = subap_fov_arcsec
+    assert wfs_fov.sampling == pytest.approx(2.0, rel=1e-6)
+    wfs_fov.SetSampling(1.5)
+    assert wfs_fov.sampling == pytest.approx(1.5, rel=1e-6)
+    assert wfs_fov._pixel_scale_rad is None
+    assert sum(p.numel() for p in wfs_fov.parameters()) == n_params_before
+
+
+def test_pixel_scale_sky_invariance_validation_and_calibration_roundtrip(
+    device, tmp_path
+):
+    d_tel = 8.0
+    n_subap = 8
+    d_sub = d_tel / n_subap
+    n_pix_per_subap = 8
+    n_res = 32
+    ps_arcsec = 0.57
+    rad2arcsec = 180.0 * 3600.0 / math.pi
+
+    params = {
+        "Nres": n_res,
+        "D": d_tel,
+        "Wavelength": 700e-9,
+        "nSubap": n_subap,
+        "nPixPerSubap": n_pix_per_subap,
+        "pixelScale": ps_arcsec,
+        "mftOversample": 3,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+    s_700 = wfs.sampling
+    assert wfs.pixelScale == pytest.approx(ps_arcsec, rel=1e-6)
+    assert wfs.subapFoV_arcsec == pytest.approx(n_pix_per_subap * ps_arcsec, rel=1e-6)
+
+    # Pure sky-angle tilt of 0.57 arcsec (+1.0 px regardless of wavelength)
+    alpha_rad = ps_arcsec / rad2arcsec
+    opd_tilt = _linear_x_tilt_opd(1, n_res, d_tel, alpha_rad, device)
+    with torch.no_grad():
+        slopes_700 = wfs.GetSlopes(opd_tilt)
+
+    # Shift wavelength by 1.5x: pixelScale & subapFoV_arcsec stay invariant,
+    # sampling scales by 1.5x, subapFoV (lambda/d_sub) scales by 1/1.5, and
+    # physical sky tilt keeps the exact same detector pixel centroid shift.
+    wfs.wavelength = 1050e-9
+    assert wfs.pixelScale == pytest.approx(ps_arcsec, rel=1e-6)
+    assert wfs.subapFoV_arcsec == pytest.approx(n_pix_per_subap * ps_arcsec, rel=1e-6)
+    assert wfs.sampling == pytest.approx(s_700 * 1.5, rel=1e-6)
+    assert wfs.subapFoV == pytest.approx(n_pix_per_subap / (s_700 * 1.5), rel=1e-6)
+
+    with torch.no_grad():
+        slopes_1050 = wfs.GetSlopes(opd_tilt)
+
+    sub_illum = (
+        wfs.pupil.float()
+        .view(n_subap, wfs.n_sub_px, n_subap, wfs.n_sub_px)
+        .permute(0, 2, 1, 3)
+        .mean(dim=(-2, -1))
+    )
+    interior = (sub_illum == 1.0) & wfs.valid_subaps
+    assert torch.allclose(slopes_1050[:, 0, interior], slopes_700[:, 0, interior], atol=0.05)
+
+    # Polychromatic SetWavelength preserves fixed sky pixelScale
+    wfs.SetWavelength([550e-9, 850e-9], weights=[0.4, 0.6])
+    assert wfs.pixelScale == pytest.approx(ps_arcsec, rel=1e-6)
+    assert wfs.sampling == pytest.approx(s_700, rel=1e-6)
+
+    # Calibration Save/Load round-trip preserves pixelScale_rad, sampling, mftOversample
+    wfs.ApplyMisreg({"rotationAngle": 2.5, "shiftX": 0.4, "shiftY": -0.3})
+    cal_path = tmp_path / "sh_fov_cal.pt"
+    wfs.SaveCalibration(str(cal_path))
+
+    wfs_other = ShackHartmannWFS(
+        {
+            "Nres": n_res,
+            "D": d_tel,
+            "Wavelength": [550e-9, 850e-9],
+            "wavelengthWeights": [0.4, 0.6],
+            "nSubap": n_subap,
+            "nPixPerSubap": n_pix_per_subap,
+            "sampling": 2.0,
+            "centralObstruction": 0.0,
+            "useNoise": False,
+        },
+        device,
+    ).eval()
+    wfs_other.LoadCalibration(str(cal_path))
+    assert wfs_other.mftOversample == 3
+    assert wfs_other.pixelScale == pytest.approx(ps_arcsec, rel=1e-6)
+    assert wfs_other.sampling == pytest.approx(wfs.sampling, rel=1e-6)
+    opd_probe = 50e-9 * torch.randn(1, n_res, n_res, device=device)
+    with torch.no_grad():
+        assert torch.allclose(wfs(opd_probe), wfs_other(opd_probe), atol=1e-6)
+
+    # Round-trip when anchored in dimensionless sampling mode (_pixel_scale_rad is None)
+    wfs.SetSubapFoV(5.0)
+    cal_path_fov = tmp_path / "sh_fov_dimless.pt"
+    wfs.SaveCalibration(str(cal_path_fov))
+    wfs_other.LoadCalibration(str(cal_path_fov))
+    assert wfs_other._pixel_scale_rad is None
+    assert wfs_other.subapFoV == pytest.approx(5.0, rel=1e-6)
+
+    # Mutual-exclusivity and validation errors
+    base_no_scale = {
+        "Nres": 16,
+        "D": 1.0,
+        "Wavelength": 500e-9,
+        "nSubap": 4,
+        "nPixPerSubap": 4,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    with pytest.raises(ValueError, match="WFSParams must specify one of"):
+        ShackHartmannWFS(base_no_scale, device)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ShackHartmannWFS(dict(base_no_scale, sampling=2.0, subapFoV=4.0), device)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ShackHartmannWFS(
+            dict(base_no_scale, pixelScale=0.5, subapFoV_arcsec=2.0), device
+        )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ShackHartmannWFS(
+            dict(base_no_scale, subapFoV=4.0, f_lenslet=0.02, pixelSize=50e-6), device
+        )
+    with pytest.raises(ValueError, match="f_lenslet.*pixelSize.*together"):
+        ShackHartmannWFS(dict(base_no_scale, f_lenslet=0.02), device)
+
+    for bad_val in (0.0, -1.0, float("nan"), float("inf"), True, 1.0 + 1j):
+        with pytest.raises(ValueError):
+            wfs.SetSubapFoV(bad_val)
+        with pytest.raises(ValueError):
+            wfs.SetPixelScale(bad_val)
+        with pytest.raises(ValueError):
+            wfs.SetSubapFoVArcsec(bad_val)
+        with pytest.raises(ValueError):
+            wfs.SetSampling(bad_val)
+    with pytest.raises(ValueError, match="scalar"):
+        wfs.SetSubapFoV(torch.tensor([2.0, 3.0], device=device))
+
+
+@pytest.mark.parametrize("init_fov", [2.0, 5.2])
+@pytest.mark.parametrize("mode", ["frame", "slopes"])
+def test_mft_gradcheck_opd_wavelength_weights_subap_fov_float64(
+    mode, init_fov, device
+):
+    # Exact spec.md scenario (plus wide-FoV init_fov=5.2 exercising _get_upsample_matrices):
+    # float64 gradcheck across (opd, wavelength, wavelengthWeights, subapFoV)
+    # on both wfs(opd) and wfs.GetSlopes(opd).
+    params = {
+        "Nres": 8,
+        "D": 1.0,
+        "Wavelength": [550e-9, 750e-9],
+        "wavelengthWeights": [0.35, 0.65],
+        "nSubap": 2,
+        "nPixPerSubap": 4,
+        "subapFoV": init_fov,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).double().eval()
+
+    opd_scale = 1e-7
+    wl_scale = 1e-6
+    opd_units = (
+        0.5 * torch.randn(1, 8, 8, device=device, dtype=torch.float64)
+    ).requires_grad_()
+    wl_um = torch.tensor(
+        [0.55, 0.75], device=device, dtype=torch.float64, requires_grad=True
+    )
+    weights = torch.tensor(
+        [0.35, 0.65], device=device, dtype=torch.float64, requires_grad=True
+    )
+    subap_fov = torch.tensor(
+        init_fov, device=device, dtype=torch.float64, requires_grad=True
+    )
+
+    def fn(opd_u, wl_u, w, fov):
+        wfs.SetWavelength(wl_u * wl_scale, weights=w)
+        wfs.SetSubapFoV(fov)
+        if mode == "frame":
+            return wfs(opd_u * opd_scale)
+        return wfs.GetSlopes(opd_u * opd_scale)
+
+    out = fn(opd_units, wl_um, weights, subap_fov)
+    assert out.dtype == torch.float64
+    assert torch.isfinite(out).all()
+
+    assert torch.autograd.gradcheck(
+        fn,
+        (opd_units, wl_um, weights, subap_fov),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+@pytest.mark.parametrize("mode", ["frame", "slopes"])
+def test_mft_gradcheck_pixel_scale_float64(mode, device):
+    params = {
+        "Nres": 8,
+        "D": 1.0,
+        "Wavelength": [550e-9, 750e-9],
+        "wavelengthWeights": [0.35, 0.65],
+        "nSubap": 2,
+        "nPixPerSubap": 4,
+        "pixelScale": 0.15,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).double().eval()
+
+    opd_scale = 1e-7
+    wl_scale = 1e-6
+    opd_units = (
+        0.5 * torch.randn(1, 8, 8, device=device, dtype=torch.float64)
+    ).requires_grad_()
+    wl_um = torch.tensor(
+        [0.55, 0.75], device=device, dtype=torch.float64, requires_grad=True
+    )
+    weights = torch.tensor(
+        [0.35, 0.65], device=device, dtype=torch.float64, requires_grad=True
+    )
+    pixel_scale = torch.tensor(
+        0.15, device=device, dtype=torch.float64, requires_grad=True
+    )
+
+    def fn(opd_u, wl_u, w, ps):
+        wfs.SetWavelength(wl_u * wl_scale, weights=w)
+        wfs.SetPixelScale(ps)
+        if mode == "frame":
+            return wfs(opd_u * opd_scale)
+        return wfs.GetSlopes(opd_u * opd_scale)
+
+    out = fn(opd_units, wl_um, weights, pixel_scale)
+    assert out.dtype == torch.float64
+    assert torch.isfinite(out).all()
+
+    assert torch.autograd.gradcheck(
+        fn,
+        (opd_units, wl_um, weights, pixel_scale),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+def test_spidered_pupil_finite_gradients_opd_wl_weights_fov_pixel_scale(device):
+    from AI4AO.Utils import MakeSpiderPupil
+
+    params = {
+        "Nres": 16,
+        "D": 8.0,
+        "Wavelength": [550e-9, 750e-9],
+        "wavelengthWeights": [0.35, 0.65],
+        "nSubap": 4,
+        "nPixPerSubap": 4,
+        "subapFoV": 3.5,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+
+    for scale_mode in ("subapFoV", "pixelScale"):
+        opd = (60e-9 * torch.randn(2, 16, 16, device=device)).requires_grad_()
+        wl = torch.tensor([550e-9, 750e-9], device=device, requires_grad=True)
+        weights = torch.tensor([0.35, 0.65], device=device, requires_grad=True)
+        spider_widths = torch.tensor(
+            [2.4, 2.4, 2.4, 2.4], device=device, requires_grad=True
+        )
+        spider_angles = torch.tensor(
+            [45.0, 135.0, 225.0, 315.0], device=device, requires_grad=True
+        )
+
+        wfs.SetWavelength(wl, weights=weights)
+        if scale_mode == "subapFoV":
+            scale_t = torch.tensor(3.5, device=device, requires_grad=True)
+            wfs.SetSubapFoV(scale_t)
+        else:
+            scale_t = torch.tensor(0.25, device=device, requires_grad=True)
+            wfs.SetPixelScale(scale_t)
+
+        sp = MakeSpiderPupil(
+            16,
+            device=device,
+            D=8.0,
+            D_sec=4.2,
+            spider_angles=spider_angles,
+            spider_widths=spider_widths,
+            tau=0.05,
+            grid_diameter=8.0,
+        )
+        subap_illum = sp.detach().view(4, 4, 4, 4).permute(0, 2, 1, 3).mean(dim=(-2, -1))
+        assert (subap_illum < 1e-4).any()
+
+        frame = wfs(opd, pupil=sp)
+        slopes = wfs.GetSlopes(opd, pupil=sp)
+        assert torch.isfinite(frame).all()
+        assert torch.isfinite(slopes).all()
+
+        loss = frame.pow(2).sum() + slopes.pow(2).sum()
+        loss.backward()
+
+        for name, tensor in [
+            ("opd", opd),
+            ("wavelength", wl),
+            ("wavelengthWeights", weights),
+            (scale_mode, scale_t),
+            ("spider_widths", spider_widths),
+            ("spider_angles", spider_angles),
+        ]:
+            assert tensor.grad is not None, f"{name} got no gradient ({scale_mode})"
+            assert torch.isfinite(tensor.grad).all(), f"{name} got non-finite grad ({scale_mode})"
+            assert not torch.allclose(
+                tensor.grad, torch.zeros_like(tensor.grad)
+            ), f"{name} got zero grad ({scale_mode})"
