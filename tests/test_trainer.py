@@ -2,6 +2,7 @@
 (save_reconstructor/load_reconstructor), bit-identity of train/evaluate against frozen
 copies of the old loops, train_many's run rules (Ideas/28) and evaluate_many."""
 import copy
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -516,15 +517,15 @@ def test_rollout_window_and_metrics_match_hand_computation(noisy_twin):
 
     pupil = noisy_twin.wfs.pupil.bool()                       # the aperture, obstruction excluded
     assert (pupil != ds.pupil.bool()).any(), "the test twin needs a central obstruction"
-    v = res.residual_opd[3:][..., pupil].double()           # frames int(0.3 n) .. n-1
-    assert metrics["nm_rms"] == pytest.approx(float(v.pow(2).mean().sqrt()) * 1e9, rel=1e-9)
+    v = res.residual_opd[3:][..., pupil].cpu().double()     # frames int(0.3 n) .. n-1
+    assert metrics["nm_rms"] == pytest.approx(float(v.pow(2).mean().sqrt()) * 1e9, rel=1e-6)
     camera = FocalPlaneWFS.from_wfs(noisy_twin.wfs, sampling=4, fov=PSF_FOV)
     peak0 = camera(torch.zeros_like(res.opd[0][:1]), res.pupil[0][:1]).amax()
     strehl = (res.psfs[3:].flatten(2).amax(2) / peak0).mean()
     assert metrics["strehl"] == pytest.approx(float(strehl), rel=1e-6)
-    k = 2 * np.pi / float(torch.as_tensor(noisy_twin.wfs.wavelength).double().reshape(-1).mean())
+    k = 2 * np.pi / float(torch.as_tensor(noisy_twin.wfs.wavelength).cpu().double().reshape(-1).mean())
     marechal = torch.exp(-torch.var(k * v, dim=-1).mean())
-    assert metrics["strehl_marechal"] == pytest.approx(float(marechal), rel=1e-9)
+    assert metrics["strehl_marechal"] == pytest.approx(float(marechal), rel=1e-6)
     assert 0 < metrics["strehl_marechal"] <= 1
 
 
@@ -943,9 +944,10 @@ def test_bptt_false_default_is_bit_identical_and_bptt_true_matches_finite_diff(
     assert torch.equal(loss_default, loss_legacy)
 
     # 2. float64 noiseless BPTT gradient vs central finite differences (rtol=5e-2)
-    wfs64 = PyramidWFS(wfs_params, device).double().eval()
-    dm64 = DeformableMirror(wfs_params, tiny_dm_params, device).double().eval()
-    prep64 = FramePreprocess(prep_params, wfs64, device)
+    f64_device = torch.device("cpu") if device.type == "mps" else device
+    wfs64 = PyramidWFS(wfs_params, f64_device).double().eval()
+    dm64 = DeformableMirror(wfs_params, tiny_dm_params, f64_device).double().eval()
+    prep64 = FramePreprocess(prep_params, wfs64, f64_device)
     prep64.ProcessReference(wfs64.reference_intensity)
     M2C64 = dm64.MakeZernikeM2C()
     loss64 = LogResidualVarianceLoss(wfs64.pupil, wfs64.wavelength)
@@ -955,12 +957,12 @@ def test_bptt_false_default_is_bit_identical_and_bptt_true_matches_finite_diff(
     batches64 = []
     for _ in range(3):
         batches64.append({
-            "opd": (5e-8 * torch.randn(B, wfs64.Nres, wfs64.Nres, device=device, dtype=torch.float64)),
+            "opd": (5e-8 * torch.randn(B, wfs64.Nres, wfs64.Nres, device=f64_device, dtype=torch.float64)),
             "pupil": wfs64.pupil.unsqueeze(0).expand(B, -1, -1),
             "loop_gain": 0.45,
             "loop_leak": 0.95,
-            "nphotons": torch.full((B, 1, 1), 1e6, device=device, dtype=torch.float64),
-            "ron": torch.full((B, 1, 1), 1.0, device=device, dtype=torch.float64),
+            "nphotons": torch.full((B, 1, 1), 1e6, device=f64_device, dtype=torch.float64),
+            "ron": torch.full((B, 1, 1), 1.0, device=f64_device, dtype=torch.float64),
         })
     with torch.no_grad():
         f0_raw64 = wfs64(batches64[0]["opd"], batches64[0]["pupil"])
@@ -968,7 +970,7 @@ def test_bptt_false_default_is_bit_identical_and_bptt_true_matches_finite_diff(
     draw64 = StepDraw(batches64, f0_raw64, f0_64)
 
     torch.manual_seed(17)
-    model64 = nn.Sequential(nn.Flatten(), nn.Linear(n_in, n_modes)).to(device).double()
+    model64 = nn.Sequential(nn.Flatten(), nn.Linear(n_in, n_modes)).to(f64_device).double()
     with torch.no_grad():
         for p in model64.parameters():
             p.mul_(0.05)
@@ -1097,3 +1099,31 @@ def test_stochastic_delay_and_settling_train_evaluate_and_pathwise_grad(noisy_tw
     assert set_g._logit_beta.grad is not None and torch.isfinite(set_g._logit_beta.grad).all()
     assert set_g._logit_beta.grad.abs().item() > 0.0
 
+
+def test_train_many_time_runs_synchronizes_and_reports_timing(noisy_twin, monkeypatch):
+    sync_calls = []
+    if noisy_twin.device.type == "mps":
+        real_sync = torch.mps.synchronize
+
+        def wrapped_sync():
+            sync_calls.append(1)
+            return real_sync()
+
+        monkeypatch.setattr(torch.mps, "synchronize", wrapped_sync)
+
+    model = noisy_twin.make_model()
+    report = _trainer(noisy_twin).train_many(
+        [TrainingRun("a", model)],
+        [Stage(2, 1)],
+        default_recipe=Recipe(lr=1e-3),
+        seed=0,
+        time_runs=True,
+    )
+
+    assert math.isfinite(report.draw_seconds) and report.draw_seconds >= 0.0
+    assert math.isfinite(report.runs["a"].seconds) and report.runs["a"].seconds >= 0.0
+    if noisy_twin.device.type == "mps":
+        assert len(sync_calls) > 0
+        assert math.isnan(report.peak_memory_gib)
+    elif noisy_twin.device.type == "cpu":
+        assert math.isnan(report.peak_memory_gib)

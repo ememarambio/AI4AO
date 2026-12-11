@@ -216,8 +216,8 @@ class TrainingReport:
     runs: dict[str, RunHistory]
     stages: list[Stage]
     wall_seconds: float
-    draw_seconds: float                      # synchronized with CUDA only when time_runs=True
-    peak_memory_gib: float                   # whole call (the runs interleave); NaN on CPU
+    draw_seconds: float                      # synchronized with CUDA/MPS only when time_runs=True
+    peak_memory_gib: float                   # whole call (the runs interleave); NaN on CPU and MPS
 
     def plot_losses(self, smoothing_window=100, runs=None, ideal=True, log_y=False,
                     ylim=None, fig=None, axes=None):
@@ -582,6 +582,26 @@ class Trainer:
             fr = self.framePreprocessor.ProcessFrame(wf)
             return wf, fr
 
+        def _wfs_and_preprocess_ckpt(res_opd, pup):
+            if res_opd.device.type == "mps" and hasattr(torch.mps, "get_rng_state"):
+                mps_state = torch.mps.get_rng_state()
+                first_pass = True
+
+                def _fn(r, p):
+                    nonlocal first_pass
+                    if first_pass:
+                        first_pass = False
+                        return _wfs_and_preprocess(r, p)
+                    saved_now = torch.mps.get_rng_state()
+                    torch.mps.set_rng_state(mps_state)
+                    try:
+                        return _wfs_and_preprocess(r, p)
+                    finally:
+                        torch.mps.set_rng_state(saved_now)
+
+                return _grad_checkpoint(_fn, res_opd, pup, use_reentrant=False)
+            return _grad_checkpoint(_wfs_and_preprocess, res_opd, pup, use_reentrant=False)
+
         for i, batch in enumerate(draw.batches):
             opd_gt, pupil = batch["opd"], batch["pupil"]
             if bptt:
@@ -590,9 +610,7 @@ class Trainer:
                 if i == 0:
                     wfs_frames, frames = draw.frames0_raw, draw.frames0
                 elif checkpoint_wfs:
-                    wfs_frames, frames = _grad_checkpoint(
-                        _wfs_and_preprocess, residual_opd, pupil, use_reentrant=False
-                    )
+                    wfs_frames, frames = _wfs_and_preprocess_ckpt(residual_opd, pupil)
                 else:
                     wfs_frames, frames = _wfs_and_preprocess(residual_opd, pupil)
             else:
@@ -711,7 +729,7 @@ class Trainer:
         `delay` is the loop delay in frames (DelayLine's convention); None (default) is
         the dataset's LoopParams["delayFrames"], the same delay evaluate_many uses.
         `seed` (optional) is applied once with seed_everything before the first draw.
-        With `time_runs`, CUDA is synchronized around every step to time each run.
+        With `time_runs`, CUDA or MPS is synchronized around every step to time each run.
         Returns a TrainingReport.
         """
         runs, stages = list(runs), list(stages)
@@ -719,13 +737,18 @@ class Trainer:
         delay = self._resolve_delay(delay)
         t_start = time.perf_counter()
         self.refresh()
-        cuda = torch.device(self.device).type == "cuda"
+        dev_type = torch.device(self.device).type
+        cuda = dev_type == "cuda"
+        mps = dev_type == "mps"
         if cuda:
             torch.cuda.reset_peak_memory_stats(self.device)
 
         def sync():
-            if time_runs and cuda:
-                torch.cuda.synchronize(self.device)
+            if time_runs:
+                if cuda:
+                    torch.cuda.synchronize(self.device)
+                elif mps:
+                    torch.mps.synchronize()
 
         todo, history = [], {}
         for r in runs:
@@ -898,11 +921,9 @@ class Trainer:
         with self.camera.configured(sampling=psf_sampling, fov=psf_fov):
             peak0 = self.camera(torch.zeros_like(opd_gt[:1]), pupil_gt[:1])
         peak0 = peak0.flatten(1).amax(1)[0]
-        wavelength = torch.as_tensor(self.camera.wavelength, dtype=torch.float64).reshape(-1).mean()
+        wavelength = torch.as_tensor(self.camera.wavelength).detach().cpu().double().reshape(-1).mean()
         k = 2 * math.pi / float(wavelength)
-        sum_sq = torch.zeros((), dtype=torch.float64, device=self.device)
-        sum_strehl = torch.zeros((), dtype=torch.float64, device=self.device)
-        sum_var = torch.zeros((), dtype=torch.float64, device=self.device)
+        sq_steps, strehl_steps, var_steps = [], [], []
         n_values, n_samples = 0, 0
         keep = {key: [] for key in ("opd", "pupil", "opd_reconstructed", "residual_opd",
                                     "wfs_frames", "psfs", "z_output")}
@@ -930,11 +951,11 @@ class Trainer:
                 opd_reconstructed = self.dm(a_act)
 
             if i >= record_from:
-                v = residual_opd[..., pupil].double()                  # (B, Npupil)
-                sum_sq += (v ** 2).sum()
+                v = residual_opd[..., pupil]
+                sq_steps.append((v ** 2).sum())
+                strehl_steps.append((psf.flatten(1).amax(1) / peak0).sum())
+                var_steps.append(torch.var(k * v, dim=-1).sum())
                 n_values += v.numel()
-                sum_strehl += (psf.flatten(1).amax(1) / peak0).double().sum()
-                sum_var += torch.var(k * v, dim=-1).sum()
                 n_samples += v.shape[0]
             if keep_trajectories:
                 for key, value in zip(keep, (opd_gt, pupil_gt, opd_reconstructed, residual_opd,
@@ -942,9 +963,12 @@ class Trainer:
                     keep[key].append(value)
 
         if n_samples:
-            metrics = {"nm_rms": math.sqrt(float(sum_sq) / n_values) * 1e9,
-                       "strehl": float(sum_strehl) / n_samples,
-                       "strehl_marechal": math.exp(-float(sum_var) / n_samples)}
+            sum_sq = float(torch.stack(sq_steps).cpu().double().sum())
+            sum_strehl = float(torch.stack(strehl_steps).cpu().double().sum())
+            sum_var = float(torch.stack(var_steps).cpu().double().sum())
+            metrics = {"nm_rms": math.sqrt(sum_sq / n_values) * 1e9,
+                       "strehl": sum_strehl / n_samples,
+                       "strehl_marechal": math.exp(-sum_var / n_samples)}
         else:
             metrics = {"nm_rms": float("nan"), "strehl": float("nan"), "strehl_marechal": float("nan")}
         result = None

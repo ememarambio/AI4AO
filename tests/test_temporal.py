@@ -533,3 +533,379 @@ def test_epoch_schedule_at_time_knots_midpoint_and_physical_units(
     sched_const = DMEpochSchedule(dm, num_epochs=3, active_params=("rotationAngle",))
     assert sched_const.prior_loss().item() == 0.0
 
+
+# ---------------------------------------------------------------------------
+# Dtype-clean AI4AO.PSD & exact discrete-equivalent ZOH transfer helper (Task 1.2)
+# ---------------------------------------------------------------------------
+
+def _simulate_steady_state_zoh_response(
+    freq_hz,
+    fs_hz,
+    delay_frames,
+    d_exp,
+    *,
+    tau_rise_frames=0.0,
+    omega_0=None,
+    zeta=None,
+    creep_alphas=None,
+    creep_taus=None,
+    n_frames=400,
+    n_quad=32,
+):
+    """Independent ground-truth numerical simulation of discrete commands
+    u[n] = exp(j * omega * n) held via ZOH on [n + delay, n + 1 + delay),
+    propagated through the continuous-time state-space ODE via torch.linalg.matrix_exp
+    and integrated over [k - d_exp, k] with Gauss-Legendre quadrature."""
+    import numpy as np
+
+    omega = 2.0 * math.pi * freq_hz / fs_hz
+    # Build continuous-time linear ODE dx/dt = F x + B u, y = C x for real & imag parts
+    blocks_F = []
+    blocks_B = []
+    blocks_C = []
+    instantaneous = omega_0 is None and tau_rise_frames == 0.0
+
+    if omega_0 is not None:
+        blocks_F.append(torch.tensor([[0.0, 1.0], [-(omega_0**2), -2.0 * zeta * omega_0]], dtype=torch.float64))
+        blocks_B.append(torch.tensor([0.0, omega_0**2], dtype=torch.float64))
+        blocks_C.append(torch.tensor([1.0, 0.0], dtype=torch.float64))
+    elif not instantaneous:
+        inv_t = 1.0 / tau_rise_frames
+        blocks_F.append(torch.tensor([[-inv_t]], dtype=torch.float64))
+        blocks_B.append(torch.tensor([inv_t], dtype=torch.float64))
+        blocks_C.append(torch.tensor([1.0], dtype=torch.float64))
+
+    if creep_alphas is not None:
+        for a_p, t_p in zip(creep_alphas, creep_taus):
+            inv_tp = 1.0 / t_p
+            blocks_F.append(torch.tensor([[-inv_tp]], dtype=torch.float64))
+            blocks_B.append(torch.tensor([inv_tp], dtype=torch.float64))
+            blocks_C.append(torch.tensor([float(a_p)], dtype=torch.float64))
+
+    dim = sum(b.shape[0] for b in blocks_F)
+    if dim > 0:
+        F = torch.block_diag(*blocks_F)
+        B_vec = torch.cat(blocks_B)
+        C_vec = torch.cat(blocks_C)
+        # Augmented matrix [[F, B], [0, 0]] gives exact ZOH transition for constant u
+        aug = torch.zeros((dim + 1, dim + 1), dtype=torch.float64)
+        aug[:dim, :dim] = F
+        aug[:dim, dim] = B_vec
+    else:
+        aug = None
+        C_vec = None
+
+    gl_nodes, gl_weights = np.polynomial.legendre.leggauss(n_quad)
+    gl_u = torch.tensor(0.5 * (gl_nodes + 1.0), dtype=torch.float64)
+    gl_w = torch.tensor(0.5 * gl_weights, dtype=torch.float64)
+
+    def _u_at(n_idx):
+        if n_idx < 0:
+            return torch.zeros(2, dtype=torch.float64)
+        return torch.tensor([math.cos(omega * n_idx), math.sin(omega * n_idx)], dtype=torch.float64)
+
+    def _advance(state, dt, u_val):
+        if dim == 0 or dt == 0.0:
+            return state
+        M = torch.linalg.matrix_exp(aug * dt)
+        return M[:dim, :dim] @ state + M[:dim, dim:dim + 1] * u_val.unsqueeze(0)
+
+    def _y_from(state, u_val):
+        y = torch.zeros(2, dtype=torch.float64)
+        if instantaneous:
+            y = y + u_val
+        if dim > 0:
+            y = y + C_vec @ state
+        return y
+
+    state = torch.zeros((dim, 2), dtype=torch.float64)
+    t_cur = 0.0
+    last_avg = None
+
+    for k in range(1, n_frames + 1):
+        w_start = k - d_exp
+        w_end = float(k)
+
+        # Collect all command switch times n + delay in (t_cur, w_end)
+        n_lo = max(0, math.floor(t_cur - delay_frames) - 1)
+        n_hi = math.ceil(w_end - delay_frames) + 1
+        switches = [n + delay_frames for n in range(n_lo, n_hi + 1) if t_cur < n + delay_frames < w_end]
+
+        # Advance to w_start across any switches in (t_cur, w_start)
+        pre_pts = [t_cur] + [ts for ts in switches if ts < w_start] + [w_start]
+        for a, b in zip(pre_pts[:-1], pre_pts[1:]):
+            mid = 0.5 * (a + b)
+            u_hold = _u_at(math.floor(mid - delay_frames))
+            state = _advance(state, b - a, u_hold)
+        t_cur = w_start
+
+        # Integrate over [w_start, w_end] split at any interior switches
+        exp_pts = [w_start] + [ts for ts in switches if w_start < ts < w_end] + [w_end]
+        acc = torch.zeros(2, dtype=torch.float64)
+        for a, b in zip(exp_pts[:-1], exp_pts[1:]):
+            dt_seg = b - a
+            if dt_seg <= 0.0:
+                continue
+            mid = 0.5 * (a + b)
+            u_hold = _u_at(math.floor(mid - delay_frames))
+            for u_q, w_q in zip(gl_u, gl_w):
+                s_q = _advance(state, float(u_q) * dt_seg, u_hold)
+                acc = acc + (w_q * dt_seg) * _y_from(s_q, u_hold)
+            state = _advance(state, dt_seg, u_hold)
+        t_cur = w_end
+        last_avg = acc / d_exp
+
+    # Demodulate steady-state complex gain: avg[k] = G(e^{j omega}) * e^{j omega k}
+    g_c = complex(float(last_avg[0]), float(last_avg[1])) * complex(
+        math.cos(-omega * n_frames), math.sin(-omega * n_frames)
+    )
+    return torch.tensor(g_c, dtype=torch.complex128)
+
+
+def test_psd_dtype_preservation_cpu_f64_and_mps_f32():
+    """PSD frequency grids, transfer functions, NoiseTransferGain, PSDToScreen,
+    and zoh_plant_transfer_function preserve float64/complex128 on CPU and
+    float32/complex64 on CPU and MPS without any on-device float64 casts."""
+    from AI4AO.PSD import (
+        GetSpatialFrequencies,
+        NoiseTransferGain,
+        PSDToScreen,
+        VonKarmanOPDPSD,
+        closedLoopTransferFunction,
+        noiseTransferFunction,
+        openLoopTransferFunction,
+        zoh_plant_transfer_function,
+    )
+
+    # float64 preservation on CPU
+    dF, fx64, fy64 = GetSpatialFrequencies(4.0, 16, device="cpu", dtype=torch.float64)
+    assert fx64.dtype == torch.float64 and fy64.dtype == torch.float64
+    psd64 = VonKarmanOPDPSD(fx64**2 + fy64**2, 0.15, 25.0)
+    assert psd64.dtype == torch.float64
+    scr64 = PSDToScreen(psd64, dF)
+    assert scr64.dtype == torch.float64
+
+    f64 = torch.tensor([0.0, 10.0, 125.0, 250.0], dtype=torch.float64)
+    assert openLoopTransferFunction(f64, 500.0, 0.3, 0.99, 1.5).dtype == torch.complex128
+    assert closedLoopTransferFunction(f64, 500.0, 0.3, 0.99, 1.5).dtype == torch.complex128
+    assert noiseTransferFunction(f64, 500.0, 0.3, 0.99, 1.5).dtype == torch.complex128
+    ntg64 = NoiseTransferGain(
+        500.0,
+        torch.tensor([0.2, 0.4], dtype=torch.float64),
+        torch.tensor([0.99, 0.99], dtype=torch.float64),
+        1.5,
+    )
+    assert ntg64.dtype == torch.float64
+
+    zoh64 = zoh_plant_transfer_function(
+        f64, 500.0, delay_frames=1.4, tau_rise_frames=0.5, d_exp=0.8,
+        creep_alphas=[0.1], creep_taus=[1e4],
+    )
+    assert zoh64.dtype == torch.complex128
+    assert torch.isfinite(zoh64.real).all() and torch.isfinite(zoh64.imag).all()
+
+    # float32 preservation on CPU and (when available) MPS: zero float64/complex128 outputs
+    devices = [torch.device("cpu")]
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        devices.append(torch.device("mps"))
+
+    for dev in devices:
+        dF_d, fx32, fy32 = GetSpatialFrequencies(4.0, 16, device=dev)
+        assert fx32.dtype == torch.float32 and fx32.device.type == dev.type
+        psd32 = VonKarmanOPDPSD(fx32**2 + fy32**2, 0.15, 25.0)
+        assert psd32.dtype == torch.float32
+        scr32 = PSDToScreen(psd32, dF_d)
+        assert scr32.dtype == torch.float32 and scr32.device.type == dev.type
+
+        f32 = torch.tensor([0.0, 1e-5, 25.0, 350.0, 500.0], dtype=torch.float32, device=dev)
+        assert openLoopTransferFunction(f32, 1000.0, 0.3, 0.99, 1.5).dtype == torch.complex64
+        assert closedLoopTransferFunction(f32, 1000.0, 0.3, 0.99, 1.5).dtype == torch.complex64
+        assert noiseTransferFunction(f32, 1000.0, 0.3, 0.99, 1.5).dtype == torch.complex64
+        ntg32 = NoiseTransferGain(
+            1000.0,
+            torch.tensor([0.2, 0.4], dtype=torch.float32, device=dev),
+            torch.tensor([0.99, 0.99], dtype=torch.float32, device=dev),
+            1.5,
+        )
+        assert ntg32.dtype == torch.float32 and ntg32.device.type == dev.type
+
+        g1 = zoh_plant_transfer_function(
+            f32, 1000.0, delay_frames=1.35, tau_rise_frames=0.5, d_exp=0.75,
+            creep_alphas=[0.12, 0.05], creep_taus=[8.0, 1e4],
+        )
+        assert g1.dtype == torch.complex64 and g1.device.type == dev.type
+        assert torch.isfinite(g1.real).all() and torch.isfinite(g1.imag).all()
+
+        for zeta_val in (0.35, 1.0, 1.5):
+            g2 = zoh_plant_transfer_function(
+                f32, 1000.0, delay_frames=1.35, d_exp=1.0,
+                omega_0=2.2, zeta=zeta_val, creep_alphas=[0.08], creep_taus=[12.0],
+            )
+            assert g2.dtype == torch.complex64 and g2.device.type == dev.type
+            assert torch.isfinite(g2.real).all() and torch.isfinite(g2.imag).all()
+
+
+def test_zoh_plant_transfer_function_exact_discrete_and_ode_match():
+    """Verify exact discrete-equivalent ZOH identities (including Nyquist |G|=1),
+    exact DC limit with huge Prony creep, smooth critically-damped/overdamped
+    transitions, continuous=True unaliased limits, and exact match (atol=1e-11)
+    against independent steady-state continuous ODE + exposure quadrature."""
+    from AI4AO.PSD import zoh_plant_transfer_function
+
+    fs_hz = 1000.0
+    freqs = torch.linspace(0.0, 500.0, 41, dtype=torch.float64)
+    omega = 2.0 * math.pi * freqs / fs_hz
+
+    # 1. Exact discrete ZOH identities:
+    # (a) tau = 0, tau_rise = 0, d_exp = 1 => exp(-j*omega), |G(Nyquist)| == 1.0
+    g_unit = zoh_plant_transfer_function(freqs, fs_hz, delay_frames=0.0, tau_rise_frames=0.0, d_exp=1.0)
+    torch.testing.assert_close(g_unit, torch.exp(-1j * omega), atol=1e-13, rtol=0.0)
+    assert abs(g_unit[-1].abs().item() - 1.0) < 1e-14
+
+    # (b) tau = 0.4, tau_rise = 0, d_exp = 1 => 0.6*exp(-j*omega) + 0.4*exp(-2j*omega)
+    g_frac = zoh_plant_transfer_function(freqs, fs_hz, delay_frames=0.4, tau_rise_frames=0.0, d_exp=1.0)
+    expected_frac = 0.6 * torch.exp(-1j * omega) + 0.4 * torch.exp(-2j * omega)
+    torch.testing.assert_close(g_frac, expected_frac, atol=1e-13, rtol=0.0)
+
+    # 2. Analytical DC limit (omega = 0 -> 1 + sum alpha_p), even with tau_p = 1e4 frames
+    f_dc = torch.tensor([0.0], dtype=torch.float64)
+    alphas = torch.tensor([0.12, 0.05], dtype=torch.float64)
+    taus_huge = torch.tensor([8.0, 1e4], dtype=torch.float64)
+    expected_dc = torch.tensor([complex(1.0 + 0.12 + 0.05, 0.0)], dtype=torch.complex128)
+    g_dc_1st = zoh_plant_transfer_function(
+        f_dc, fs_hz, delay_frames=1.6, tau_rise_frames=0.65, d_exp=0.8,
+        creep_alphas=alphas, creep_taus=taus_huge,
+    )
+    torch.testing.assert_close(g_dc_1st, expected_dc, atol=1e-12, rtol=0.0)
+
+    for zeta_val in (0.35, 0.9999, 1.0, 1.0001, 1.6):
+        g_dc_2nd = zoh_plant_transfer_function(
+            f_dc, fs_hz, delay_frames=1.35, d_exp=0.75, omega_0=2.2, zeta=zeta_val,
+            creep_alphas=alphas, creep_taus=taus_huge,
+        )
+        torch.testing.assert_close(g_dc_2nd, expected_dc, atol=1e-12, rtol=0.0)
+
+    # Continuity across critical damping zeta = 1.0
+    g_below = zoh_plant_transfer_function(freqs, fs_hz, delay_frames=1.35, d_exp=0.75, omega_0=2.2, zeta=1.0 - 1e-6)
+    g_at = zoh_plant_transfer_function(freqs, fs_hz, delay_frames=1.35, d_exp=0.75, omega_0=2.2, zeta=1.0)
+    g_above = zoh_plant_transfer_function(freqs, fs_hz, delay_frames=1.35, d_exp=0.75, omega_0=2.2, zeta=1.0 + 1e-6)
+    torch.testing.assert_close(g_below, g_at, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(g_above, g_at, atol=1e-5, rtol=1e-5)
+
+    # 3. Exact match (atol = 1e-11) vs independent steady-state continuous ZOH ODE + quadrature
+    # at high frequency f = 0.35 * fs_hz (350 Hz) where aliasing is substantial
+    f_high = 350.0
+    f_high_t = torch.tensor(f_high, dtype=torch.float64)
+
+    # 3a. 1st-order + 2 Prony creep modes
+    g_1st_exact = zoh_plant_transfer_function(
+        f_high_t, fs_hz, delay_frames=1.35, tau_rise_frames=0.65, d_exp=0.75,
+        creep_alphas=[0.12, 0.05], creep_taus=[6.0, 14.0],
+    )
+    g_1st_sim = _simulate_steady_state_zoh_response(
+        f_high, fs_hz, delay_frames=1.35, d_exp=0.75,
+        tau_rise_frames=0.65, creep_alphas=[0.12, 0.05], creep_taus=[6.0, 14.0],
+        n_frames=500, n_quad=32,
+    )
+    torch.testing.assert_close(g_1st_exact, g_1st_sim, atol=1e-11, rtol=1e-11)
+
+    # 3b. 2nd-order underdamped, critically damped, and overdamped
+    for zeta_val in (0.35, 1.0, 1.5):
+        g_2nd_exact = zoh_plant_transfer_function(
+            f_high_t, fs_hz, delay_frames=1.35, d_exp=0.75, omega_0=2.2, zeta=zeta_val,
+        )
+        g_2nd_sim = _simulate_steady_state_zoh_response(
+            f_high, fs_hz, delay_frames=1.35, d_exp=0.75, omega_0=2.2, zeta=zeta_val,
+            n_frames=200, n_quad=32,
+        )
+        torch.testing.assert_close(g_2nd_exact, g_2nd_sim, atol=1e-11, rtol=1e-11)
+
+    # 4. Optional continuous=True unaliased mode retains analytical 1st-order corner,
+    # 2nd-order resonance peak, and exposure-sinc attenuation
+    tau_rise = 0.8
+    f_corner = torch.tensor([fs_hz / (2.0 * math.pi * tau_rise)], dtype=torch.float64)
+    g_ref_c = zoh_plant_transfer_function(f_corner, fs_hz, 1.2, 0.0, 1.0, continuous=True)
+    g_1st_c = zoh_plant_transfer_function(f_corner, fs_hz, 1.2, tau_rise, 1.0, continuous=True)
+    h_fast_c = g_1st_c / g_ref_c
+    torch.testing.assert_close(h_fast_c.abs(), torch.tensor([1.0 / math.sqrt(2.0)], dtype=torch.float64), atol=1e-13, rtol=0.0)
+    torch.testing.assert_close(torch.angle(h_fast_c), torch.tensor([-math.pi / 4.0], dtype=torch.float64), atol=1e-13, rtol=0.0)
+
+    omega_0, zeta = 2.0, 0.25
+    f_peak = torch.tensor([fs_hz * omega_0 * math.sqrt(1.0 - 2.0 * zeta**2) / (2.0 * math.pi)], dtype=torch.float64)
+    g_ref_p = zoh_plant_transfer_function(f_peak, fs_hz, 1.0, 0.0, 1.0, continuous=True)
+    g_2nd_p = zoh_plant_transfer_function(f_peak, fs_hz, 1.0, d_exp=1.0, omega_0=omega_0, zeta=zeta, continuous=True)
+    expected_peak = 1.0 / (2.0 * zeta * math.sqrt(1.0 - zeta**2))
+    torch.testing.assert_close((g_2nd_p / g_ref_p).abs(), torch.tensor([expected_peak], dtype=torch.float64), atol=1e-13, rtol=0.0)
+
+    # Input validation
+    with pytest.raises(ValueError, match="fs_hz"):
+        zoh_plant_transfer_function(f_dc, 0.0, 1.0)
+    with pytest.raises(ValueError, match="d_exp"):
+        zoh_plant_transfer_function(f_dc, fs_hz, 1.0, d_exp=0.0)
+    with pytest.raises(ValueError, match="d_exp"):
+        zoh_plant_transfer_function(f_dc, fs_hz, 1.0, d_exp=1.5)
+    with pytest.raises(ValueError, match="delay_frames"):
+        zoh_plant_transfer_function(f_dc, fs_hz, -0.1)
+    with pytest.raises(ValueError, match="omega_0"):
+        zoh_plant_transfer_function(f_dc, fs_hz, 1.0, omega_0=2.0)
+    with pytest.raises(ValueError, match="creep_alphas"):
+        zoh_plant_transfer_function(f_dc, fs_hz, 1.0, creep_alphas=[0.1])
+    with pytest.raises(ValueError, match="same number of terms"):
+        zoh_plant_transfer_function(f_dc, fs_hz, 1.0, creep_alphas=[0.1, 0.2], creep_taus=[5.0])
+
+
+def test_zoh_plant_transfer_function_double_precision_gradcheck():
+    """Double-precision torch.autograd.gradcheck on discrete-equivalent G_ZOH
+    wrt (delay_frames, tau_rise_frames, d_exp, omega_0, zeta, creep_alphas, creep_taus),
+    covering omega = 0, tau_rise > 0, tau_rise = 0, and under/critically/over-damped 2nd-order."""
+    from AI4AO.PSD import zoh_plant_transfer_function
+
+    freqs = torch.tensor([0.0, 25.0, 150.0, 350.0, 500.0], dtype=torch.float64)
+    fs_hz = 1000.0
+    weights_re = torch.tensor([0.7, -0.3, 1.1, -0.5, 0.9], dtype=torch.float64)
+    weights_im = torch.tensor([-0.4, 0.8, -0.2, 0.6, -1.2], dtype=torch.float64)
+
+    def _scalar_proj(g):
+        return (g.real * weights_re + g.imag * weights_im).sum()
+
+    # 1st-order + Prony creep (positive tau_rise, non-integer delay_frames=1.35)
+    delay = torch.tensor(1.35, dtype=torch.float64, requires_grad=True)
+    tau_rise = torch.tensor(0.65, dtype=torch.float64, requires_grad=True)
+    d_exp = torch.tensor(0.85, dtype=torch.float64, requires_grad=True)
+    alphas = torch.tensor([0.12, 0.05], dtype=torch.float64, requires_grad=True)
+    taus = torch.tensor([8.0, 500.0], dtype=torch.float64, requires_grad=True)
+
+    def fn_1st(d, tr, de, a, t):
+        return _scalar_proj(
+            zoh_plant_transfer_function(
+                freqs, fs_hz, d, tau_rise_frames=tr, d_exp=de, creep_alphas=a, creep_taus=t
+            )
+        )
+
+    assert torch.autograd.gradcheck(
+        fn_1st, (delay, tau_rise, d_exp, alphas, taus), eps=1e-6, atol=1e-5, rtol=1e-4
+    )
+
+    # Smooth gradcheck at tau_rise = 0.0 (instantaneous limit)
+    tau_rise_zero = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        fn_1st, (delay, tau_rise_zero, d_exp, alphas, taus), eps=1e-6, atol=1e-5, rtol=1e-4
+    )
+
+    # 2nd-order underdamped, critically damped (zeta=1.0), and overdamped + Prony creep
+    omega_0 = torch.tensor(2.3, dtype=torch.float64, requires_grad=True)
+
+    def fn_2nd(d, de, w0, z, a, t):
+        return _scalar_proj(
+            zoh_plant_transfer_function(
+                freqs, fs_hz, d, d_exp=de, omega_0=w0, zeta=z, creep_alphas=a, creep_taus=t
+            )
+        )
+
+    for zeta_init in (0.42, 1.0, 1.5):
+        zeta_t = torch.tensor(zeta_init, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(
+            fn_2nd, (delay, d_exp, omega_0, zeta_t, alphas, taus), eps=1e-6, atol=1e-5, rtol=1e-4
+        )
+
+

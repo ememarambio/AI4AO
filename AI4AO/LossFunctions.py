@@ -289,10 +289,20 @@ class LogResidualVarianceLoss(AOLoss):
     def __init__(self, pupil, wavelength, device=None):
         super().__init__()
         self.pupil = torch.clone(pupil).bool()
-        wl_f64 = torch.as_tensor(wavelength, device=self.pupil.device, dtype=torch.float64).reshape(-1)
-        self._wavenumber_f64 = 2 * torch.pi / wl_f64.mean()
-        wavelength = torch.as_tensor(wavelength, device=self.pupil.device, dtype=torch.float32).reshape(-1)
-        self.wavenumber = 2 * torch.pi / wavelength.mean()
+        wl_cpu64 = (
+            wavelength.detach().cpu().double()
+            if isinstance(wavelength, torch.Tensor)
+            else torch.as_tensor(wavelength, dtype=torch.float64)
+        ).reshape(-1)
+        self._wavenumber_f64 = 2 * torch.pi / wl_cpu64.mean()
+        if self.pupil.device.type != "mps":
+            self._wavenumber_f64 = self._wavenumber_f64.to(device=self.pupil.device)
+        wavelength_f32 = (
+            wavelength.to(device=self.pupil.device, dtype=torch.float32)
+            if isinstance(wavelength, torch.Tensor)
+            else torch.as_tensor(wavelength, device=self.pupil.device, dtype=torch.float32)
+        ).reshape(-1)
+        self.wavenumber = 2 * torch.pi / wavelength_f32.mean()
 
     def compute(self, Ze, z_estimated, pupil, residual_opd, corrected_residual_opd, wfs_frames):
         """
@@ -302,7 +312,10 @@ class LogResidualVarianceLoss(AOLoss):
         Returns:
             Tensor: Scalar loss value.
         """
-        wavenumber = self._wavenumber_f64 if corrected_residual_opd.dtype == torch.float64 else self.wavenumber
+        if corrected_residual_opd.dtype == torch.float64:
+            wavenumber = self._wavenumber_f64.to(device=corrected_residual_opd.device)
+        else:
+            wavenumber = self.wavenumber
         corrected_residual_phase = wavenumber * corrected_residual_opd
         residual_variance = torch.var(
             corrected_residual_phase[..., self.pupil], dim=-1, keepdim=True
