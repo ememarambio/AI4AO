@@ -907,3 +907,192 @@ def test_area_resample_differentiable_wrt_image_and_scale(device):
             lm = (_brute_force_area_resample_f64(psf_ref.detach(), sm, Npix_out) * weights64).sum()
             scale_fd[w] = (lp - lm) / (2 * eps)
     torch.testing.assert_close(scale.grad.cpu().double(), scale_fd, rtol=1e-3, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Sub-exposure Q-node quadrature & sCMOS rolling-shutter readout (Tasks 3.1 & 3.2)
+# ---------------------------------------------------------------------------
+
+def test_wfs_default_global_q1_is_bit_identical_and_single_pass_noise(tiny_wfs_params, device):
+    """Default Q=1, shutter_mode='global' keeps WFS.forward bit-identical (atol=0.0)
+    to single-pass Propagator, and forward_subexposures applies AddNoiseToFrame once."""
+    from AI4AO.PyramidWFS import PyramidWFS
+
+    params = dict(tiny_wfs_params(modulation=1.0), useNoise=False)
+    wfs = PyramidWFS(params, device).eval()
+    assert wfs.shutter_mode == "global"
+    assert wfs.Q == 1 and wfs.Delta_tau_roll == 0.0 and wfs.d_exp == 1.0
+
+    opd = 5e-8 * torch.randn(2, wfs.Nres, wfs.Nres, device=device)
+    with torch.no_grad():
+        plain = wfs(opd)
+        sub1 = wfs.forward_subexposures(opd.unsqueeze(0))
+        sub_via_forward = wfs(opd.unsqueeze(0))
+    assert torch.equal(plain, sub1)
+    assert torch.equal(plain, sub_via_forward)
+
+    # With useNoise=True, forward_subexposures applies AddNoiseToFrame once and keeps useNoise=True
+    wfs.useNoise = True
+    wfs.SetPhotonsAndRON(torch.full((2, 1, 1), 1e4, device=device), torch.full((2, 1, 1), 2.0, device=device))
+    noise_calls = []
+    orig_noise = wfs.AddNoiseToFrame
+
+    def spy_noise(frame=None):
+        noise_calls.append(1)
+        return orig_noise(frame)
+
+    wfs.AddNoiseToFrame = spy_noise
+    opd_q = opd.unsqueeze(0).expand(3, -1, -1, -1).clone()
+    noisy = wfs.forward_subexposures(opd_q, shutter_mode="rolling_dual_half", Delta_tau_roll=0.4)
+    assert len(noise_calls) == 1
+    assert wfs.useNoise is True
+    assert noisy.shape == (2, wfs.Npix, wfs.Npix)
+    assert noisy.dtype == opd.dtype and noisy.device.type == device.type
+
+
+def test_rolling_dual_half_center_vs_edge_step_shear_and_gradcheck(tiny_wfs_params, tiny_dm_params):
+    """Spec scenario: noiseless PyramidWFS (Ndet=32, d_exp=1.0, shutter_mode='rolling_dual_half',
+    Delta_tau_roll=0.5, Q=3) with a mid-frame ZOH DM step arriving at A_0=0.25 frames.
+    Center rows (|y - 15.5| < 2) exhibit strictly greater step response than edge rows
+    (|y - 15.5| > 13), matching analytical row exposure overlap within rtol=2e-2, with
+    finite gradients and passing float64 gradcheck wrt A_0 and Delta_tau_roll."""
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.Temporal import MarkovZOHActuatorEngine
+
+    # Nres=16, sampling=2.0 -> Ndet = Npix = 32
+    params = dict(
+        tiny_wfs_params(modulation=2.0),
+        Nres=16,
+        sampling=2.0,
+        useNoise=False,
+        shutterMode="rolling_dual_half",
+        rollingShutterSkew=0.5,
+        d_exp=1.0,
+        subexposureNodes=3,
+    )
+    wfs = PyramidWFS(params, "cpu").double().eval()
+    dm = DeformableMirror(params, tiny_dm_params, "cpu").double().eval()
+    assert wfs.Npix == 32
+
+    total_act = int(dm.totalAct.item())
+    # Small linear-regime DM step (~5 nm RMS) so Delta_I(y) is proportional to exposure overlap
+    torch.manual_seed(0)
+    u0 = 5e-4 * torch.randn(1, total_act, dtype=torch.float64)
+    opd_step = dm(u0)
+
+    with torch.no_grad():
+        I_zero = wfs(torch.zeros_like(opd_step))
+        I_full = wfs(opd_step)
+        full_delta = (I_full - I_zero)[0]  # (32, 32)
+
+    engine = MarkovZOHActuatorEngine(total_act=total_act, order=1, tau_rise=0.0, n_creep=0, dtype=torch.float64)
+    A0 = torch.tensor([[0.25]], dtype=torch.float64, requires_grad=True)
+    skew = torch.tensor(0.5, dtype=torch.float64, requires_grad=True)
+
+    bin_edges = wfs.subexposure_bin_edges(Q=3, Delta_tau_roll=skew)
+    a_bins = engine.subexposure_bin_means(u0.unsqueeze(1), A0, bin_edges=bin_edges)  # (1, 1, 3, totalAct)
+    opd_bins = dm(a_bins.reshape(3, total_act)).reshape(3, 1, wfs.Nres, wfs.Nres)
+    I_roll = wfs.forward_subexposures(opd_bins, Delta_tau_roll=skew, bin_edges=bin_edges)
+
+    delta_I = (I_roll - I_zero)[0]  # (32, 32)
+    y = torch.arange(32, dtype=torch.float64)
+    row_lags = wfs.row_skew_lags(32, Delta_tau_roll=0.5)
+    # Analytical overlap of [t_end - d_exp - lag_y, t_end - lag_y] with step at A_0 = 0.25 (t_end = 1.0)
+    expected_overlap = (1.0 - row_lags - 0.25).clamp(0.0, 1.0)
+
+    # Row-wise response ratio (normalized against static full-step Delta_I on active rows)
+    row_full_norm = full_delta.abs().sum(dim=-1)
+    row_roll_norm = delta_I.abs().sum(dim=-1)
+    # On rows where full_delta is active, ratio matches analytical exposure overlap within rtol=2e-2
+    active = row_full_norm > 1e-4 * row_full_norm.max()
+    ratios = row_roll_norm[active] / row_full_norm[active]
+    torch.testing.assert_close(ratios, expected_overlap[active], rtol=2e-2, atol=2e-3)
+
+    # Center rows (|y - 15.5| < 2) vs outer edge rows (|y - 15.5| > 13)
+    center_mask = (y - 15.5).abs() < 2.0
+    edge_mask = (y - 15.5).abs() > 13.0
+    # Verify normalized row step response at center strictly exceeds outer edges (~0.74 vs ~0.26)
+    center_ratio = (delta_I[center_mask].abs().sum() / full_delta[center_mask].abs().sum()).item()
+    edge_ratio = (delta_I[edge_mask].abs().sum() / full_delta[edge_mask].abs().sum()).item()
+    assert center_ratio > edge_ratio * 2.0
+    assert abs(center_ratio - expected_overlap[center_mask].mean().item()) / expected_overlap[center_mask].mean().item() < 2e-2
+    assert abs(edge_ratio - expected_overlap[edge_mask].mean().item()) / expected_overlap[edge_mask].mean().item() < 2e-2
+
+    # Differentiate wrt A_0 and Delta_tau_roll -> finite, non-zero gradients
+    weights = torch.randn_like(I_roll)
+    loss = (I_roll * weights).sum()
+    loss.backward()
+    assert A0.grad is not None and torch.isfinite(A0.grad).all() and A0.grad.abs().item() > 0.0
+    assert skew.grad is not None and torch.isfinite(skew.grad).all() and skew.grad.abs().item() > 0.0
+
+    # Double-precision gradcheck right at A_0 = 0.25 and Delta_tau_roll = 0.5
+    A0_gc = torch.tensor([[0.25]], dtype=torch.float64, requires_grad=True)
+    skew_gc = torch.tensor(0.5, dtype=torch.float64, requires_grad=True)
+    fixed_edges = wfs.subexposure_bin_edges(Q=3, Delta_tau_roll=0.5)
+
+    def fn(a0_in, skew_in):
+        ab = engine.subexposure_bin_means(u0.unsqueeze(1), a0_in, bin_edges=fixed_edges)
+        ob = dm(ab.reshape(3, total_act)).reshape(3, 1, wfs.Nres, wfs.Nres)
+        fr = wfs.forward_subexposures(ob, Delta_tau_roll=skew_in, bin_edges=fixed_edges)
+        return (fr * weights).sum()
+
+    assert torch.autograd.gradcheck(fn, (A0_gc, skew_gc), eps=1e-6, atol=1e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize("sensor_kind", ["pyramid", "zernike", "focal_plane"])
+@pytest.mark.parametrize("shutter_mode", ["rolling_unidirectional", "rolling_dual_half"])
+def test_subexposure_rolling_shutter_across_wfs_subclasses_gradcheck_and_mps(
+    tiny_wfs_params, tiny_zernike_wfs_params, sensor_kind, shutter_mode
+):
+    """PyramidWFS, ZernikeWFS, and FocalPlaneWFS all support batched Q-node rolling-shutter
+    integration with passing float64 gradcheck on CPU and float32 execution on MPS."""
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.ZernikeWFS import ZernikeWFS
+
+    def _build(dev, double=False):
+        if sensor_kind == "pyramid":
+            p = dict(tiny_wfs_params(modulation=0.0), Nres=8, sampling=2.0, useNoise=False)
+            s = PyramidWFS(p, dev).eval()
+        elif sensor_kind == "zernike":
+            p = dict(tiny_zernike_wfs_params(use_mtf=False), Nres=8, sampling=2.0, useNoise=False)
+            s = ZernikeWFS(p, dev).eval()
+        else:
+            p = dict(tiny_wfs_params(), Nres=8, useNoise=False)
+            s = FocalPlaneWFS(p, dev, sampling=2.0, fov=6.0, propagation="mft").eval()
+        s.shutter_mode = shutter_mode
+        s.Delta_tau_roll = 0.4
+        s.Q = 3
+        return s.double() if double else s
+
+    # 1. Double-precision gradcheck wrt opd_nodes and Delta_tau_roll on CPU
+    s64 = _build("cpu", double=True)
+    torch.manual_seed(3)
+    opd_um = (0.1 * torch.randn(3, 1, s64.Nres, s64.Nres, dtype=torch.float64)).requires_grad_(True)
+    skew = torch.tensor(0.4, dtype=torch.float64, requires_grad=True)
+    edges = s64.subexposure_bin_edges(Q=3, Delta_tau_roll=0.4)
+    with torch.no_grad():
+        sample_out = s64.forward_subexposures(opd_um.detach() * 1e-6, Delta_tau_roll=skew.detach(), bin_edges=edges)
+    weights = torch.randn_like(sample_out)
+
+    def fn(x_um, sk):
+        fr = s64.forward_subexposures(x_um * 1e-6, Delta_tau_roll=sk, bin_edges=edges)
+        return (fr * weights).sum()
+
+    assert torch.autograd.gradcheck(fn, (opd_um, skew), eps=1e-6, atol=1e-4, rtol=1e-3)
+
+    # 2. Native float32 execution on CPU and MPS (if available)
+    devices = [torch.device("cpu")]
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        devices.append(torch.device("mps"))
+    for dev in devices:
+        s32 = _build(dev, double=False)
+        opd32 = (5e-8 * torch.randn(3, 2, s32.Nres, s32.Nres, device=dev, dtype=torch.float32)).requires_grad_(True)
+        sk32 = torch.tensor(0.4, device=dev, dtype=torch.float32, requires_grad=True)
+        out32 = s32.forward_subexposures(opd32, Delta_tau_roll=sk32)
+        assert out32.dtype == torch.float32 and out32.device.type == dev.type
+        assert torch.isfinite(out32).all()
+        out32.pow(2).sum().backward()
+        assert opd32.grad is not None and opd32.grad.dtype == torch.float32 and torch.isfinite(opd32.grad).all()
+        assert sk32.grad is not None and sk32.grad.dtype == torch.float32 and torch.isfinite(sk32.grad).all()

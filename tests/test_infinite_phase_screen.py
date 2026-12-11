@@ -486,3 +486,112 @@ def test_long_run_precision_matches_float64_reference(tiny_wfs_params, one_layer
     field = ds.layeredOPD.cpu().double()
     rel = (field - field_ref).norm() / field_ref.norm()
     assert rel.item() < 5e-5
+
+
+# ---------------------------------------------------------------------------
+# Differentiable sub-frame atmospheric wind shift at_offset() (Task 3.3)
+# ---------------------------------------------------------------------------
+
+def test_at_offset_matches_standard_stepping_and_preserves_int64_torus_state(
+    tiny_wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
+):
+    """Spec scenario: at_offset(0.0) matches standard screen output within atol=1e-7 m,
+    querying delta_t=[-0.35, 0.0, +0.35] does not mutate persistent int64 torus counters
+    (s, p, passages, frame), and at_offset(1.0) matches stepping forward 1 frame."""
+    wfs_p = dict(tiny_wfs_params(), D=8.0, Nres=64)
+    atmos_p = dict(tiny_atmos_params, Nphases=2, Layers=[2, 3], windSpeedVector=[8.0, 12.0])
+    loop_p = dict(tiny_loop_params, loopFrequency=500.0)
+    ds = InfinitePhaseScreen(wfs_p, atmos_p, loop_p, tiny_dm_params, device)
+    ds.generateClosedLoop = False
+
+    b0 = ds[0]
+    b1 = ds[1]
+    b2 = ds[2]
+
+    s_before = ds.s.clone()
+    p_before = ds.p.clone()
+    passages_before = ds.passages.clone()
+    frame_before = ds.frame
+
+    opd_zero = ds.at_offset(0.0)
+    assert opd_zero.shape == b2["opd"].shape
+    assert opd_zero.dtype == torch.float32 and opd_zero.device.type == device.type
+    torch.testing.assert_close(opd_zero, b2["opd"], atol=1e-7, rtol=0.0)
+
+    offsets = torch.tensor([-0.35, 0.0, 0.35], device=device, dtype=torch.float32)
+    opd_sub = ds.at_offset(offsets)
+    assert opd_sub.shape == (3, 2, 64, 64)
+    assert opd_sub.dtype == torch.float32 and opd_sub.device.type == device.type
+    torch.testing.assert_close(opd_sub[1], b2["opd"], atol=1e-7, rtol=0.0)
+    assert not torch.allclose(opd_sub[0], opd_sub[2], atol=1e-9)
+
+    # Non-mutating invariant: persistent int64 torus state must be bit-identical
+    assert torch.equal(ds.s, s_before)
+    assert torch.equal(ds.p, p_before)
+    assert torch.equal(ds.passages, passages_before)
+    assert ds.frame == frame_before
+
+    # Sub-frame offset +1.0 frame matches advancing to frame 3 (no boiling)
+    opd_plus1 = ds.at_offset(1.0).clone()
+    b3 = ds[3]
+    torch.testing.assert_close(opd_plus1, b3["opd"], atol=1e-6, rtol=1e-5)
+
+
+def test_at_offset_double_precision_gradcheck_wrt_delta_t_and_wind(
+    tiny_wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params
+):
+    """Spec scenario: float64 torch.autograd.gradcheck (eps=1e-6, atol=1e-5, rtol=1e-4)
+    of InfinitePhaseScreen.at_offset wrt delta_t and learnable wind velocity (vx, vy) in m/s."""
+    wfs_p = dict(tiny_wfs_params(), D=8.0, Nres=16)
+    atmos_p = dict(tiny_atmos_params, Nphases=1, Layers=[1, 2], windSpeedVector=[8.0, 12.0])
+    loop_p = dict(tiny_loop_params, loopFrequency=500.0)
+    ds = InfinitePhaseScreen(wfs_p, atmos_p, loop_p, tiny_dm_params, "cpu", subharmonicLevels=1)
+    ds.generateClosedLoop = False
+    ds[0]
+    ds[1]  # step past t=0 so no pixel lies on u == 0 mod 3 crossfade boundary
+
+    s_before = ds.s.clone()
+    p_before = ds.p.clone()
+
+    dt_in = torch.tensor([-0.35, 0.25], dtype=torch.float64, requires_grad=True)
+    wind_in = torch.tensor([9.5, -4.2], dtype=torch.float64, requires_grad=True)
+    torch.manual_seed(0)
+    weights = torch.randn(2, 1, 16, 16, dtype=torch.float64)
+
+    def fn(dt_val, w_val):
+        opd = ds.at_offset(dt_val, wind=w_val)
+        assert opd.dtype == torch.float64
+        # Scale meters -> microns so loss is O(1) for gradcheck tolerances
+        return (opd * 1e6 * weights).sum()
+
+    assert torch.autograd.gradcheck(fn, (dt_in, wind_in), eps=1e-6, atol=1e-5, rtol=1e-4)
+    assert torch.equal(ds.s, s_before) and torch.equal(ds.p, p_before)
+
+
+def test_at_offset_float32_cpu_and_mps_no_float64(
+    tiny_wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params
+):
+    """at_offset executes natively in float32 on CPU and MPS (when available)
+    with zero float64 tensor outputs and finite gradients wrt delta_t and wind."""
+    devices = [torch.device("cpu")]
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        devices.append(torch.device("mps"))
+
+    for dev in devices:
+        wfs_p = dict(tiny_wfs_params(), D=8.0, Nres=32)
+        atmos_p = dict(tiny_atmos_params, Nphases=2, Layers=[2, 3], windSpeedVector=[8.0, 12.0])
+        ds = InfinitePhaseScreen(wfs_p, atmos_p, tiny_loop_params, tiny_dm_params, dev)
+        ds.generateClosedLoop = False
+        ds[0]
+        ds[1]
+
+        dt_t = torch.tensor([-0.35, 0.0, 0.35], device=dev, dtype=torch.float32, requires_grad=True)
+        wind_t = torch.tensor([10.0, -5.0], device=dev, dtype=torch.float32, requires_grad=True)
+        opd = ds.at_offset(dt_t, wind=wind_t)
+        assert opd.dtype == torch.float32 and opd.device.type == dev.type
+        assert opd.shape == (3, 2, 32, 32)
+        assert torch.isfinite(opd).all()
+
+        (opd * 1e6).pow(2).sum().backward()
+        assert dt_t.grad is not None and dt_t.grad.dtype == torch.float32 and torch.isfinite(dt_t.grad).all()
+        assert wind_t.grad is not None and wind_t.grad.dtype == torch.float32 and torch.isfinite(wind_t.grad).all()

@@ -1541,6 +1541,229 @@ class MarkovZOHActuatorEngine(nn.Module):
             None if out.a_nodes is None else out.a_nodes.squeeze(1),
         )
 
+    def subexposure_bin_means(
+        self,
+        u_seq: torch.Tensor,
+        arrivals=None,
+        *,
+        bin_edges,
+        preemption=None,
+        preempt_sharpness: float | None = None,
+        delay=None,
+        tau_rise=None,
+        omega_0=None,
+        zeta=None,
+        creep_alphas=None,
+        creep_taus=None,
+        reset_state: bool = True,
+    ) -> torch.Tensor:
+        """Analytically average actuator states over ``Q`` contiguous sub-exposure bins per frame.
+
+        Given relative bin edges ``bin_edges`` ``(Q + 1,)`` with
+        :math:`e_0 < e_1 < \\dots < e_Q = 0` (in frames relative to frame end
+        :math:`t_k = k`), computes for each frame ``t`` and bin ``q`` the exact
+        analytical bin average
+
+        .. math::
+
+            \\bar{a}_{t, q} = \\frac{1}{e_{q+1} - e_q}
+            \\int_{t_k + e_q}^{t_k + e_{q+1}} a_{\\text{eff}}(\\xi)\\,d\\xi
+
+        returning shape ``(B, T, Q, totalAct)`` (for 3-D ``u_seq`` ``(B, T, totalAct)``)
+        or ``(B, Q, totalAct)`` (for 2-D ``u_seq`` ``(B, totalAct)``). Pair with
+        :meth:`AI4AO.TorchPropagator.WFS.forward_subexposures` for smooth
+        differentiable sCMOS rolling-shutter and sub-exposure integration.
+        """
+        is_single = u_seq.ndim == 2
+        if is_single:
+            u_in = u_seq.unsqueeze(1)
+            arr_in = None if arrivals is None else (
+                arrivals.reshape(-1, 1) if torch.is_tensor(arrivals) and arrivals.ndim >= 1
+                else (arrivals.reshape(1, 1) if torch.is_tensor(arrivals) else arrivals)
+            )
+            pre_in = None if preemption is None else (
+                preemption.reshape(-1, 1) if torch.is_tensor(preemption) and preemption.ndim >= 1
+                else (preemption.reshape(1, 1) if torch.is_tensor(preemption) else preemption)
+            )
+        else:
+            u_in, arr_in, pre_in = u_seq, arrivals, preemption
+
+        edges_t = (
+            bin_edges.detach().cpu().reshape(-1)
+            if torch.is_tensor(bin_edges)
+            else torch.tensor(bin_edges, dtype=torch.float64).reshape(-1)
+        )
+        if edges_t.numel() < 2 or torch.any(edges_t[1:] <= edges_t[:-1]):
+            raise ValueError("bin_edges must be a strictly increasing sequence of length Q + 1 >= 2.")
+        edges = [float(v) for v in edges_t]
+        Q = len(edges) - 1
+
+        if reset_state and not is_single:
+            self.reset()
+
+        B, T, _ = u_in.shape
+        device, dtype = u_in.device, u_in.dtype
+        eff_sharp = self.preempt_sharpness if preempt_sharpness is None else float(preempt_sharpness)
+        is_inst, tr, w0, z, ca, ct = self._resolve_dynamics(
+            device=device,
+            dtype=dtype,
+            tau_rise=tau_rise,
+            omega_0=omega_0,
+            zeta=zeta,
+            creep_alphas=creep_alphas,
+            creep_taus=creep_taus,
+        )
+        eff_n_creep = 0 if ca is None else int(ca.shape[0])
+
+        t_start = self._t_frame
+        A_new, g_new = self._normalize_batch_events(u_in, arr_in, pre_in, delay, t_start)
+        new_dispatch_ids = [self._dispatch_counter + i for i in range(T)]
+        self._dispatch_counter += T
+
+        if pre_in is None and eff_sharp is not None:
+            if self._pending:
+                self._pending = [
+                    (
+                        A_m,
+                        idx_m,
+                        u_m,
+                        g_m * torch.exp(F.logsigmoid(eff_sharp * (A_new - A_m.unsqueeze(1))).sum(dim=1)),
+                    )
+                    for (A_m, idx_m, u_m, g_m) in self._pending
+                ]
+            if T > 1:
+                log_g_new = torch.zeros_like(A_new)
+                for delta in range(1, T):
+                    diff = A_new[:, delta:] - A_new[:, :-delta]
+                    log_g_new = log_g_new + F.pad(F.logsigmoid(eff_sharp * diff), (0, delta), value=0.0)
+                g_new = torch.exp(log_g_new)
+
+        if self._pending:
+            p_A = torch.stack([item[0] for item in self._pending], dim=1)
+            p_ids = [item[1] for item in self._pending]
+            p_u = torch.stack([item[2] for item in self._pending], dim=1)
+            p_g = torch.stack([item[3] for item in self._pending], dim=1)
+            A_all = torch.cat((p_A, A_new), dim=1)
+            all_ids = p_ids + new_dispatch_ids
+            u_all = torch.cat((p_u, u_in), dim=1)
+            g_all = torch.cat((p_g, g_new), dim=1)
+        else:
+            A_all, all_ids, u_all, g_all = A_new, new_dispatch_ids, u_in, g_new
+
+        if len(all_ids) > 1 and any(all_ids[i] > all_ids[i + 1] for i in range(len(all_ids) - 1)):
+            disp_perm = sorted(range(len(all_ids)), key=lambda i: all_ids[i])
+            perm_t = torch.tensor(disp_perm, device=device, dtype=torch.long)
+            A_all = A_all.index_select(1, perm_t)
+            u_all = u_all.index_select(1, perm_t)
+            g_all = g_all.index_select(1, perm_t)
+            all_ids = [all_ids[i] for i in disp_perm]
+
+        sort_idx = torch.argsort(A_all, dim=1, stable=True)
+        A_sorted = torch.gather(A_all, 1, sort_idx)
+        g_sorted = torch.gather(g_all, 1, sort_idx)
+        u_sorted = torch.gather(u_all, 1, sort_idx.unsqueeze(-1).expand(-1, -1, self.total_act))
+        A_sorted_cpu = A_sorted.detach().cpu()
+
+        if self._state is None:
+            state = self._zero_state(B, device, dtype, eff_n_creep)
+            u_held = torch.zeros((B, self.total_act), device=device, dtype=dtype)
+        else:
+            state = self._state
+            u_held = self._u_held
+
+        if t_start not in self._history_snaps:
+            self._history_snaps[t_start] = (state, u_held)
+
+        max_span = max(abs(edges[0]), 1.0)
+        consumed = A_sorted < float(t_start)
+        frame_bins = []
+
+        for step_idx in range(T):
+            t_k = t_start + step_idx
+            t_end = t_k + 1
+
+            # Advance canonical integer boundary state [t_k, t_k + 1]
+            _, next_state, next_u_held, next_consumed = self._integrate_window(
+                t_init=float(t_k),
+                state_init=state,
+                u_held_init=u_held,
+                consumed_init=consumed,
+                w_start=float(t_k),
+                w_end=float(t_end),
+                A_sorted=A_sorted,
+                A_sorted_cpu=A_sorted_cpu,
+                u_sorted=u_sorted,
+                g_sorted=g_sorted,
+                node_fracs=None,
+                is_inst=is_inst,
+                tr=tr,
+                w0=w0,
+                z=z,
+                ca=ca,
+                ct=ct,
+            )
+
+            # Integrate each contiguous sub-exposure bin [t_end + e_q, t_end + e_{q+1}]
+            q_means = []
+            w_first = float(t_end) + edges[0]
+            if w_first < 0.0:
+                cur_t = 0.0
+                cur_st = self._zero_state(B, device, dtype, eff_n_creep)
+                cur_uh = torch.zeros((B, self.total_act), device=device, dtype=dtype)
+                cur_cons = A_sorted < 0.0
+            else:
+                base_t = min(math.floor(w_first), t_k)
+                cur_st, cur_uh = self._history_snaps[base_t]
+                cur_t = float(base_t)
+                cur_cons = A_sorted < cur_t
+
+            for q_idx in range(Q):
+                b_start = float(t_end) + edges[q_idx]
+                b_end = float(t_end) + edges[q_idx + 1]
+                out_q, cur_st, cur_uh, cur_cons = self._integrate_window(
+                    t_init=cur_t,
+                    state_init=cur_st,
+                    u_held_init=cur_uh,
+                    consumed_init=cur_cons,
+                    w_start=b_start,
+                    w_end=b_end,
+                    A_sorted=A_sorted,
+                    A_sorted_cpu=A_sorted_cpu,
+                    u_sorted=u_sorted,
+                    g_sorted=g_sorted,
+                    node_fracs=None,
+                    is_inst=is_inst,
+                    tr=tr,
+                    w0=w0,
+                    z=z,
+                    ca=ca,
+                    ct=ct,
+                )
+                cur_t = max(cur_t, b_end)
+                q_means.append(out_q.a_exp_mean)
+
+            frame_bins.append(torch.stack(q_means, dim=1))  # (B, Q, totalAct)
+            state, u_held, consumed = next_state, next_u_held, next_consumed
+            self._history_snaps[t_end] = (state, u_held)
+
+        t_final = t_start + T
+        self._state = state
+        self._u_held = u_held
+        self._t_frame = t_final
+
+        eff_horizon = max(self.max_lag_horizon, int(math.ceil(max_span)) + 1)
+        keep_from = max(0, t_final - eff_horizon)
+        self._history_snaps = {k: v for k, v in self._history_snaps.items() if k >= keep_from}
+        A_all_cpu = A_all.detach().cpu()
+        self._pending = [
+            (A_all[:, j], all_ids[j], u_all[:, j, :], g_all[:, j])
+            for j in range(A_all.shape[1])
+            if float(A_all_cpu[:, j].max().item()) >= float(keep_from)
+        ]
+
+        out_bins = torch.stack(frame_bins, dim=1)  # (B, T, Q, totalAct)
+        return out_bins.squeeze(1) if is_single else out_bins
+
     def opd_from_exposure(self, exposure: ZOHExposureOutput, dm=None):
         """Map exposure-averaged actuator states to OPD surfaces ``(..., Nres, Nres)`` in meters."""
         target_dm = self.dm if dm is None else dm

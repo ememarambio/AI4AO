@@ -618,10 +618,173 @@ class InfinitePhaseScreen(Dataset):
 
     @staticmethod
     def PhaseRamps(f, s):
-        """exp(-2 pi i f s_x) and exp(-2 pi i f s_y): f (..., 1, 1, N) float32, s (..., nL, B, 2) float32
-        -> two (..., nL, B, N) complex64 ramps, along dims -2 and -1."""
-        return (torch.exp(-2j * math.pi * f * s[..., 0:1]).to(torch.complex64),
-                torch.exp(-2j * math.pi * f * s[..., 1:2]).to(torch.complex64))
+        """exp(-2 pi i f s_x) and exp(-2 pi i f s_y): f (..., 1, 1, N), s (..., nL, B, 2)
+        -> two (..., nL, B, N) complex ramps matching ``s.dtype`` (complex64 for float32,
+        complex128 for float64), along dims -2 and -1."""
+        ang_x = (-2.0 * math.pi) * f * s[..., 0:1]
+        ang_y = (-2.0 * math.pi) * f * s[..., 1:2]
+        return (
+            torch.complex(torch.cos(ang_x), torch.sin(ang_x)),
+            torch.complex(torch.cos(ang_y), torch.sin(ang_y)),
+        )
+
+    def at_offset(self, delta_t=0.0, wind=None, *, return_layered: bool = False):
+        """Differentiable non-mutating sub-frame OPD evaluation around the current ``int64`` torus state.
+
+        Evaluates the atmospheric OPD screen(s) at continuous sub-frame time offset(s)
+        ``delta_t`` (in frames, ``delta_s = wind * (delta_t * self.dt)`` in meters)
+        without mutating persistent ``int64`` torus counters (``self.s``, ``self.p``,
+        ``self.passages``, ``self.frame``) or Fourier coefficients.
+
+        Working precision is inferred dynamically from ``delta_t`` and ``wind``:
+        ``float32``/``complex64`` by default (Apple Silicon MPS safe, zero on-device
+        ``float64`` allocations) and ``float64``/``complex128`` when either input is
+        ``float64`` (for ``torch.autograd.gradcheck`` on CPU/CUDA).
+
+        Parameters
+        ----------
+        delta_t : float, sequence, or torch.Tensor, optional
+            Sub-frame time offset(s) in frames (default ``0.0``):
+            - scalar (``float`` or 0-D tensor) -> returns ``(B, Nres, Nres)``;
+            - 1-D ``(Q,)`` -> returns ``(Q, B, Nres, Nres)``;
+            - 2-D ``(Q, B)`` -> returns ``(Q, B, Nres, Nres)``.
+        wind : torch.Tensor or sequence, optional
+            Optional differentiable wind velocity in ``m/s``, broadcastable to
+            ``(nLayers, B, 2)`` (accepts ``(2,)``, ``(B, 2)``, ``(nLayers, 2)``,
+            or ``(nLayers, B, 2)``). Defaults to ``self.wind``.
+        return_layered : bool, optional
+            If ``True``, return raw layered OPD ``([Q,] nLayers, B, outputSize, outputSize)``
+            instead of pupil-cropped, piston-removed ``([Q,] B, Nres, Nres)``.
+
+        Returns
+        -------
+        torch.Tensor
+            OPD screen(s) in meters, matching ``self[0]["opd"]`` units and conventions.
+        """
+        if not hasattr(self, "s") or not hasattr(self, "coefficients0"):
+            raise RuntimeError("InfinitePhaseScreen screens are not initialized; call ds[0] or ds.ResetScreens() first.")
+
+        # Infer working real/complex dtype dynamically (never allocate float64 on MPS)
+        work_dtype = torch.float32
+        for arg in (delta_t, wind):
+            if torch.is_tensor(arg) and arg.is_floating_point():
+                work_dtype = torch.promote_types(work_dtype, arg.dtype)
+        work_cdtype = torch.complex128 if work_dtype == torch.float64 else torch.complex64
+
+        dev = self.s.device
+        nL, B, _ = self.s.shape
+        n = self.outputSize
+
+        # Normalize delta_t into (Q, B)
+        dt_t = (
+            delta_t.to(device=dev, dtype=work_dtype)
+            if torch.is_tensor(delta_t)
+            else torch.as_tensor(delta_t, device=dev, dtype=work_dtype)
+        )
+        if dt_t.ndim == 0:
+            squeeze_q = True
+            dt_qb = dt_t.reshape(1, 1).expand(1, B)
+        elif dt_t.ndim == 1:
+            squeeze_q = False
+            dt_qb = dt_t.unsqueeze(1).expand(-1, B)
+        elif dt_t.ndim == 2 and dt_t.shape[1] in (1, B):
+            squeeze_q = False
+            dt_qb = dt_t.expand(-1, B)
+        else:
+            raise ValueError(
+                f"delta_t must be scalar, (Q,), or (Q, B={B}), got shape {tuple(dt_t.shape)}"
+            )
+        Q = dt_qb.shape[0]
+
+        # Normalize wind into (nL, B, 2) in m/s
+        if wind is None:
+            wind_eff = self.wind.to(device=dev, dtype=work_dtype)
+        else:
+            w_t = (
+                wind.to(device=dev, dtype=work_dtype)
+                if torch.is_tensor(wind)
+                else torch.as_tensor(wind, device=dev, dtype=work_dtype)
+            )
+            if w_t.shape == (2,):
+                wind_eff = w_t.view(1, 1, 2).expand(nL, B, 2)
+            elif w_t.shape == (B, 2):
+                wind_eff = w_t.unsqueeze(0).expand(nL, B, 2)
+            elif w_t.shape == (nL, 2):
+                wind_eff = w_t.unsqueeze(1).expand(nL, B, 2)
+            elif w_t.shape == (nL, B, 2):
+                wind_eff = w_t
+            else:
+                raise ValueError(
+                    f"wind must be broadcastable to (nL={nL}, B={B}, 2), got shape {tuple(w_t.shape)}"
+                )
+
+        # Base int64 torus coordinates reduced modulo each level's exact integer period (non-mutating)
+        q_to_m = self.px / _SUBPIXEL
+        s_base = torch.remainder(self.s[None], self.levelSidesQ[:, None, None, None]).to(work_dtype) * q_to_m
+        p_base = torch.remainder(self.p[None], 3 * self.levelHalfSidesQ[:, None, None]).to(work_dtype) * q_to_m
+
+        wind_dir = self.windDirection.to(dtype=work_dtype)
+        ux = wind_dir[..., 0][..., None, None]
+        uy = wind_dir[..., 1][..., None, None]
+        xiT = self.Y.to(dtype=work_dtype) * ux + self.X.to(dtype=work_dtype) * uy
+        R = (self.levelSides / 2).to(dtype=work_dtype)
+
+        f0 = self.levels[0]["f1d"].to(dtype=work_dtype)
+        c0 = self.coefficients0[0].to(dtype=work_cdtype)  # (3, nL, B, N0, N0)
+        if self.nCoarse:
+            coarse_freq = self.coarseFreq.to(dtype=work_dtype)
+            coarse_c = self.coarseCoefficients[:, 0].to(dtype=work_cdtype)  # (nC, 3, nL, B, Nc, Nc)
+            coarse_et = self.coarseET.to(dtype=work_cdtype)
+            coarse_k = self.coarseK.to(dtype=work_dtype)
+            Nc = coarse_freq.shape[-1]
+            M = 3 * nL * B
+            chunk = max(1, self.maxFieldElements // (M * n * n))
+
+        pupil_w = self.pupil.to(dtype=work_dtype)
+        pupil_sum_w = pupil_w.sum()
+
+        outputs = []
+        for q_idx in range(Q):
+            dt_sec = (dt_qb[q_idx] * self.dt).view(1, B, 1)  # (1, B, 1) seconds
+            delta_s = wind_eff * dt_sec                      # (nL, B, 2) meters
+            delta_p = (delta_s * wind_dir).sum(dim=-1)       # (nL, B) meters
+
+            s_q = s_base + delta_s.unsqueeze(0)              # (nLevels, nL, B, 2)
+            p_q = p_base + delta_p.unsqueeze(0)              # (nLevels, nL, B)
+
+            # Level 0 pruned inverse FFT
+            phaseX, phaseY = self.PhaseRamps(f0, s_q[0])
+            G = torch.fft.ifft(c0 * phaseY[..., None, :], dim=-1, norm="forward")[..., :n]
+            G = G.transpose(-1, -2) * phaseX[..., None, :]
+            fieldT = torch.fft.ifft(G, dim=-1, norm="forward")[..., :n].real  # (3, nL, B, n, n)
+            u = ((xiT - p_q[0, ..., None, None]) / R[0]).unsqueeze(0)         # (1, nL, B, n, n)
+            outT = CrossfadeSum(u, fieldT, axis=0)                            # (nL, B, n, n)
+
+            if self.nCoarse:
+                for start in range(0, self.nCoarse, chunk):
+                    c_sl = slice(start, start + chunk)
+                    C = coarse_c[c_sl]                                        # (nc, 3, nL, B, Nc, Nc)
+                    nc = C.shape[0]
+                    px_c, py_c = self.PhaseRamps(coarse_freq[c_sl, None, None, :], s_q[1:][c_sl])
+                    Gc = C * px_c[:, None, ..., :, None] * py_c[:, None, ..., None, :]
+                    H = Gc.reshape(nc, M * Nc, Nc) @ coarse_et[c_sl]
+                    H = H.reshape(nc, M, Nc, n).transpose(-1, -2).contiguous()
+                    ft_c = torch.view_as_real(H).reshape(nc, M * n, 2 * Nc) @ coarse_k[c_sl]
+                    ft_c = ft_c.reshape(*C.shape[:4], n, n)                   # (nc, 3, nL, B, n, n)
+                    u_c = (xiT - p_q[1:][c_sl, ..., None, None]) / R[1:][c_sl].reshape(-1, 1, 1, 1, 1)
+                    outT = outT + CrossfadeSum(u_c[:, None], ft_c, axis=1).sum(0)
+
+            layered_q = outT.transpose(-1, -2).contiguous()  # (nL, B, out, out)
+            if return_layered:
+                outputs.append(layered_q)
+            else:
+                cropped = CenterCrop(layered_q, self.Nres)
+                opd_q = cropped.sum(dim=0) * pupil_w
+                masked_mean = (opd_q * pupil_w).sum(dim=(-2, -1), keepdim=True) / pupil_sum_w
+                outputs.append(opd_q - masked_mean * pupil_w)
+
+        res = torch.stack(outputs, dim=0)
+        return res.squeeze(0) if squeeze_q else res
 
     @torch.no_grad()
     def LayeredOPD(self):

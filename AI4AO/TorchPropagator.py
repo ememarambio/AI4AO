@@ -293,6 +293,32 @@ class WFS(nn.Module):
         self._kernel_cache = OrderedDict()  # MFT kernels by grid, see _HopKernel
         self.companions = []  # the scene besides the star (AddCompanions); not instrument state
 
+        # Opt-in sub-exposure Q-node quadrature & sCMOS rolling-shutter readout settings
+        shutter_mode = ParamsDict.get("shutterMode", ParamsDict.get("shutter_mode", "global"))
+        if shutter_mode not in ("global", "rolling_unidirectional", "rolling_dual_half"):
+            raise ValueError(
+                f"shutter_mode must be one of 'global', 'rolling_unidirectional', "
+                f"'rolling_dual_half', got {shutter_mode!r}"
+            )
+        self.shutter_mode = shutter_mode
+        rolling_direction = ParamsDict.get("rollingDirection", ParamsDict.get("rolling_direction", "edge_to_center"))
+        if rolling_direction not in ("edge_to_center", "center_to_edge"):
+            raise ValueError(
+                f"rolling_direction must be 'edge_to_center' or 'center_to_edge', got {rolling_direction!r}"
+            )
+        self.rolling_direction = rolling_direction
+        self.rolling_shutter_skew = ParamsDict.get(
+            "rollingShutterSkew", ParamsDict.get("Delta_tau_roll", 0.0)
+        )
+        d_exp = float(ParamsDict.get("d_exp", ParamsDict.get("exposureFraction", 1.0)))
+        if not (0.0 < d_exp <= 1.0):
+            raise ValueError(f"d_exp must lie in (0, 1], got {d_exp}")
+        self.d_exp = d_exp
+        q_nodes = int(ParamsDict.get("subexposureNodes", ParamsDict.get("Q", 1)))
+        if q_nodes < 1:
+            raise ValueError(f"subexposure_nodes (Q) must be >= 1, got {q_nodes}")
+        self.subexposure_nodes = q_nodes
+
         self._BuildMaskGrid()
 
         self.MakePupil()
@@ -348,6 +374,8 @@ class WFS(nn.Module):
                 "profile": _convert(self.focal_mask["profile"]),
                 "amp": _convert(self.focal_mask["amp"]),
             }
+        if hasattr(self, "rolling_shutter_skew") and torch.is_tensor(self.rolling_shutter_skew):
+            self.rolling_shutter_skew = _convert(self.rolling_shutter_skew)
         if hasattr(self, "image_shifts") and torch.is_tensor(self.image_shifts):
             self.image_shifts = _convert(self.image_shifts)
         for hop in getattr(self, "hops", {}).values():
@@ -636,7 +664,348 @@ class WFS(nn.Module):
     # (FocalPlaneWFS) keep entrance-flux units (Ideas/26 decision 13).
     normalize_frame = True
 
+    @property
+    def Delta_tau_roll(self):
+        """Alias for ``self.rolling_shutter_skew`` (frames)."""
+        return self.rolling_shutter_skew
+
+    @Delta_tau_roll.setter
+    def Delta_tau_roll(self, value):
+        self.rolling_shutter_skew = value
+
+    @property
+    def Q(self) -> int:
+        """Alias for ``self.subexposure_nodes``."""
+        return self.subexposure_nodes
+
+    @Q.setter
+    def Q(self, value: int):
+        q = int(value)
+        if q < 1:
+            raise ValueError(f"Q must be >= 1, got {value!r}")
+        self.subexposure_nodes = q
+
+    def row_skew_lags(
+        self,
+        H_det=None,
+        *,
+        shutter_mode=None,
+        Delta_tau_roll=None,
+        rolling_direction=None,
+        device=None,
+        dtype=None,
+    ):
+        """Per-detector-row backward rolling-shutter exposure lag ``(H_det,)`` in frames.
+
+        A row with lag :math:`\\Delta\\tau_{\\text{row}}(y) \\ge 0` integrates over
+        :math:`[t_k - d_{\\text{exp}} - \\Delta\\tau_{\\text{row}}(y),\\; t_k - \\Delta\\tau_{\\text{row}}(y)]`.
+
+        - ``"global"``: :math:`\\Delta\\tau_{\\text{row}}(y) = 0`.
+        - ``"rolling_unidirectional"``:
+          :math:`\\Delta\\tau_{\\text{roll}} \\cdot (H_{\\text{det}} - 1 - y) / \\max(H_{\\text{det}} - 1, 1)`
+          (top rows expose earliest, bottom row finishes at :math:`t_k`).
+        - ``"rolling_dual_half"`` (center-split sCMOS):
+          with default ``rolling_direction="edge_to_center"``, center rows finish
+          at :math:`t_k` (lag ``0``) while outer edge rows finish
+          :math:`\\Delta\\tau_{\\text{roll}}` earlier; ``"center_to_edge"`` flips
+          the profile so center rows expose earliest.
+        """
+        mode = self.shutter_mode if shutter_mode is None else shutter_mode
+        if mode not in ("global", "rolling_unidirectional", "rolling_dual_half"):
+            raise ValueError(
+                f"shutter_mode must be 'global', 'rolling_unidirectional', or 'rolling_dual_half', got {mode!r}"
+            )
+        direction = self.rolling_direction if rolling_direction is None else rolling_direction
+        if direction not in ("edge_to_center", "center_to_edge"):
+            raise ValueError(
+                f"rolling_direction must be 'edge_to_center' or 'center_to_edge', got {direction!r}"
+            )
+        skew = self.rolling_shutter_skew if Delta_tau_roll is None else Delta_tau_roll
+        H = int(self.Npix // self.detector_binning) if H_det is None else int(H_det)
+        eff_device = self.device if device is None else device
+        if dtype is not None:
+            eff_dtype = dtype
+        elif torch.is_tensor(skew) and skew.is_floating_point():
+            eff_dtype = skew.dtype
+        else:
+            eff_dtype = self._real_dtype
+
+        if mode == "global":
+            return torch.zeros((H,), device=eff_device, dtype=eff_dtype)
+
+        skew_t = (
+            skew.to(device=eff_device, dtype=eff_dtype)
+            if torch.is_tensor(skew)
+            else torch.tensor(float(skew), device=eff_device, dtype=eff_dtype)
+        )
+        y = torch.arange(H, device=eff_device, dtype=eff_dtype)
+        if mode == "rolling_unidirectional":
+            denom = float(max(H - 1, 1))
+            profile = (float(H - 1) - y) / denom
+        else:
+            center = 0.5 * float(H - 1)
+            half = max(center, 0.5)
+            r = torch.abs(y - center) / half
+            profile = r if direction == "edge_to_center" else (1.0 - r)
+        return skew_t * profile
+
+    def subexposure_bin_edges(
+        self,
+        Q=None,
+        *,
+        d_exp=None,
+        Delta_tau_roll=None,
+        shutter_mode=None,
+        device=None,
+        dtype=None,
+    ):
+        """Relative bin edges ``(Q + 1,)`` in frames spanning ``[-(d_exp + Delta_tau_max), 0]``."""
+        q_val = self.subexposure_nodes if Q is None else int(Q)
+        if q_val < 1:
+            raise ValueError(f"Q must be >= 1, got {q_val}")
+        mode = self.shutter_mode if shutter_mode is None else shutter_mode
+        eff_d_exp = self.d_exp if d_exp is None else float(d_exp)
+        skew = self.rolling_shutter_skew if Delta_tau_roll is None else Delta_tau_roll
+        max_skew = (
+            0.0
+            if mode == "global"
+            else (float(skew.detach().max().item()) if torch.is_tensor(skew) else float(skew))
+        )
+        span = eff_d_exp + max(max_skew, 0.0)
+        eff_device = self.device if device is None else device
+        eff_dtype = self._real_dtype if dtype is None else dtype
+        return torch.linspace(-span, 0.0, q_val + 1, device=eff_device, dtype=eff_dtype)
+
+    def subexposure_bin_centers(
+        self,
+        Q=None,
+        *,
+        d_exp=None,
+        Delta_tau_roll=None,
+        shutter_mode=None,
+        device=None,
+        dtype=None,
+    ):
+        """Midpoints ``(Q,)`` of :meth:`subexposure_bin_edges` in frames relative to frame end."""
+        edges = self.subexposure_bin_edges(
+            Q=Q,
+            d_exp=d_exp,
+            Delta_tau_roll=Delta_tau_roll,
+            shutter_mode=shutter_mode,
+            device=device,
+            dtype=dtype,
+        )
+        return 0.5 * (edges[:-1] + edges[1:])
+
+    def rolling_row_weights(
+        self,
+        Q=None,
+        H_det=None,
+        *,
+        d_exp=None,
+        shutter_mode=None,
+        Delta_tau_roll=None,
+        rolling_direction=None,
+        bin_edges=None,
+        smooth_eps: float = 5e-4,
+        device=None,
+        dtype=None,
+    ):
+        """Smooth, non-negative normalized row blending weights ``W_row`` ``(H_det, Q)``.
+
+        Contracts sub-exposure intensities ``(Q, B, H_det, W_det)`` into the
+        integrated detector intensity prior to single-pass :meth:`AddNoiseToFrame`.
+        Uses a :math:`C^\\infty`-smooth softplus ramp antiderivative so gradients
+        wrt ``Delta_tau_roll`` remain finite and kink-free even when row edges
+        coincide with bin boundaries.
+        """
+        mode = self.shutter_mode if shutter_mode is None else shutter_mode
+        eff_d_exp = self.d_exp if d_exp is None else d_exp
+        skew = self.rolling_shutter_skew if Delta_tau_roll is None else Delta_tau_roll
+        H = int(self.Npix // self.detector_binning) if H_det is None else int(H_det)
+        eff_device = self.device if device is None else device
+        if dtype is not None:
+            eff_dtype = dtype
+        elif torch.is_tensor(skew) and skew.is_floating_point():
+            eff_dtype = skew.dtype
+        else:
+            eff_dtype = self._real_dtype
+
+        if bin_edges is None:
+            q_val = self.subexposure_nodes if Q is None else int(Q)
+            edges = self.subexposure_bin_edges(
+                Q=q_val,
+                d_exp=float(eff_d_exp.detach().item()) if torch.is_tensor(eff_d_exp) else float(eff_d_exp),
+                Delta_tau_roll=skew,
+                shutter_mode=mode,
+                device=eff_device,
+                dtype=eff_dtype,
+            )
+        else:
+            edges = (
+                bin_edges.to(device=eff_device, dtype=eff_dtype).reshape(-1)
+                if torch.is_tensor(bin_edges)
+                else torch.tensor(bin_edges, device=eff_device, dtype=eff_dtype).reshape(-1)
+            )
+            q_val = int(edges.shape[0] - 1)
+            if q_val < 1:
+                raise ValueError("bin_edges must have length >= 2.")
+
+        if q_val == 1:
+            return torch.ones((H, 1), device=eff_device, dtype=eff_dtype)
+
+        skew_is_zero = (
+            mode == "global"
+            or (not torch.is_tensor(skew) and float(skew) == 0.0)
+            or (torch.is_tensor(skew) and not skew.requires_grad and float(skew.detach().abs().max().item()) == 0.0)
+        )
+        if skew_is_zero:
+            widths = (edges[1:] - edges[:-1]).clamp_min(1e-12)
+            w_norm = widths / widths.sum()
+            return w_norm.unsqueeze(0).expand(H, q_val)
+
+        lags = self.row_skew_lags(
+            H_det=H,
+            shutter_mode=mode,
+            Delta_tau_roll=skew,
+            rolling_direction=rolling_direction,
+            device=eff_device,
+            dtype=eff_dtype,
+        )  # (H,)
+        d_exp_t = (
+            eff_d_exp.to(device=eff_device, dtype=eff_dtype)
+            if torch.is_tensor(eff_d_exp)
+            else torch.tensor(float(eff_d_exp), device=eff_device, dtype=eff_dtype)
+        )
+        # Row exposure window [a_y, b_y] = [-lag_y - d_exp, -lag_y]
+        b = -lags.unsqueeze(-1)            # (H, 1)
+        a = b - d_exp_t                    # (H, 1)
+        e_lo = edges[:-1].unsqueeze(0)     # (1, Q)
+        e_hi = edges[1:].unsqueeze(0)      # (1, Q)
+
+        # C^inf smooth ramp antiderivative R_tau(x) = tau * softplus(x / tau)
+        tau = float(smooth_eps)
+        def _soft_ramp(x):
+            return tau * torch.nn.functional.softplus(x / tau)
+
+        overlap = (
+            _soft_ramp(e_hi - a)
+            - _soft_ramp(e_lo - a)
+            - _soft_ramp(e_hi - b)
+            + _soft_ramp(e_lo - b)
+        ).clamp_min(0.0)
+        total = overlap.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        return overlap / total
+
+    def forward_subexposures(
+        self,
+        opd_nodes,
+        pupil=None,
+        *,
+        collapse_wvl: bool = True,
+        shutter_mode=None,
+        Delta_tau_roll=None,
+        d_exp=None,
+        rolling_direction=None,
+        row_weights=None,
+        bin_edges=None,
+    ):
+        """Propagate ``Q`` sub-exposure OPDs in one batched pass, blend detector rows, and add noise once.
+
+        Parameters
+        ----------
+        opd_nodes : torch.Tensor
+            Sub-exposure OPD stack of shape ``(Q, B, Nres, Nres)`` in meters.
+        pupil : torch.Tensor, optional
+            Optional pupil amplitude of shape ``(Nres, Nres)``, ``(1, Nres, Nres)``,
+            ``(B, Nres, Nres)``, or ``(Q, B, Nres, Nres)``.
+        collapse_wvl : bool, optional
+            Collapse wavelength channels as in :meth:`Propagator` (default ``True``).
+        shutter_mode, Delta_tau_roll, d_exp, rolling_direction : optional
+            Per-call rolling-shutter overrides (default to this WFS's attributes).
+        row_weights : torch.Tensor, optional
+            Explicit ``(H_det, Q)`` row blending weights overriding :meth:`rolling_row_weights`.
+        bin_edges : sequence or torch.Tensor, optional
+            Optional ``(Q + 1,)`` relative bin edges passed to :meth:`rolling_row_weights`.
+
+        Returns
+        -------
+        torch.Tensor
+            Integrated detector frame ``(B, H_det, W_det)`` (or
+            ``(B, Nwavelength, H_det, W_det)`` when ``collapse_wvl=False``).
+        """
+        if not torch.is_tensor(opd_nodes) or opd_nodes.ndim != 4:
+            raise ValueError(
+                f"opd_nodes must have shape (Q, B, Nres, Nres), "
+                f"got {tuple(opd_nodes.shape) if torch.is_tensor(opd_nodes) else type(opd_nodes).__name__}"
+            )
+        Q, B, H_p, W_p = opd_nodes.shape
+        if self.training:
+            self.BuildMask()
+            self.BuildReferenceIntensity()
+
+        opd_flat = opd_nodes.reshape(Q * B, H_p, W_p)
+        pupil_flat = None
+        if pupil is not None:
+            if pupil.ndim == 2:
+                pupil_flat = pupil.unsqueeze(0)
+            elif pupil.ndim == 3:
+                if pupil.shape[0] == 1:
+                    pupil_flat = pupil
+                elif pupil.shape[0] == B:
+                    pupil_flat = pupil.unsqueeze(0).expand(Q, B, -1, -1).reshape(Q * B, H_p, W_p)
+                else:
+                    raise ValueError(f"pupil batch size {pupil.shape[0]} does not match B={B}.")
+            elif pupil.ndim == 4 and pupil.shape[:2] == (Q, B):
+                pupil_flat = pupil.reshape(Q * B, H_p, W_p)
+            else:
+                raise ValueError(f"Unsupported pupil shape {tuple(pupil.shape)} for (Q={Q}, B={B}).")
+
+        # Single vectorized batched noiseless optical propagation; never mutate persistent useNoise
+        saved_noise = self.useNoise
+        self.useNoise = False
+        try:
+            frames_flat = self.Propagator(opd_flat, pupil_flat, collapse_wvl=collapse_wvl)
+        finally:
+            self.useNoise = saved_noise
+
+        if collapse_wvl:
+            H_det, W_det = frames_flat.shape[-2:]
+            I_nodes = frames_flat.reshape(Q, B, H_det, W_det)
+        else:
+            Nw, H_det, W_det = frames_flat.shape[-3:]
+            I_nodes = frames_flat.reshape(Q, B, Nw, H_det, W_det)
+
+        if row_weights is None:
+            W_row = self.rolling_row_weights(
+                Q=Q,
+                H_det=H_det,
+                d_exp=d_exp,
+                shutter_mode=shutter_mode,
+                Delta_tau_roll=Delta_tau_roll,
+                rolling_direction=rolling_direction,
+                bin_edges=bin_edges,
+                device=I_nodes.device,
+                dtype=I_nodes.dtype,
+            )
+        else:
+            W_row = row_weights.to(device=I_nodes.device, dtype=I_nodes.dtype)
+
+        if collapse_wvl:
+            blended = torch.einsum("hq,qbhw->bhw", W_row, I_nodes)
+        else:
+            blended = torch.einsum("hq,qbchw->bchw", W_row, I_nodes)
+
+        self.frame_no_noise = blended
+        if not self.useNoise or not collapse_wvl:
+            return self.frame_no_noise
+
+        self.frame_with_noise = self.AddNoiseToFrame(blended)
+        return self.frame_with_noise
+
     def forward(self, opd, pupil = None, collapse_wvl = True):
+        if opd.ndim == 4:
+            return self.forward_subexposures(opd, pupil=pupil, collapse_wvl=collapse_wvl)
         if self.training:
             # Learnable optics: rebuild the mask, and the reference from it, on this
             # call's graph, so a loss that uses the reference (GetReconstructedOPD)

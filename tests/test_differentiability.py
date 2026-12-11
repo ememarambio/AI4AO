@@ -335,13 +335,15 @@ def test_masked_annular_half_occluded_pupil_finite_gradients_and_gradcheck(
 def test_temporal_optical_chain_masked_pupil_finite_gradients_and_gradcheck(
     tiny_wfs_params, tiny_dm_params, device
 ):
-    """3-step unrolled temporal optical chain (DifferentiableDelayLine ->
-    DMSettlingFilter -> DMEpochSchedule -> PyramidWFS) in float64/complex128 on
-    an annular (centralObstruction=0.3) + half-occluded pupil yields finite
-    gradients everywhere and passes torch.autograd.gradcheck."""
+    """Spec scenario: 3-step unrolled temporal optical chain (DropStaleRTCDelay ->
+    MarkovZOHActuatorEngine -> DMEpochSchedule -> rolling-shutter PyramidWFS with Q=2)
+    in float64/complex128 on an annular (centralObstruction=0.3) + half-occluded pupil
+    yields finite gradients everywhere and passes torch.autograd.gradcheck."""
+    if device.type == "mps":
+        pytest.skip("MPS does not support float64/complex128")
     from AI4AO.DeformableMirror import DeformableMirror
     from AI4AO.PyramidWFS import PyramidWFS
-    from AI4AO.Temporal import DMEpochSchedule, DMSettlingFilter, DifferentiableDelayLine
+    from AI4AO.Temporal import DMEpochSchedule, DropStaleRTCDelay, MarkovZOHActuatorEngine
 
     wfs_params = dict(
         tiny_wfs_params(modulation=1.0),
@@ -349,6 +351,10 @@ def test_temporal_optical_chain_masked_pupil_finite_gradients_and_gradcheck(
         sampling=2.0,
         centralObstruction=0.3,
         useNoise=False,
+        shutterMode="rolling_dual_half",
+        rollingShutterSkew=0.4,
+        d_exp=1.0,
+        subexposureNodes=2,
     )
     dm_params = dict(tiny_dm_params, Nactuator=5)
 
@@ -360,27 +366,43 @@ def test_temporal_optical_chain_masked_pupil_finite_gradients_and_gradcheck(
     assert half_pupil.any() and not half_pupil.all()
 
     total_act = int(dm.totalAct.item())
+    torch.manual_seed(0)
     cmds = (0.015 * torch.randn(1, 3, total_act, device=device, dtype=torch.float64)).requires_grad_(True)
-    tau = torch.tensor(0.65, device=device, dtype=torch.float64, requires_grad=True)
-    settling = DMSettlingFilter(total_act=total_act, beta=0.65, device=device, dtype=torch.float64)
+    delay_mod = DropStaleRTCDelay(
+        tau_min=0.2, tau_max=1.5, mu_z=-0.4, alpha=0.75, sigma_z=0.25, device=device, dtype=torch.float64
+    )
+    eps_delay = torch.tensor([[0.15, -0.30, 0.20]], device=device, dtype=torch.float64)
+    engine = MarkovZOHActuatorEngine(
+        total_act=total_act, order=1, tau_rise=0.55, device=device, dtype=torch.float64
+    )
     schedule = DMEpochSchedule(
         dm,
         num_epochs=2,
         active_params=("rotationAngle", "mechCoupling", "shiftX"),
     )
     schedule.set_epoch_values("rotationAngle", [0.0, 2.5])
+    skew = torch.tensor(0.4, device=device, dtype=torch.float64, requires_grad=True)
+    fixed_edges = wfs.subexposure_bin_edges(Q=2, Delta_tau_roll=0.4)
     weights = torch.randn(3, 1, wfs.Npix, wfs.Npix, device=device, dtype=torch.float64)
 
     # Forward rollout + finite gradient check across all inputs & parameters
-    delay = DifferentiableDelayLine(D_max=5)
+    arrivals, preemption = delay_mod.sample_trajectory(3, eps=eps_delay)
+    arrivals.retain_grad()
+    a_bins = engine.subexposure_bin_means(
+        cmds, arrivals, preemption=preemption, bin_edges=fixed_edges
+    )  # (1, 3, 2, totalAct)
     IF_epochs = [schedule.build_epoch_if(0), schedule.build_epoch_if(1)]
     frames = []
     for t in range(3):
-        u_t = delay.step(cmds[:, t], tau)
-        a_t = settling.step(u_t)
         epoch_k = 0 if t < 2 else 1
-        opd_t = schedule.forward_epoch(epoch_k, a_t, IF_k=IF_epochs[epoch_k])
-        frames.append(wfs(opd_t, pupil=half_pupil.unsqueeze(0)))
+        # Map (Q=2, B=1, totalAct) -> (Q=2, B=1, Nres, Nres)
+        a_t_qb = a_bins[:, t].transpose(0, 1)  # (2, 1, totalAct)
+        opd_t_qb = schedule.forward_epoch(epoch_k, a_t_qb, IF_k=IF_epochs[epoch_k])
+        frames.append(
+            wfs.forward_subexposures(
+                opd_t_qb, pupil=half_pupil.unsqueeze(0), Delta_tau_roll=skew, bin_edges=fixed_edges
+            )
+        )
     frames_t = torch.stack(frames, dim=0)
     assert frames_t.dtype == torch.float64
 
@@ -389,8 +411,10 @@ def test_temporal_optical_chain_masked_pupil_finite_gradients_and_gradcheck(
 
     for label, grad in [
         ("cmds", cmds.grad),
-        ("tau", tau.grad),
-        ("_logit_beta", settling._logit_beta.grad),
+        ("arrivals", arrivals.grad),
+        ("delay.mu_z", delay_mod.mu_z.grad),
+        ("raw_tau_rise", engine.raw_tau_rise.grad),
+        ("skew", skew.grad),
         ("rotationAngle", schedule.epoch_params["rotationAngle"].grad),
         ("mechCoupling", schedule.epoch_params["mechCoupling"].grad),
         ("shiftX", schedule.epoch_params["shiftX"].grad),
@@ -399,18 +423,19 @@ def test_temporal_optical_chain_masked_pupil_finite_gradients_and_gradcheck(
         assert torch.isfinite(grad).all(), f"{label} has non-finite gradient"
         assert grad.abs().sum().item() > 0.0, f"{label} got zero gradient"
 
-    # Double-precision gradcheck on the 3-step masked-pupil optical rollout
+    # Double-precision gradcheck on the 3-step masked-pupil rolling-shutter optical rollout
     c0 = cmds.detach().clone().requires_grad_(True)
-    tau0 = tau.detach().clone().requires_grad_(True)
-    lb0 = settling._logit_beta.detach().clone().requires_grad_(True)
+    A0 = arrivals.detach().clone().requires_grad_(True)
+    tr0 = engine.raw_tau_rise.detach().clone().requires_grad_(True)
+    sk0 = skew.detach().clone().requires_grad_(True)
     rot0 = schedule.epoch_params["rotationAngle"].detach().clone().requires_grad_(True)
     mech0 = schedule.epoch_params["mechCoupling"].detach().clone().requires_grad_(True)
     sx0 = schedule.epoch_params["shiftX"].detach().clone().requires_grad_(True)
 
-    def rollout_fn(c_in, tau_in, lb_in, rot_in, mech_in, sx_in):
-        dline = DifferentiableDelayLine(D_max=5)
-        sfilt = DMSettlingFilter(total_act=total_act, beta=0.65, device=device, dtype=torch.float64)
-        sfilt._parameters["_logit_beta"] = lb_in
+    def rollout_fn(c_in, A_in, r_tr_in, sk_in, rot_in, mech_in, sx_in):
+        g_in = delay_mod.preemption_weights(A_in)
+        tau_in = torch.nn.functional.softplus(r_tr_in)
+        ab = engine.subexposure_bin_means(c_in, A_in, preemption=g_in, bin_edges=fixed_edges, tau_rise=tau_in)
         schedule.epoch_params._parameters["rotationAngle"] = rot_in
         schedule.epoch_params._parameters["mechCoupling"] = mech_in
         schedule.epoch_params._parameters["shiftX"] = sx_in
@@ -419,16 +444,58 @@ def test_temporal_optical_chain_masked_pupil_finite_gradients_and_gradcheck(
         if1 = schedule.build_epoch_if(1)
         out_frames = []
         for t in range(3):
-            u_t = dline.step(c_in[:, t], tau_in)
-            a_t = sfilt.step(u_t)
-            opd_t = schedule.forward_epoch(0 if t < 2 else 1, a_t, IF_k=if0 if t < 2 else if1)
-            out_frames.append(wfs(opd_t, pupil=half_pupil.unsqueeze(0)))
+            a_t_qb = ab[:, t].transpose(0, 1)
+            opd_t_qb = schedule.forward_epoch(0 if t < 2 else 1, a_t_qb, IF_k=if0 if t < 2 else if1)
+            out_frames.append(
+                wfs.forward_subexposures(
+                    opd_t_qb, pupil=half_pupil.unsqueeze(0), Delta_tau_roll=sk_in, bin_edges=fixed_edges
+                )
+            )
         return (torch.stack(out_frames, dim=0) * weights).sum()
 
     assert torch.autograd.gradcheck(
         rollout_fn,
-        (c0, tau0, lb0, rot0, mech0, sx0),
+        (c0, A0, tr0, sk0, rot0, mech0, sx0),
         eps=1e-6,
         atol=1e-4,
         rtol=1e-3,
     )
+
+
+@pytest.mark.parametrize("sensor_kind", ["zernike", "focal_plane"])
+def test_masked_pupil_rolling_shutter_gradcheck_zernike_and_focal_plane(
+    tiny_wfs_params, tiny_zernike_wfs_params, device, sensor_kind
+):
+    """Masked-pupil (centralObstruction=0.3 + half-occluded) rolling-shutter Q=2
+    finite-gradient and float64 gradcheck on ZernikeWFS and FocalPlaneWFS."""
+    if device.type == "mps":
+        pytest.skip("MPS does not support float64/complex128")
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+    from AI4AO.ZernikeWFS import ZernikeWFS
+
+    if sensor_kind == "zernike":
+        p = dict(tiny_zernike_wfs_params(use_mtf=False), Nres=8, sampling=2.0, centralObstruction=0.3, useNoise=False)
+        sensor = ZernikeWFS(p, device).double().eval()
+    else:
+        p = dict(tiny_wfs_params(), Nres=8, centralObstruction=0.3, useNoise=False)
+        sensor = FocalPlaneWFS(p, device, sampling=2.0, fov=6.0, propagation="mft").double().eval()
+
+    sensor.shutter_mode = "rolling_dual_half"
+    sensor.Delta_tau_roll = 0.4
+    sensor.Q = 2
+    half_pupil = sensor.pupil.clone()
+    half_pupil[:, sensor.Nres // 2:] = False
+
+    torch.manual_seed(1)
+    opd_um = (0.08 * torch.randn(2, 1, sensor.Nres, sensor.Nres, device=device, dtype=torch.float64)).requires_grad_(True)
+    skew = torch.tensor(0.4, device=device, dtype=torch.float64, requires_grad=True)
+    edges = sensor.subexposure_bin_edges(Q=2, Delta_tau_roll=0.4)
+    with torch.no_grad():
+        ref = sensor.forward_subexposures(opd_um.detach() * 1e-6, pupil=half_pupil.unsqueeze(0), Delta_tau_roll=0.4, bin_edges=edges)
+    weights = torch.randn_like(ref)
+
+    def fn(x_um, sk):
+        fr = sensor.forward_subexposures(x_um * 1e-6, pupil=half_pupil.unsqueeze(0), Delta_tau_roll=sk, bin_edges=edges)
+        return (fr * weights).sum()
+
+    assert torch.autograd.gradcheck(fn, (opd_um, skew), eps=1e-6, atol=1e-4, rtol=1e-3)
