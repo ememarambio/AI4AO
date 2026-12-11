@@ -33,6 +33,7 @@ from .Temporal import (
     DMEpochSchedule,
     DropStaleRTCDelay,
     MarkovZOHActuatorEngine,
+    TemporalPOLReconstructor,
     _inv_softplus,
 )
 
@@ -741,6 +742,7 @@ class LagDemodFitResult:
     optical_gains: torch.Tensor
     kernel: torch.Tensor
     reconstruction_matrix: torch.Tensor | None = None
+    temporal_reconstructor: TemporalPOLReconstructor | None = None
 
 
 class DynamicTwinCalibrator:
@@ -1777,15 +1779,31 @@ class DynamicTwinCalibrator:
         G_z: torch.Tensor | None = None,
         reset_accumulator: bool = False,
         batch_size: int = 30,
+        reconstructor: TemporalPOLReconstructor | None = None,
+        build_temporal_reconstructor: bool = False,
+        pol_history: torch.Tensor | None = None,
+        gamma_sg: float | None = 0.80,
+        g_range: tuple[float, float] = (0.7, 1.35),
+        tau_rise_range: tuple[float, float] | None = None,
+        delta_tau: float = 0.25,
+        stage1_iters: int = 60,
+        wind_rank: int = 4,
+        n_vib: int = 0,
+        use_raw_frames: bool = True,
         **fit_kwargs,
     ) -> LagDemodFitResult:
-        """Run one online closed-loop calibration epoch and hot-swap ``R_k``.
+        """Run one online closed-loop calibration epoch and hot-swap ``R_k``
+        (and optionally refresh a :class:`TemporalPOLReconstructor` via Stage 1
+        Small-Gain :math:`\\mathcal{H}_\\infty` synthesis).
 
         Reads ``H_obs`` (and ``G_z`` when recorded) from a
         :class:`ProbeLagAccumulator` (or accepts tensors directly), runs
         :meth:`fit_lag_demodulated` anchored to the previous epoch's fitted DM
-        state, syncs the updated DM parameters onto ``self.dm``, and rebuilds
-        ``self.wfs.reconstructionMatrix`` online.
+        state, syncs the updated DM parameters onto ``self.dm``, rebuilds
+        ``self.wfs.reconstructionMatrix`` online, and when ``reconstructor`` is
+        supplied (or ``build_temporal_reconstructor=True``), refreshes
+        ``R_spatial``, ``G_modal``, shadow ZOH dynamics, and Small-Gain-certified
+        predictor parameters.
         """
         if isinstance(H_or_accumulator, ProbeLagAccumulator):
             H_obs = H_or_accumulator.estimate()
@@ -1809,6 +1827,65 @@ class DynamicTwinCalibrator:
         result.reconstruction_matrix = self.rebuild_reconstruction_matrix(
             M2C, batch_size=batch_size, enable_grad=False
         )
+
+        if reconstructor is not None or build_temporal_reconstructor:
+            dtype = self.dm._dtype
+            R_spatial_new = result.reconstruction_matrix.T.detach().to(device=self.device, dtype=dtype)
+            ref_sig = (
+                self.wfs.reference_intensity.detach().to(device=self.device, dtype=dtype).reshape(-1)
+                if use_raw_frames and getattr(self.wfs, "reference_intensity", None) is not None
+                else None
+            )
+            mean_lag = 0.0
+            if self._wfs_rolling_active():
+                mean_lag = float(
+                    self.wfs.row_skew_lags(device=self.device, dtype=dtype).mean().item()
+                )
+            eff_d_exp = float(getattr(self.wfs, "d_exp", 1.0))
+
+            if reconstructor is None:
+                reconstructor = TemporalPOLReconstructor(
+                    R_spatial_new,
+                    ref_signal=ref_sig,
+                    delay_frames=result.mu_tau,
+                    tau_rise=result.tau_rise,
+                    d_exp=eff_d_exp,
+                    mean_row_lag=mean_lag,
+                    wind_rank=wind_rank,
+                    n_vib=n_vib,
+                    gamma_sg=gamma_sg,
+                    device=self.device,
+                    dtype=dtype,
+                )
+                reconstructor.update_twin_calibration(
+                    R_spatial_new,
+                    ref_signal=ref_sig,
+                    delay_frames=result.mu_tau,
+                    tau_rise=result.tau_rise,
+                    d_exp=eff_d_exp,
+                    mean_row_lag=mean_lag,
+                    optical_gains=result.optical_gains,
+                )
+            else:
+                reconstructor.update_twin_calibration(
+                    R_spatial_new,
+                    ref_signal=ref_sig,
+                    delay_frames=result.mu_tau,
+                    tau_rise=result.tau_rise,
+                    d_exp=eff_d_exp,
+                    mean_row_lag=mean_lag,
+                    optical_gains=result.optical_gains,
+                )
+
+            reconstructor.fit_stage1(
+                z_pol_seq=pol_history,
+                gamma_sg=gamma_sg,
+                g_range=g_range,
+                tau_rise_range=tau_rise_range,
+                delta_tau=delta_tau,
+                n_iter=stage1_iters,
+            )
+            result.temporal_reconstructor = reconstructor
 
         if reset_accumulator and acc is not None:
             acc.reset()

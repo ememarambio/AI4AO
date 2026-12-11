@@ -21,6 +21,11 @@ from .Temporal import (
     MarkovZOHActuatorEngine,
     DropStaleRTCDelay,
     DMEpochSchedule,
+    CACAOExport,
+    eval_exported_cacao,
+    small_gain_envelope,
+    TemporalPOLReconstructor,
+    synthesize_temporal_pol_reconstructor,
 )
 from .DynamicTwinCalibrator import (
     expected_lag_kernel,

@@ -1293,3 +1293,428 @@ def test_zoh_plant_transfer_function_double_precision_gradcheck():
         assert torch.autograd.gradcheck(
             fn_2nd, (delay, d_exp, omega_0, zeta_t, alphas, taus), eps=1e-6, atol=1e-5, rtol=1e-4
         )
+
+
+# ---------------------------------------------------------------------------
+# TemporalPOLReconstructor, Small-Gain H_inf, Multi-Rate Fusion & CACAO Export (Task 5.3)
+# ---------------------------------------------------------------------------
+
+
+def test_temporal_pol_small_gain_prevents_divergence_under_plant_mismatch(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    """Spec scenario: nominal twin (tau_rise = 1.1 frames, g = 1.0) with
+    Small-Gain gamma_sg = 0.80 vs unconstrained aggressive POL predictor
+    (gamma_sg = None), both deployed on a mismatched sky plant
+    (tau_rise = 0.2 frames, g = 1.35) for 200 frames.
+    Constrained satisfies max_omega sigma_max(Q * Delta_G_max) <= 0.80 + 1e-3
+    and remains bounded below open-loop RMS; unconstrained violates 1.0."""
+    from AI4AO import (
+        PyramidWFS,
+        TemporalPOLReconstructor,
+        synthesize_temporal_pol_reconstructor,
+    )
+
+    torch.manual_seed(31)
+    n_modes = 4
+    delay_nom = 1.0
+    tau_rise_nom = 1.1
+    tau_rise_sky = 0.2
+    g_sky = 1.35
+
+    # Synthetic open-loop modal sequence for Stage 1 synthesis
+    T_fit = 160
+    z_fit = torch.zeros((T_fit, 4, n_modes), device=device)
+    z_cur = 0.3 * torch.randn(4, n_modes, device=device)
+    for t in range(T_fit):
+        z_cur = 0.96 * z_cur + 0.08 * torch.randn(4, n_modes, device=device)
+        z_fit[t] = z_cur
+
+    R_eye = torch.eye(n_modes, device=device)
+    sg_kwargs = dict(
+        delay_frames=delay_nom,
+        tau_rise=tau_rise_nom,
+        d_exp=1.0,
+        g_range=(0.7, 1.35),
+        tau_rise_range=(0.2, 1.4),
+        delta_tau=0.25,
+        wind_rank=0,
+        n_vib=0,
+        dm_preemphasis=True,
+        n_iter=60,
+        lr=5e-2,
+    )
+
+    rec_sg, info_sg = synthesize_temporal_pol_reconstructor(
+        R_eye, z_fit, gamma_sg=0.80, **sg_kwargs
+    )
+    rec_unc, info_unc = synthesize_temporal_pol_reconstructor(
+        R_eye, z_fit, gamma_sg=None, **sg_kwargs
+    )
+
+    peak_sg, _ = rec_sg.small_gain_peak(
+        g_range=(0.7, 1.35), tau_rise_range=(0.2, 1.4), delta_tau=0.25
+    )
+    peak_unc, _ = rec_unc.small_gain_peak(
+        g_range=(0.7, 1.35), tau_rise_range=(0.2, 1.4), delta_tau=0.25
+    )
+    assert float(peak_sg.item()) <= 0.80 + 1e-3, f"Small-Gain violated: {float(peak_sg):.4f}"
+    assert float(peak_unc.item()) > 1.0, f"Unconstrained peak unexpectedly <= 1: {float(peak_unc):.4f}"
+
+    # Verify 1-D scalar, 2-D diagonal, and 3-D matrix delta_G_max forms agree within atol=1e-6
+    from AI4AO.Temporal import small_gain_envelope
+    omegas_chk = torch.linspace(0.0, math.pi, 64, device=device)
+    dG_1d = small_gain_envelope(
+        omegas_chk,
+        delay_nom=delay_nom,
+        tau_rise_nom=tau_rise_nom,
+        g_range=(0.7, 1.35),
+        tau_rise_range=(0.2, 1.4),
+        delta_tau=0.25,
+    )
+    dG_2d = dG_1d.unsqueeze(-1).expand(-1, n_modes)
+    dG_3d = dG_1d[:, None, None] * torch.eye(n_modes, device=device).unsqueeze(0)
+    pk_1d, spec_1d = rec_sg.small_gain_peak(n_omega=64, delta_G_max=dG_1d)
+    pk_2d, spec_2d = rec_sg.small_gain_peak(n_omega=64, delta_G_max=dG_2d)
+    pk_3d, spec_3d = rec_sg.small_gain_peak(n_omega=64, delta_G_max=dG_3d)
+    torch.testing.assert_close(pk_2d, pk_1d, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(pk_3d, pk_1d, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(spec_3d, spec_1d, atol=1e-6, rtol=1e-5)
+
+    # Roll out both reconstructors on the mismatched sky plant (tau_rise = 0.2, g = 1.35) for 200 frames
+    T_eval = 200
+    torch.manual_seed(99)
+    z_atm = torch.zeros((T_eval, 2, n_modes), device=device)
+    zc = 0.3 * torch.randn(2, n_modes, device=device)
+    for t in range(T_eval):
+        zc = 0.96 * zc + 0.08 * torch.randn(2, n_modes, device=device)
+        z_atm[t] = zc
+    ol_rms = float(z_atm[50:].pow(2).mean().sqrt().item())
+
+    def _rollout_sky(rec: TemporalPOLReconstructor):
+        rec.reset(batch_size=2)
+        sky_eng = MarkovZOHActuatorEngine(total_act=n_modes, tau_rise=tau_rise_sky, device=device)
+        a_sky = torch.zeros((2, n_modes), device=device)
+        res_list = []
+        with torch.no_grad():
+            for t in range(T_eval):
+                residual = z_atm[t] - a_sky
+                res_list.append(residual)
+                # Sky optical gain mismatch g = 1.35
+                s_meas = g_sky * residual
+                u_t = rec(s_meas)
+                a_sky = sky_eng.step(u_t, delay=delay_nom).a_exp_mean
+        res_t = torch.stack(res_list, dim=0)
+        return float(res_t[50:].pow(2).mean().sqrt().item())
+
+    rms_sg = _rollout_sky(rec_sg)
+    rms_unc = _rollout_sky(rec_unc)
+    assert math.isfinite(rms_sg) and rms_sg < ol_rms, (
+        f"Small-Gain constrained RMS ({rms_sg:.4f}) not below open-loop RMS ({ol_rms:.4f})"
+    )
+    assert rms_sg < rms_unc, (
+        f"Small-Gain constrained ({rms_sg:.4f}) did not outperform unconstrained ({rms_unc:.4f})"
+    )
+
+
+def test_temporal_pol_wind_and_45hz_vibration_and_cacao_export(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    """Spec scenario: closed-loop rollout (delay=1.6 frames, tau_rise=0.5 frames,
+    1000 Hz) driven by frozen-flow cross-modal wind + 45 Hz tip-tilt vibration
+    (0.2827 rad/frame). TemporalPOLReconstructor achieves >= 20% lower steady-state
+    pupil residual nm RMS than static R_0 with tuned leaky-integrator gain, and
+    exported CACAO matrices match stateful forward within atol = 1e-6."""
+    from AI4AO import (
+        PyramidWFS,
+        TemporalPOLReconstructor,
+        eval_exported_cacao,
+    )
+
+    torch.manual_seed(17)
+    wfs_params = dict(
+        tiny_wfs_params(modulation=3.0),
+        Nres=16,
+        sampling=2.0,
+        D=1.0,
+        centralObstruction=0.2,
+        useNoise=False,
+    )
+    dm_params = dict(tiny_dm_params, Nactuator=5, Nmodes=6, signedAmplitude=1e-5)
+
+    wfs = PyramidWFS(wfs_params, device).eval()
+    dm = DeformableMirror(wfs_params, dm_params, device).eval()
+    n_modes = 6
+    M2C = dm.MakeZernikeM2C(n_modes)
+    with torch.no_grad():
+        wfs.BuildReferenceIntensity()
+        wfs.BuildReconstructionMatrix(dm(M2C.T))
+
+    delay_frames = 1.6
+    tau_rise = 0.5
+    omega_vib = 2.0 * math.pi * 45.0 / 1000.0  # 0.282743 rad/frame
+
+    # Generate correlated cross-modal wind + 45 Hz tip-tilt vibration sequences
+    def _gen_modal_turbulence(T: int, B: int, seed: int):
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        # Mild rotational wind advection coupling adjacent mode pairs
+        A_wind = torch.eye(n_modes) * 0.96
+        for k in range(0, n_modes - 1, 2):
+            A_wind[k, k + 1] = 0.12
+            A_wind[k + 1, k] = -0.12
+        A_wind = A_wind.to(device=device)
+
+        z_atm = 0.15 * torch.randn((B, n_modes), generator=g).to(device=device)
+        t_grid = torch.arange(T, device=device, dtype=torch.float32)
+        phase0 = 2.0 * math.pi * torch.rand((B, 1), generator=g).to(device=device)
+        vib_sig = 0.35 * torch.sin(omega_vib * t_grid.unsqueeze(0) + phase0)  # (B, T)
+
+        seq = []
+        for t in range(T):
+            z_atm = z_atm @ A_wind.T + 0.04 * torch.randn((B, n_modes), generator=g).to(device=device)
+            z_tot = z_atm.clone()
+            z_tot[:, 0] = z_tot[:, 0] + vib_sig[:, t]
+            seq.append(z_tot)
+        return torch.stack(seq, dim=0)  # (T, B, n_modes)
+
+    z_train = _gen_modal_turbulence(T=240, B=4, seed=10)
+    z_eval = _gen_modal_turbulence(T=180, B=2, seed=20)
+
+    rec = TemporalPOLReconstructor.from_twin(
+        wfs,
+        dm,
+        M2C,
+        delay_frames=delay_frames,
+        tau_rise=tau_rise,
+        wind_rank=4,
+        n_vib=1,
+        vib_omegas=[omega_vib],
+        vib_radii=[0.996],
+        vib_modes=[0],
+        gamma_sg=0.80,
+    )
+    info = rec.fit_stage1(
+        z_train,
+        gamma_sg=0.80,
+        g_range=(0.8, 1.2),
+        tau_rise_range=(0.3, 0.8),
+        delta_tau=0.2,
+        n_iter=90,
+        lr=4e-2,
+    )
+    assert info["small_gain_peak"] <= 0.80 + 1e-3
+
+    pupil_mask = wfs.pupil.bool()
+
+    def _run_closed_loop(use_temporal: bool, gain_static: float = 0.3):
+        T_e, B_e, _ = z_eval.shape
+        eng = MarkovZOHActuatorEngine(
+            total_act=int(dm.totalAct.item()), tau_rise=tau_rise, device=device
+        )
+        opd_dm = torch.zeros((B_e, wfs.Nres, wfs.Nres), device=device)
+        z_ctrl = torch.zeros((B_e, n_modes), device=device)
+        if use_temporal:
+            rec.reset(batch_size=B_e)
+        rms_vals = []
+        frames_log = []
+        u_log = []
+        with torch.no_grad():
+            for t in range(T_e):
+                opd_atm = dm(z_eval[t] @ M2C.T)
+                res_opd = opd_atm - opd_dm
+                if t >= 60:
+                    rp = res_opd[:, pupil_mask]
+                    rp = rp - rp.mean(dim=-1, keepdim=True)
+                    rms_vals.append(float(rp.pow(2).mean().sqrt().item() * 1e9))
+                frames = wfs(res_opd)
+                frames_log.append(frames)
+                if use_temporal:
+                    u_modal = rec(frames)
+                    u_log.append(u_modal)
+                else:
+                    z_rec = wfs.GetReconstructedOPD(frames)
+                    z_ctrl = 0.99 * z_ctrl + gain_static * z_rec
+                    u_modal = z_ctrl
+                a_eff = eng.step(u_modal @ M2C.T, delay=delay_frames).a_exp_mean
+                opd_dm = dm(a_eff)
+        return sum(rms_vals) / len(rms_vals), torch.stack(frames_log, dim=0), (
+            torch.stack(u_log, dim=0) if u_log else None
+        )
+
+    best_static_rms = min(
+        _run_closed_loop(use_temporal=False, gain_static=g)[0]
+        for g in (0.15, 0.25, 0.35, 0.45)
+    )
+    pol_rms, frames_seq, u_stateful = _run_closed_loop(use_temporal=True)
+    reduction = (best_static_rms - pol_rms) / best_static_rms
+    assert reduction >= 0.20, (
+        f"TemporalPOLReconstructor ({pol_rms:.2f} nm) did not beat best static R_0 "
+        f"({best_static_rms:.2f} nm) by >= 20% (reduction={100*reduction:.1f}%)"
+    )
+
+    # Exact CACAO LTI matrix export parity against stateful forward (atol = 1e-6)
+    cacao = rec.export_cacao_matrices(n_taps=16)
+    u_exported = eval_exported_cacao(cacao, frames_seq)
+    torch.testing.assert_close(u_exported, u_stateful, atol=1e-6, rtol=1e-5)
+
+
+def test_temporal_pol_async_delayed_boxcar_slow_sensor_fusion(
+    tiny_wfs_params, tiny_zernike_wfs_params, tiny_dm_params, device
+):
+    """Spec scenario: fast PyramidWFS (1000 Hz) paired with asynchronous slow
+    ZernikeWFS low-order channel integrating over K_exp = 8 fast frames and
+    arriving with staleness delta_t = 3 frames under an injected 80 nm RMS
+    low-order NCPA/drift offset -> converges below 15 nm RMS without oscillation."""
+    from AI4AO import PyramidWFS, TemporalPOLReconstructor, ZernikeWFS
+
+    torch.manual_seed(23)
+    fast_params = dict(
+        tiny_wfs_params(modulation=3.0),
+        Nres=16,
+        sampling=2.0,
+        D=1.0,
+        centralObstruction=0.2,
+        useNoise=False,
+    )
+    slow_params = dict(
+        tiny_zernike_wfs_params(mask_type="Zernike", use_mtf=False),
+        Nres=16,
+        sampling=2.0,
+        D=1.0,
+        centralObstruction=0.2,
+        useNoise=False,
+    )
+    dm_params = dict(tiny_dm_params, Nactuator=5, Nmodes=6, signedAmplitude=1e-5)
+
+    fast_wfs = PyramidWFS(fast_params, device).eval()
+    slow_wfs = ZernikeWFS(slow_params, device).eval()
+    dm = DeformableMirror(fast_params, dm_params, device).eval()
+
+    n_modes = 6
+    n_slow = 4  # Low-order Zernike modes tracked by slow truth sensor
+    M2C = dm.MakeZernikeM2C(n_modes)
+    M2C_slow = M2C[:, :n_slow]
+
+    with torch.no_grad():
+        fast_wfs.BuildReferenceIntensity()
+        fast_wfs.BuildReconstructionMatrix(dm(M2C.T))
+        slow_wfs.BuildReferenceIntensity()
+        slow_wfs.BuildReconstructionMatrix(dm(M2C_slow.T))
+
+    # Build 80 nm RMS low-order NCPA offset in science / slow-WFS path (invisible to fast WFS)
+    pupil_mask = fast_wfs.pupil.bool()
+    z_ncpa_dir = torch.tensor([[0.6, -0.5, 0.4, -0.3]], device=device)
+    with torch.no_grad():
+        ncpa_opd_raw = dm(z_ncpa_dir @ M2C_slow.T)
+        np_p = ncpa_opd_raw[:, pupil_mask]
+        raw_rms_nm = float((np_p - np_p.mean()).pow(2).mean().sqrt().item() * 1e9)
+        scale_80nm = 80.0 / raw_rms_nm
+        z_ncpa = z_ncpa_dir * scale_80nm
+        opd_ncpa = dm(z_ncpa @ M2C_slow.T)  # exact 80 nm RMS over pupil
+
+    K_exp = 8
+    delta_t = 3
+    delay_frames = 1.2
+    tau_rise = 0.4
+
+    rec = TemporalPOLReconstructor.from_twin(
+        fast_wfs,
+        dm,
+        M2C,
+        delay_frames=delay_frames,
+        tau_rise=tau_rise,
+        wind_rank=0,
+        n_vib=0,
+        init_rho=0.95,
+        init_k_fast=0.5,
+        dm_preemphasis=False,
+        gamma_sg=0.80,
+        history_horizon=K_exp + delta_t + 8,
+    )
+    rec.configure_slow_sensor(
+        R_slow=slow_wfs.reconstructionMatrix.T,
+        slow_ref_signal=slow_wfs.reference_intensity,
+        slow_mode_indices=list(range(n_slow)),
+        slow_gain=0.65,
+    )
+    rec.reset(batch_size=1)
+
+    eng = MarkovZOHActuatorEngine(
+        total_act=int(dm.totalAct.item()), tau_rise=tau_rise, device=device
+    )
+
+    T = 120
+    opd_dm = torch.zeros((1, fast_wfs.Nres, fast_wfs.Nres), device=device)
+    z_atm = torch.zeros((1, n_modes), device=device)
+    # Pending slow-sensor boxcar frames: list of (deliver_at_tick, integrated_frame)
+    pending_slow: list[tuple[int, torch.Tensor]] = []
+    boxcar_buf: list[torch.Tensor] = []
+    sci_rms_nm = []
+
+    with torch.no_grad():
+        for t in range(T):
+            # Mild low-order atmosphere + constant 80 nm NCPA on science/slow path
+            z_atm = 0.96 * z_atm + 0.005 * torch.randn((1, n_modes), device=device)
+            opd_atm = dm(z_atm @ M2C.T)
+
+            res_fast = opd_atm - opd_dm
+            res_sci = opd_atm + opd_ncpa - opd_dm
+
+            # Measure low-order science residual RMS in nm
+            rp = res_sci[:, pupil_mask]
+            rp = rp - rp.mean(dim=-1, keepdim=True)
+            sci_rms_nm.append(float(rp.pow(2).mean().sqrt().item() * 1e9))
+
+            # Fast 1000 Hz PyramidWFS tick
+            f_fast = fast_wfs(res_fast)
+            # Slow ZernikeWFS integrates science path over K_exp frames
+            boxcar_buf.append(slow_wfs(res_sci))
+            if len(boxcar_buf) == K_exp:
+                s_boxcar = torch.stack(boxcar_buf, dim=0).mean(dim=0)
+                boxcar_buf.clear()
+                pending_slow.append((t + delta_t, s_boxcar))
+
+            # Deliver asynchronous slow measurement when staleness delta_t elapses
+            ready = [item for item in pending_slow if item[0] == t]
+            pending_slow = [item for item in pending_slow if item[0] != t]
+            for _, s_ready in ready:
+                rec.update_slow(s_ready, boxcar_steps=K_exp, staleness=delta_t)
+
+            u_modal = rec(f_fast)
+            a_eff = eng.step(u_modal @ M2C.T, delay=delay_frames).a_exp_mean
+            opd_dm = dm(a_eff)
+
+    # Initial science residual starts near 80 nm; steady-state converges < 15 nm without oscillation
+    assert sci_rms_nm[0] > 70.0
+    steady_tail = sci_rms_nm[-30:]
+    mean_steady = sum(steady_tail) / len(steady_tail)
+    max_steady = max(steady_tail)
+    assert mean_steady < 15.0, f"Steady-state science residual {mean_steady:.2f} nm >= 15 nm"
+    assert max_steady < 20.0, f"Oscillation detected in steady tail: max={max_steady:.2f} nm"
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS backend not available")
+def test_temporal_pol_reconstructor_mps_float32():
+    """TemporalPOLReconstructor forward, small_gain_peak, fit_stage1, and CACAO export
+    run cleanly on Apple Silicon MPS in float32 with zero on-device float64 outputs."""
+    from AI4AO import TemporalPOLReconstructor, eval_exported_cacao
+
+    mps = torch.device("mps")
+    torch.manual_seed(5)
+    R = torch.randn(4, 16, device=mps, dtype=torch.float32) * 0.1
+    rec = TemporalPOLReconstructor(
+        R, delay_frames=1.4, tau_rise=0.5, wind_rank=2, n_vib=1, gamma_sg=0.80, device=mps, dtype=torch.float32
+    )
+    z_seq = torch.randn(30, 2, 4, device=mps, dtype=torch.float32) * 0.1
+    info = rec.fit_stage1(z_seq, n_iter=5, gamma_sg=0.80)
+    assert info["small_gain_peak"] <= 0.80 + 1e-3
+
+    rec.reset(batch_size=2)
+    sigs = torch.randn(8, 2, 16, device=mps, dtype=torch.float32)
+    outs = torch.stack([rec(sigs[t]) for t in range(8)], dim=0)
+    assert outs.device.type == "mps" and outs.dtype == torch.float32
+    cacao = rec.export_cacao_matrices(n_taps=6)
+    u_exp = eval_exported_cacao(cacao, sigs)
+    assert u_exp.device.type == "mps" and u_exp.dtype == torch.float32
+    torch.testing.assert_close(u_exp, outs, atol=1e-5, rtol=1e-4)
+

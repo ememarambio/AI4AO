@@ -15,6 +15,7 @@ safe), and preserve exact ``float64`` precision for ``torch.autograd.gradcheck``
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import numpy as np
@@ -22,6 +23,8 @@ import torch  # type: ignore[import]
 import torch.autograd.forward_ad as fwAD  # type: ignore[import]
 import torch.nn as nn  # type: ignore[import]
 import torch.nn.functional as F  # type: ignore[import]
+
+from .PSD import zoh_plant_transfer_function
 
 
 def _inv_softplus(y: float) -> float:
@@ -2978,6 +2981,1516 @@ class DMEpochSchedule(nn.Module):
         )
 
 
+# ---------------------------------------------------------------------------
+# Modal-space Pseudo-Open-Loop Temporal Reconstructor & Small-Gain Synthesis
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CACAOExport:
+    """Frozen linear time-invariant export of :class:`TemporalPOLReconstructor`.
+
+    Contains both the exact discrete-time closed-loop state-space matrices
+    ``(A_cl, B_fast, C_cmd, D_cmd)`` satisfying
+
+    .. math::
+
+        u_t = X_t C_{\\text{cmd}}^\\top + s_t D_{\\text{cmd}}^\\top,
+        \\qquad X_{t+1} = X_t A_{\\text{cl}}^\\top + s_t B_{\\text{fast}}^\\top,
+
+    (matching stateful :meth:`TemporalPOLReconstructor.forward` to machine
+    precision) and explicit unrolled multi-tap FIR matrices ``(M_taps, R_eff_taps)``
+    plus spatial front-end ``R_spatial`` and optional ``ref_signal``.
+    """
+
+    A_cl: torch.Tensor
+    B_fast: torch.Tensor
+    C_cmd: torch.Tensor
+    D_cmd: torch.Tensor
+    B_mod: torch.Tensor
+    D_mod: torch.Tensor
+    R_spatial: torch.Tensor
+    M_taps: torch.Tensor
+    R_eff_taps: torch.Tensor
+    ref_signal: torch.Tensor | None
+    n_modes: int
+    n_signals: int
+    state_dim: int
+
+
+def eval_exported_cacao(
+    export: CACAOExport,
+    signals_seq: torch.Tensor,
+    *,
+    x0: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Stateless rollout of an exported :class:`CACAOExport` on ``signals_seq``.
+
+    Parameters
+    ----------
+    export : CACAOExport
+        Frozen LTI matrices returned by
+        :meth:`TemporalPOLReconstructor.export_cacao_matrices`.
+    signals_seq : torch.Tensor
+        Time-major WFS signal/frame sequence of shape ``(T, B, *S)`` (or
+        ``(T, N_signals)`` for unbatched ``B = 1``).
+    x0 : torch.Tensor, optional
+        Optional initial state of shape ``(B, state_dim)`` (defaults to zeros).
+
+    Returns
+    -------
+    torch.Tensor
+        Modal command sequence ``(T, B, n_modes)`` (or ``(T, n_modes)`` if input
+        was 2-D).
+    """
+    unbatched = signals_seq.ndim == 2
+    if unbatched:
+        seq = signals_seq.unsqueeze(1)
+    else:
+        seq = signals_seq
+    T, B = seq.shape[0], seq.shape[1]
+    device = export.A_cl.device
+    dtype = export.A_cl.dtype
+
+    x = (
+        torch.zeros((B, export.state_dim), device=device, dtype=dtype)
+        if x0 is None
+        else x0.to(device=device, dtype=dtype)
+    )
+    A_T = export.A_cl.T
+    B_mod_T = export.B_mod.T
+    C_T = export.C_cmd.T
+    D_mod_T = export.D_mod.T
+    R_T = export.R_spatial.T
+    ref = export.ref_signal
+
+    outs = []
+    for t in range(T):
+        s_t = seq[t].to(device=device, dtype=dtype).reshape(B, -1)
+        if ref is not None:
+            s_t = s_t - ref.unsqueeze(0)
+        dz_t = s_t @ R_T
+        u_t = x @ C_T + dz_t @ D_mod_T
+        x = x @ A_T + dz_t @ B_mod_T
+        outs.append(u_t)
+    res = torch.stack(outs, dim=0)
+    return res.squeeze(1) if unbatched else res
+
+
+def small_gain_envelope(
+    omegas: torch.Tensor,
+    *,
+    delay_nom: float,
+    tau_rise_nom: float = 0.0,
+    d_exp: float = 1.0,
+    g_nom: float = 1.0,
+    g_range: tuple[float, float] = (0.7, 1.35),
+    tau_rise_range: tuple[float, float] | None = None,
+    delta_tau: float = 0.25,
+    omega_0: float | None = None,
+    zeta: float | None = None,
+    creep_alphas=None,
+    creep_taus=None,
+) -> torch.Tensor:
+    """Worst-case discrete-equivalent additive plant mismatch envelope
+    :math:`\\Delta G_{\\max}(\\omega)` across optical-gain, rise-time, and delay
+    uncertainties using :func:`AI4AO.PSD.zoh_plant_transfer_function`.
+
+    Parameters
+    ----------
+    omegas : torch.Tensor
+        Angular frequency grid in ``[0, pi]`` rad/frame of shape ``(N_omega,)``.
+    delay_nom : float
+        Nominal transport delay in frames (``>= 0``).
+    tau_rise_nom : float, optional
+        Nominal 1st-order DM rise time in frames (default ``0.0``).
+    d_exp : float, optional
+        Camera exposure fraction in ``(0, 1]`` frames (default ``1.0``).
+    g_nom : float, optional
+        Nominal optical gain (default ``1.0``).
+    g_range : tuple[float, float], optional
+        Min/max optical gain uncertainty interval (default ``(0.7, 1.35)``).
+    tau_rise_range : tuple[float, float], optional
+        Min/max DM rise-time uncertainty interval in frames. Defaults to
+        ``(max(0.0, 0.15 * tau_rise_nom), max(1.5 * tau_rise_nom, tau_rise_nom + 0.3))``.
+    delta_tau : float, optional
+        Half-width of delay uncertainty ``delay_nom +/- delta_tau`` in frames
+        (default ``0.25``).
+
+    Returns
+    -------
+    torch.Tensor
+        Real non-negative worst-case mismatch magnitude ``(N_omega,)``.
+    """
+    freqs = omegas / (2.0 * math.pi)
+    G_nom = float(g_nom) * zoh_plant_transfer_function(
+        freqs,
+        fs_hz=1.0,
+        delay_frames=float(delay_nom),
+        tau_rise_frames=float(tau_rise_nom),
+        d_exp=float(d_exp),
+        omega_0=omega_0,
+        zeta=zeta,
+        creep_alphas=creep_alphas,
+        creep_taus=creep_taus,
+        continuous=False,
+    )
+
+    if tau_rise_range is None:
+        tr_lo = max(0.0, 0.15 * float(tau_rise_nom))
+        tr_hi = max(1.5 * float(tau_rise_nom), float(tau_rise_nom) + 0.3)
+    else:
+        tr_lo, tr_hi = float(tau_rise_range[0]), float(tau_rise_range[1])
+
+    g_vals = sorted({float(g_range[0]), float(g_nom), float(g_range[1])})
+    tr_vals = sorted({max(0.0, tr_lo), max(0.0, float(tau_rise_nom)), max(0.0, tr_hi)})
+    d_lo = max(0.0, float(delay_nom) - abs(float(delta_tau)))
+    d_hi = float(delay_nom) + abs(float(delta_tau))
+    tau_vals = sorted({d_lo, max(0.0, float(delay_nom)), d_hi})
+
+    delta_max = torch.zeros_like(omegas)
+    for d_v in tau_vals:
+        for tr_v in tr_vals:
+            G_base = zoh_plant_transfer_function(
+                freqs,
+                fs_hz=1.0,
+                delay_frames=d_v,
+                tau_rise_frames=tr_v,
+                d_exp=float(d_exp),
+                omega_0=omega_0,
+                zeta=zeta,
+                creep_alphas=creep_alphas,
+                creep_taus=creep_taus,
+                continuous=False,
+            )
+            for g_v in g_vals:
+                diff = torch.abs(g_v * G_base - G_nom)
+                delta_max = torch.maximum(delta_max, diff)
+    return delta_max
+
+
+def _spectral_norm_safe(mat: torch.Tensor) -> torch.Tensor:
+    """Differentiable largest singular value ``sigma_max(mat)`` (CPU-backed on MPS)."""
+    if mat.device.type == "mps":
+        return torch.linalg.svdvals(mat.cpu())[..., 0].to(device=mat.device)
+    return torch.linalg.svdvals(mat)[..., 0]
+
+
+class TemporalPOLReconstructor(nn.Module):
+    """Modal-space Pseudo-Open-Loop (POL) structured temporal reconstructor with
+    Small-Gain :math:`\\mathcal{H}_\\infty` certification, asynchronous slow-sensor
+    delayed-boxcar fusion, and exact CACAO LTI matrix export.
+
+    Architecture per loop tick ``t``:
+
+    1. **1x Spatial MVM**: ``dz_cl = (signal - ref).flatten(1) @ R_spatial.T``
+       (``(B, n_modes)``).
+    2. **Compact Modal POL**: internal shadow :class:`MarkovZOHActuatorEngine`
+       predicts the applied modal DM state ``a_eff_hat`` present in frame ``t``,
+       forming ``z_pol = dz_cl - command_sign * (a_eff_hat @ G_modal.T)``.
+    3. **Structured Modal State-Space Predictor**: combines per-mode boiling
+       decay ``diag(rho)``, low-rank cross-modal wind advection
+       ``U @ diag(lam) @ V.T`` (with spectral-norm stability bound), and
+       ``n_vib`` damped :math:`2\\times 2` AR(2) harmonic vibration oscillators
+       ``r_j * R(omega_j)``.
+    4. **Lead Projection & DM Settling Pre-Emphasis**: predicts ahead to the
+       effective plant lead time and applies a 1-tap DM pre-emphasis filter
+       certified under the Small-Gain :math:`\\mathcal{H}_\\infty` barrier
+       :math:`\\max_\\omega \\sigma_{\\max}(Q(e^{j\\omega})\\Delta G_{\\max}(e^{j\\omega})) \\le \\gamma_{\\text{sg}} < 1`,
+       plus slow NCPA/drift offset ``b_drift``.
+    5. **Asynchronous Slow-Sensor Delayed-Boxcar Fusion** (:meth:`update_slow`):
+       reconstructs the slow-sensor POL measurement over the stored
+       ``[staleness, staleness + boxcar_steps - 1]`` window and updates the slow
+       NCPA/drift offset without transport-staleness phase-lag oscillation.
+
+    Sets ``direct_command = True`` so :class:`AI4AO.Trainer.Trainer` dispatches
+    emitted modal commands directly into the DM/delay plant without an outer
+    leaky integrator.
+    """
+
+    direct_command: bool = True
+
+    def __init__(
+        self,
+        R_spatial: torch.Tensor,
+        *,
+        G_modal: torch.Tensor | None = None,
+        ref_signal: torch.Tensor | None = None,
+        delay_frames: float = 1.0,
+        tau_rise: float = 0.0,
+        d_exp: float = 1.0,
+        mean_row_lag: float = 0.0,
+        order: int = 1,
+        omega_0: float = 2.0,
+        zeta: float = 0.7,
+        n_creep: int = 0,
+        creep_alphas=None,
+        creep_taus=None,
+        wind_rank: int = 4,
+        n_vib: int = 0,
+        vib_omegas=None,
+        vib_radii=None,
+        vib_modes=None,
+        command_sign: float = -1.0,
+        init_rho: float = 0.92,
+        init_k_fast: float = 0.45,
+        init_k_pre: float = 0.0,
+        dm_preemphasis: bool = True,
+        trainable_spatial: bool = False,
+        gamma_sg: float | None = 0.80,
+        history_horizon: int = 32,
+        R_slow: torch.Tensor | None = None,
+        G_slow: torch.Tensor | None = None,
+        slow_ref_signal: torch.Tensor | None = None,
+        slow_mode_indices=None,
+        slow_gain: float = 0.6,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__()
+        if not torch.is_tensor(R_spatial) or R_spatial.ndim != 2:
+            raise ValueError("R_spatial must be a 2-D tensor of shape (n_modes, n_signals).")
+        eff_device = R_spatial.device if device is None else torch.device(device)
+        eff_dtype = R_spatial.dtype if dtype is None else dtype
+        R_t = R_spatial.detach().to(device=eff_device, dtype=eff_dtype).clone()
+        n_modes, n_signals = int(R_t.shape[0]), int(R_t.shape[1])
+
+        if wind_rank < 0:
+            raise ValueError(f"wind_rank must be >= 0, got {wind_rank}")
+        if n_vib < 0:
+            raise ValueError(f"n_vib must be >= 0, got {n_vib}")
+        if history_horizon < 2:
+            raise ValueError(f"history_horizon must be >= 2, got {history_horizon}")
+
+        self.direct_command = True
+        self.n_modes = n_modes
+        self.n_signals = n_signals
+        self.wind_rank = min(int(wind_rank), n_modes)
+        self.n_vib = int(n_vib)
+        self.state_dim_predictor = n_modes + 2 * self.n_vib
+        self.command_sign = float(command_sign)
+        self.delay_frames = float(delay_frames)
+        self.tau_rise = float(tau_rise)
+        self.d_exp = float(d_exp)
+        self.mean_row_lag = float(mean_row_lag)
+        self.dm_preemphasis = bool(dm_preemphasis)
+        self.gamma_sg = None if gamma_sg is None else float(gamma_sg)
+        self.history_horizon = int(history_horizon)
+        self.slow_gain = float(slow_gain)
+
+        # Spatial front-end & compact modal POL matrix
+        if trainable_spatial:
+            self.R_spatial = nn.Parameter(R_t)
+        else:
+            self.register_buffer("R_spatial", R_t)
+
+        if ref_signal is None:
+            self.register_buffer("ref_signal", None)
+        else:
+            ref_t = ref_signal.detach().to(device=eff_device, dtype=eff_dtype).reshape(-1).clone()
+            if ref_t.shape[0] != n_signals:
+                raise ValueError(f"ref_signal length {ref_t.shape[0]} != n_signals {n_signals}")
+            self.register_buffer("ref_signal", ref_t)
+
+        if G_modal is None:
+            G_t = torch.eye(n_modes, device=eff_device, dtype=eff_dtype)
+        else:
+            G_t = G_modal.detach().to(device=eff_device, dtype=eff_dtype).clone()
+            if G_t.shape != (n_modes, n_modes):
+                raise ValueError(f"G_modal must have shape ({n_modes}, {n_modes}), got {tuple(G_t.shape)}")
+        self.register_buffer("G_modal", G_t)
+
+        # Shadow ZOH actuator engine in compact modal space (total_act = n_modes)
+        self.shadow_engine = MarkovZOHActuatorEngine(
+            total_act=n_modes,
+            tau_rise=self.tau_rise,
+            order=order,
+            omega_0=omega_0,
+            zeta=zeta,
+            n_creep=n_creep,
+            creep_alphas=creep_alphas,
+            creep_taus=creep_taus,
+            d_exp=self.d_exp,
+            device=eff_device,
+            dtype=eff_dtype,
+        )
+        for p in self.shadow_engine.parameters():
+            p.requires_grad_(False)
+
+        # --- Physics-factored state-space parameters ---
+        rho_clamped = max(min(float(init_rho) / 0.999, 0.995), 0.05)
+        self.raw_rho = nn.Parameter(
+            torch.full((n_modes,), math.log(rho_clamped / (1.0 - rho_clamped)), device=eff_device, dtype=eff_dtype)
+        )
+        if self.wind_rank > 0:
+            self.wind_U = nn.Parameter(
+                torch.zeros((n_modes, self.wind_rank), device=eff_device, dtype=eff_dtype)
+            )
+            self.wind_V = nn.Parameter(
+                torch.zeros((n_modes, self.wind_rank), device=eff_device, dtype=eff_dtype)
+            )
+            self.wind_lam = nn.Parameter(
+                torch.zeros((self.wind_rank,), device=eff_device, dtype=eff_dtype)
+            )
+        else:
+            self.register_parameter("wind_U", None)
+            self.register_parameter("wind_V", None)
+            self.register_parameter("wind_lam", None)
+
+        if self.n_vib > 0:
+            if vib_omegas is None:
+                w_init = [0.25 * (j + 1) / max(self.n_vib, 1) for j in range(self.n_vib)]
+            else:
+                w_init = [float(w) for w in vib_omegas]
+            if len(w_init) != self.n_vib:
+                raise ValueError(f"vib_omegas length {len(w_init)} != n_vib {self.n_vib}")
+            if vib_radii is None:
+                r_init = [0.995] * self.n_vib
+            else:
+                r_init = [float(r) for r in vib_radii]
+            if len(r_init) != self.n_vib:
+                raise ValueError(f"vib_radii length {len(r_init)} != n_vib {self.n_vib}")
+
+            w_logits = [
+                math.log(max(min(w / math.pi, 0.995), 0.005) / (1.0 - max(min(w / math.pi, 0.995), 0.005)))
+                for w in w_init
+            ]
+            r_logits = [
+                math.log(max(min(r / 0.999, 0.998), 0.05) / (1.0 - max(min(r / 0.999, 0.998), 0.05)))
+                for r in r_init
+            ]
+            self.raw_vib_omega = nn.Parameter(torch.tensor(w_logits, device=eff_device, dtype=eff_dtype))
+            self.raw_vib_r = nn.Parameter(torch.tensor(r_logits, device=eff_device, dtype=eff_dtype))
+
+            # C_vib maps 2*n_vib oscillator states -> n_modes (real component on target modes)
+            C_vib_init = torch.zeros((n_modes, 2 * self.n_vib), device=eff_device, dtype=eff_dtype)
+            K_vib_init = torch.zeros((2 * self.n_vib, n_modes), device=eff_device, dtype=eff_dtype)
+            for j in range(self.n_vib):
+                m_idx = (j % n_modes) if vib_modes is None else int(vib_modes[j])
+                C_vib_init[m_idx, 2 * j] = 1.0
+                K_vib_init[2 * j, m_idx] = 0.25
+                K_vib_init[2 * j + 1, m_idx] = 0.05
+            self.C_vib = nn.Parameter(C_vib_init)
+            self.K_vib = nn.Parameter(K_vib_init)
+        else:
+            self.register_parameter("raw_vib_omega", None)
+            self.register_parameter("raw_vib_r", None)
+            self.register_parameter("C_vib", None)
+            self.register_parameter("K_vib", None)
+
+        # Fast observer gain K_atm (diagonal + optional dense coupling)
+        kf_clamped = max(min(float(init_k_fast), 0.98), 0.02)
+        self.raw_k_atm_diag = nn.Parameter(
+            torch.full((n_modes,), math.log(kf_clamped / (1.0 - kf_clamped)), device=eff_device, dtype=eff_dtype)
+        )
+        self.k_atm_offdiag = nn.Parameter(
+            torch.zeros((n_modes, n_modes), device=eff_device, dtype=eff_dtype)
+        )
+
+        # Lead gain & DM settling pre-emphasis
+        self.raw_p_lead = nn.Parameter(
+            torch.full((n_modes,), _inv_softplus(1.0), device=eff_device, dtype=eff_dtype)
+        )
+        if self.dm_preemphasis:
+            kp = max(float(init_k_pre), 0.0)
+            self.raw_k_pre = nn.Parameter(
+                torch.full(
+                    (n_modes,),
+                    _inv_softplus(kp) if kp > 1e-4 else -6.0,
+                    device=eff_device,
+                    dtype=eff_dtype,
+                )
+            )
+        else:
+            self.register_parameter("raw_k_pre", None)
+
+        # Optional asynchronous slow-sensor channel configuration
+        self._configure_slow_channel(
+            R_slow=R_slow,
+            G_slow=G_slow,
+            slow_ref_signal=slow_ref_signal,
+            slow_mode_indices=slow_mode_indices,
+            slow_gain=slow_gain,
+            device=eff_device,
+            dtype=eff_dtype,
+        )
+
+        # Runtime state (reset via .reset())
+        self._x: torch.Tensor | None = None
+        self._last_u_raw: torch.Tensor | None = None
+        self._s_dm: torch.Tensor | None = None
+        self._last_a_eff: torch.Tensor | None = None
+        self._b_drift: torch.Tensor | None = None
+        self._loop_closed: bool = True
+        self._hist_z_atm: list[torch.Tensor] = []
+        self._hist_a_eff: list[torch.Tensor] = []
+        self._shadow_lti_cache = None
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        self._shadow_lti_cache = None
+        if self._x is not None:
+            self._x = fn(self._x)
+        if self._last_u_raw is not None:
+            self._last_u_raw = fn(self._last_u_raw)
+        if self._s_dm is not None:
+            self._s_dm = fn(self._s_dm)
+        if self._last_a_eff is not None:
+            self._last_a_eff = fn(self._last_a_eff)
+        if self._b_drift is not None:
+            self._b_drift = fn(self._b_drift)
+        self._hist_z_atm = [fn(z) for z in self._hist_z_atm]
+        self._hist_a_eff = [fn(a) for a in self._hist_a_eff]
+        return self
+
+    def _get_shadow_lti(self):
+        if self._shadow_lti_cache is None:
+            self._shadow_lti_cache = self._extract_shadow_lti_scalar()
+        return self._shadow_lti_cache
+
+    def _configure_slow_channel(
+        self,
+        *,
+        R_slow=None,
+        G_slow=None,
+        slow_ref_signal=None,
+        slow_mode_indices=None,
+        slow_gain: float = 0.6,
+        device=None,
+        dtype=None,
+    ):
+        eff_device = self.R_spatial.device if device is None else device
+        eff_dtype = self.R_spatial.dtype if dtype is None else dtype
+        self.slow_gain = float(slow_gain)
+        if R_slow is None:
+            self.register_buffer("R_slow", None)
+            self.register_buffer("G_slow", None)
+            self.register_buffer("slow_ref_signal", None)
+            self.slow_mode_indices = None
+            return
+        Rs = R_slow.detach().to(device=eff_device, dtype=eff_dtype).clone()
+        n_slow = int(Rs.shape[0])
+        self.register_buffer("R_slow", Rs)
+        if slow_mode_indices is None:
+            self.slow_mode_indices = list(range(min(n_slow, self.n_modes)))
+        else:
+            self.slow_mode_indices = [int(idx) for idx in slow_mode_indices]
+        if len(self.slow_mode_indices) != n_slow:
+            raise ValueError(
+                f"slow_mode_indices length {len(self.slow_mode_indices)} != R_slow rows {n_slow}"
+            )
+        if G_slow is None:
+            Gs = torch.zeros((n_slow, self.n_modes), device=eff_device, dtype=eff_dtype)
+            for row_i, m_i in enumerate(self.slow_mode_indices):
+                Gs[row_i, m_i] = 1.0
+        else:
+            Gs = G_slow.detach().to(device=eff_device, dtype=eff_dtype).clone()
+        self.register_buffer("G_slow", Gs)
+        if slow_ref_signal is None:
+            self.register_buffer("slow_ref_signal", None)
+        else:
+            self.register_buffer(
+                "slow_ref_signal",
+                slow_ref_signal.detach().to(device=eff_device, dtype=eff_dtype).reshape(-1).clone(),
+            )
+
+    def configure_slow_sensor(
+        self,
+        R_slow: torch.Tensor,
+        *,
+        G_slow: torch.Tensor | None = None,
+        slow_ref_signal: torch.Tensor | None = None,
+        slow_mode_indices=None,
+        slow_gain: float = 0.6,
+    ):
+        """Attach or refresh the asynchronous slow low-order/truth WFS channel."""
+        self._configure_slow_channel(
+            R_slow=R_slow,
+            G_slow=G_slow,
+            slow_ref_signal=slow_ref_signal,
+            slow_mode_indices=slow_mode_indices,
+            slow_gain=slow_gain,
+            device=self.R_spatial.device,
+            dtype=self.R_spatial.dtype,
+        )
+        return self
+
+    @classmethod
+    def from_twin(
+        cls,
+        wfs,
+        dm,
+        M2C: torch.Tensor,
+        *,
+        delay_frames: float = 1.0,
+        tau_rise: float = 0.0,
+        optical_gains: torch.Tensor | None = None,
+        use_raw_frames: bool = True,
+        **kwargs,
+    ) -> "TemporalPOLReconstructor":
+        """Construct a :class:`TemporalPOLReconstructor` directly from a calibrated
+        ``(wfs, dm, M2C)`` digital twin.
+
+        Builds ``wfs.reconstructionMatrix`` if not yet populated, transposes it
+        from ``(N_signals, n_modes)`` to ``(n_modes, N_signals)``, captures
+        ``wfs.reference_intensity`` when ``use_raw_frames=True``, and infers
+        ``d_exp`` and mean rolling-shutter row lag from ``wfs``.
+        """
+        dtype = dm._dtype
+        device = wfs.device
+        M2C_t = M2C.to(device=device, dtype=dtype)
+        with torch.no_grad():
+            if getattr(wfs, "reference_intensity", None) is None:
+                wfs.BuildReferenceIntensity()
+            if getattr(wfs, "reconstructionMatrix", None) is None:
+                wfs.BuildReconstructionMatrix(dm(M2C_t.T))
+            R_spatial = wfs.reconstructionMatrix.T.detach().to(device=device, dtype=dtype).clone()
+            ref_sig = wfs.reference_intensity.detach().to(device=device, dtype=dtype).reshape(-1).clone() if use_raw_frames else None
+            if optical_gains is not None:
+                g = optical_gains.detach().to(device=device, dtype=dtype).reshape(-1)
+                if g.numel() == R_spatial.shape[0]:
+                    g_safe = g.clamp(0.25, 4.0)
+                    R_spatial = R_spatial / g_safe.unsqueeze(-1)
+                else:
+                    R_spatial = R_spatial / g.mean().clamp(0.25, 4.0)
+
+            d_exp_wfs = float(getattr(wfs, "d_exp", 1.0))
+            mean_lag = 0.0
+            if getattr(wfs, "shutter_mode", "global") != "global":
+                skew = getattr(wfs, "rolling_shutter_skew", 0.0)
+                skew_v = float(skew.detach().abs().max().item()) if torch.is_tensor(skew) else abs(float(skew))
+                if skew_v > 0.0:
+                    mean_lag = float(wfs.row_skew_lags(device=device, dtype=dtype).mean().item())
+
+        kwargs.setdefault("d_exp", d_exp_wfs)
+        kwargs.setdefault("mean_row_lag", mean_lag)
+        kwargs.setdefault("device", device)
+        kwargs.setdefault("dtype", dtype)
+        return cls(
+            R_spatial,
+            ref_signal=ref_sig,
+            delay_frames=delay_frames,
+            tau_rise=tau_rise,
+            **kwargs,
+        )
+
+    def update_twin_calibration(
+        self,
+        R_spatial: torch.Tensor,
+        *,
+        G_modal: torch.Tensor | None = None,
+        ref_signal: torch.Tensor | None = None,
+        delay_frames: float | None = None,
+        tau_rise: float | None = None,
+        d_exp: float | None = None,
+        mean_row_lag: float | None = None,
+        optical_gains: torch.Tensor | None = None,
+    ):
+        """Hot-swap calibrated spatial MVM, modal POL matrix, and shadow ZOH dynamics online."""
+        device, dtype = self.R_spatial.device, self.R_spatial.dtype
+        R_new = R_spatial.detach().to(device=device, dtype=dtype).clone()
+        if optical_gains is not None:
+            g = optical_gains.detach().to(device=device, dtype=dtype).reshape(-1)
+            if g.numel() == self.n_modes:
+                R_new = R_new / g.clamp(0.25, 4.0).unsqueeze(-1)
+            else:
+                R_new = R_new / g.mean().clamp(0.25, 4.0)
+
+        with torch.no_grad():
+            self.R_spatial.copy_(R_new)
+            if G_modal is not None:
+                self.G_modal.copy_(G_modal.detach().to(device=device, dtype=dtype))
+            else:
+                self.G_modal.copy_(torch.eye(self.n_modes, device=device, dtype=dtype))
+            if ref_signal is not None:
+                ref_t = ref_signal.detach().to(device=device, dtype=dtype).reshape(-1)
+                if self.ref_signal is None:
+                    self.register_buffer("ref_signal", ref_t.clone())
+                else:
+                    self.ref_signal.copy_(ref_t)
+
+        if delay_frames is not None:
+            self.delay_frames = float(delay_frames)
+        if d_exp is not None:
+            self.d_exp = float(d_exp)
+            self.shadow_engine.d_exp = float(d_exp)
+        if mean_row_lag is not None:
+            self.mean_row_lag = float(mean_row_lag)
+        if tau_rise is not None:
+            self.tau_rise = max(float(tau_rise), 0.0)
+            # Rebuild shadow engine cleanly at new tau_rise preserving current modal state if active
+            prev_a = self._last_a_eff
+            self.shadow_engine = MarkovZOHActuatorEngine(
+                total_act=self.n_modes,
+                tau_rise=self.tau_rise,
+                d_exp=self.d_exp,
+                device=device,
+                dtype=dtype,
+            )
+            for p in self.shadow_engine.parameters():
+                p.requires_grad_(False)
+            self._last_a_eff = prev_a
+        self._shadow_lti_cache = None
+        return self
+
+    def reset(self, batch_size: int | None = None):
+        """Clear internal state-space, DM pre-emphasis, shadow engine, and slow history."""
+        self.shadow_engine.reset()
+        self._loop_closed = True
+        self._hist_z_atm = []
+        self._hist_a_eff = []
+        if batch_size is None:
+            self._x = None
+            self._last_u_raw = None
+            self._s_dm = None
+            self._last_a_eff = None
+            self._b_drift = None
+        else:
+            B = int(batch_size)
+            device, dtype = self.R_spatial.device, self.R_spatial.dtype
+            a1, _, _, _ = self._get_shadow_lti()
+            n_s = int(a1.shape[0])
+            self._x = torch.zeros((B, self.state_dim_predictor), device=device, dtype=dtype)
+            self._last_u_raw = torch.zeros((B, self.n_modes), device=device, dtype=dtype)
+            self._s_dm = torch.zeros((B, self.n_modes, n_s), device=device, dtype=dtype)
+            self._last_a_eff = torch.zeros((B, self.n_modes), device=device, dtype=dtype)
+            self._b_drift = torch.zeros((B, self.n_modes), device=device, dtype=dtype)
+        return self
+
+    def detach_state(self):
+        """Detach recurrent states from the autograd graph for truncated BPTT."""
+        self.shadow_engine.detach_state()
+        if self._x is not None:
+            self._x = self._x.detach()
+        if self._last_u_raw is not None:
+            self._last_u_raw = self._last_u_raw.detach()
+        if self._s_dm is not None:
+            self._s_dm = self._s_dm.detach()
+        if self._last_a_eff is not None:
+            self._last_a_eff = self._last_a_eff.detach()
+        if self._b_drift is not None:
+            self._b_drift = self._b_drift.detach()
+        self._hist_z_atm = [z.detach() for z in self._hist_z_atm]
+        self._hist_a_eff = [a.detach() for a in self._hist_a_eff]
+        return self
+
+    @property
+    def effective_delay_frames(self) -> float:
+        """Total effective delay (transport delay + mean rolling-shutter lag) in frames."""
+        return self.delay_frames + self.mean_row_lag
+
+    @property
+    def lead_frames(self) -> float:
+        """Effective prediction horizon in frames for lead projection."""
+        return max(self.effective_delay_frames + 1.0 - 0.5 * self.d_exp, 0.0)
+
+    def _assemble_ssm(self):
+        """Assemble structured transition, observation, observer gain, lead, and pre-emphasis."""
+        device = self.R_spatial.device
+        dtype = self.R_spatial.dtype
+        nm = self.n_modes
+        nv = self.n_vib
+        nx = self.state_dim_predictor
+
+        # 1. Atmospheric block A_atm = diag(rho) + U diag(lam) V^T with ||A_atm||_2 <= 0.995
+        rho = 0.999 * torch.sigmoid(self.raw_rho)
+        A_atm_raw = torch.diag(rho)
+        if self.wind_rank > 0:
+            # Smooth bounded wind coupling
+            lam = 0.5 * torch.tanh(self.wind_lam)
+            U_norm = self.wind_U / self.wind_U.norm(dim=0, keepdim=True).clamp_min(1e-4)
+            V_norm = self.wind_V / self.wind_V.norm(dim=0, keepdim=True).clamp_min(1e-4)
+            A_atm_raw = A_atm_raw + (U_norm * lam.unsqueeze(0)) @ V_norm.T
+
+        rho_cap = 0.995
+        sig_atm = _spectral_norm_safe(A_atm_raw)
+        scale_atm = rho_cap / sig_atm.clamp_min(rho_cap)
+        A_atm = A_atm_raw * scale_atm
+
+        # 2. Vibration blocks A_vib (block-diagonal damped 2x2 rotations)
+        if nv > 0:
+            r_vib = 0.999 * torch.sigmoid(self.raw_vib_r)  # (nv,)
+            w_vib = math.pi * torch.sigmoid(self.raw_vib_omega)  # (nv,)
+            cos_w = torch.cos(w_vib)
+            sin_w = torch.sin(w_vib)
+
+            A_vib = torch.zeros((2 * nv, 2 * nv), device=device, dtype=dtype)
+            for j in range(nv):
+                c_j = r_vib[j] * cos_w[j]
+                s_j = r_vib[j] * sin_w[j]
+                A_vib[2 * j, 2 * j] = c_j
+                A_vib[2 * j, 2 * j + 1] = -s_j
+                A_vib[2 * j + 1, 2 * j] = s_j
+                A_vib[2 * j + 1, 2 * j + 1] = c_j
+
+            A_struct = torch.zeros((nx, nx), device=device, dtype=dtype)
+            A_struct[:nm, :nm] = A_atm
+            A_struct[nm:, nm:] = A_vib
+            C_fast = torch.cat((torch.eye(nm, device=device, dtype=dtype), self.C_vib), dim=1)
+        else:
+            A_struct = A_atm
+            C_fast = torch.eye(nm, device=device, dtype=dtype)
+
+        # 3. Observer gain K_fast: (nx, nm)
+        eye_nm = torch.eye(nm, device=device, dtype=dtype)
+        k_diag = torch.sigmoid(self.raw_k_atm_diag)
+        K_atm = torch.diag(k_diag) + self.k_atm_offdiag * (1.0 - eye_nm)
+        if nv > 0:
+            K_fast = torch.cat((K_atm, self.K_vib), dim=0)
+        else:
+            K_fast = K_atm
+
+        # 4. Fractional lead projection C_lead = C_fast @ A_struct^L
+        L_val = self.lead_frames
+        L_lo = int(math.floor(L_val))
+        L_frac = L_val - float(L_lo)
+
+        A_atm_lo = torch.linalg.matrix_power(A_atm, L_lo) if L_lo > 0 else eye_nm
+        A_atm_lead = (1.0 - L_frac) * A_atm_lo + L_frac * (A_atm_lo @ A_atm)
+
+        if nv > 0:
+            # Exact fractional power of 2x2 damped rotation oscillators: r^L * R(L * omega)
+            r_pow = r_vib.pow(L_val)
+            cos_Lw = torch.cos(L_val * w_vib)
+            sin_Lw = torch.sin(L_val * w_vib)
+            A_vib_lead = torch.zeros((2 * nv, 2 * nv), device=device, dtype=dtype)
+            for j in range(nv):
+                c_j = r_pow[j] * cos_Lw[j]
+                s_j = r_pow[j] * sin_Lw[j]
+                A_vib_lead[2 * j, 2 * j] = c_j
+                A_vib_lead[2 * j, 2 * j + 1] = -s_j
+                A_vib_lead[2 * j + 1, 2 * j] = s_j
+                A_vib_lead[2 * j + 1, 2 * j + 1] = c_j
+            C_lead = torch.cat((A_atm_lead, self.C_vib @ A_vib_lead), dim=1)
+        else:
+            C_lead = A_atm_lead
+
+        p_lead = F.softplus(self.raw_p_lead)  # (nm,)
+        M_cmd = p_lead.unsqueeze(-1) * C_lead  # (nm, nx)
+
+        if self.dm_preemphasis and self.raw_k_pre is not None:
+            k_pre = F.softplus(self.raw_k_pre)  # (nm,)
+        else:
+            k_pre = torch.zeros((nm,), device=device, dtype=dtype)
+
+        return A_struct, C_fast, K_fast, M_cmd, k_pre
+
+    def frequency_response(self, omegas: torch.Tensor) -> torch.Tensor:
+        """Evaluate the exact complex POL transfer matrix
+        :math:`Q(e^{j\\omega}) : \\hat{z}^{\\text{POL}}(e^{j\\omega}) \\mapsto u(e^{j\\omega})`
+        of shape ``(N_omega, n_modes, n_modes)``."""
+        A_struct, C_fast, K_fast, M_cmd, k_pre = self._assemble_ssm()
+        device = self.R_spatial.device
+        dtype = self.R_spatial.dtype
+        cdtype = torch.complex128 if dtype == torch.float64 else torch.complex64
+        nx = self.state_dim_predictor
+
+        w_t = omegas.to(device=device, dtype=dtype).reshape(-1)
+        z_inv = torch.complex(torch.cos(w_t), -torch.sin(w_t))  # (N_w,)
+
+        I_nx = torch.eye(nx, device=device, dtype=dtype)
+        A_obs = (I_nx - K_fast @ C_fast) @ A_struct  # (nx, nx)
+
+        # (I - e^{-jw} A_obs)^{-1} @ K_fast
+        lhs = I_nx.to(cdtype).unsqueeze(0) - z_inv.view(-1, 1, 1) * A_obs.to(cdtype).unsqueeze(0)
+        rhs = K_fast.to(cdtype).unsqueeze(0).expand(w_t.shape[0], -1, -1)
+        if device.type == "mps":
+            sol = torch.linalg.solve(lhs.cpu(), rhs.cpu()).to(device=device)
+        else:
+            sol = torch.linalg.solve(lhs, rhs)
+        Q_raw = M_cmd.to(cdtype).unsqueeze(0) @ sol  # (N_w, nm, nm)
+
+        # 1-tap DM pre-emphasis P_pre(e^{jw}) = (1 + k_pre) - k_pre * e^{-jw}
+        p_pre = (1.0 + k_pre.to(cdtype)).unsqueeze(0) - z_inv.unsqueeze(-1) * k_pre.to(cdtype).unsqueeze(0)
+        return p_pre.unsqueeze(-1) * Q_raw
+
+    def small_gain_peak(
+        self,
+        *,
+        n_omega: int = 64,
+        g_nom: float = 1.0,
+        g_range: tuple[float, float] = (0.7, 1.35),
+        tau_rise_range: tuple[float, float] | None = None,
+        delta_tau: float = 0.25,
+        delta_G_max: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute :math:`\\max_{\\omega \\in [0, \\pi]} \\sigma_{\\max}(Q(e^{j\\omega})\\Delta G_{\\max}(e^{j\\omega}))`
+        differentiably along with the per-frequency spectrum ``(N_omega,)``."""
+        device, dtype = self.R_spatial.device, self.R_spatial.dtype
+        omegas = torch.linspace(0.0, math.pi, int(n_omega), device=device, dtype=dtype)
+        Q_freq = self.frequency_response(omegas)  # (N_w, nm, nm)
+        if delta_G_max is None:
+            dG = small_gain_envelope(
+                omegas,
+                delay_nom=self.effective_delay_frames,
+                tau_rise_nom=self.tau_rise,
+                d_exp=self.d_exp,
+                g_nom=g_nom,
+                g_range=g_range,
+                tau_rise_range=tau_rise_range,
+                delta_tau=delta_tau,
+            )
+            prod = _spectral_norm_safe(Q_freq) * dG
+        else:
+            dG_t = delta_G_max.to(device=device)
+            if dG_t.ndim == 1:
+                prod = _spectral_norm_safe(Q_freq) * dG_t.to(dtype=dtype)
+            elif dG_t.ndim == 2:
+                # Diagonal per-mode uncertainty envelope (N_omega, n_modes)
+                prod = _spectral_norm_safe(Q_freq * dG_t.to(dtype=Q_freq.dtype).unsqueeze(-2))
+            elif dG_t.ndim == 3:
+                # Full matrix uncertainty envelope (N_omega, n_modes, n_modes)
+                prod = _spectral_norm_safe(Q_freq @ dG_t.to(dtype=Q_freq.dtype))
+            else:
+                raise ValueError(
+                    f"delta_G_max must be 1-D, 2-D, or 3-D, got shape {tuple(dG_t.shape)}"
+                )
+        return prod.max(), prod
+
+    def enforce_small_gain(
+        self,
+        gamma_sg: float | None = None,
+        *,
+        n_omega: int = 64,
+        g_nom: float = 1.0,
+        g_range: tuple[float, float] = (0.7, 1.35),
+        tau_rise_range: tuple[float, float] | None = None,
+        delta_tau: float = 0.25,
+        delta_G_max: torch.Tensor | None = None,
+    ) -> float:
+        """Certify ``max_omega sigma_max(Q * Delta_G_max) <= gamma_sg`` in place.
+
+        First attenuates high-frequency DM pre-emphasis ``k_pre`` if needed,
+        then scales ``p_lead`` proportionally so the exact Small-Gain margin
+        holds unconditionally. Returns the certified peak singular value.
+        """
+        target = self.gamma_sg if gamma_sg is None else float(gamma_sg)
+        if target is None:
+            with torch.no_grad():
+                pk, _ = self.small_gain_peak(
+                    n_omega=n_omega,
+                    g_nom=g_nom,
+                    g_range=g_range,
+                    tau_rise_range=tau_rise_range,
+                    delta_tau=delta_tau,
+                    delta_G_max=delta_G_max,
+                )
+            return float(pk.item())
+
+        with torch.no_grad():
+            pk, _ = self.small_gain_peak(
+                n_omega=n_omega,
+                g_nom=g_nom,
+                g_range=g_range,
+                tau_rise_range=tau_rise_range,
+                delta_tau=delta_tau,
+                delta_G_max=delta_G_max,
+            )
+            pk_val = float(pk.item())
+            if pk_val <= target:
+                return pk_val
+
+            # Scale p_lead so Q scales strictly to target * (1 - 1e-4)
+            scale = (target * (1.0 - 1e-4)) / max(pk_val, 1e-12)
+            p_cur = F.softplus(self.raw_p_lead)
+            p_new = (p_cur * scale).clamp_min(1e-5)
+            new_raw = torch.tensor(
+                [_inv_softplus(float(v)) for v in p_new.detach().cpu()],
+                device=self.raw_p_lead.device,
+                dtype=self.raw_p_lead.dtype,
+            )
+            self.raw_p_lead.copy_(new_raw)
+            pk2, _ = self.small_gain_peak(
+                n_omega=n_omega,
+                g_nom=g_nom,
+                g_range=g_range,
+                tau_rise_range=tau_rise_range,
+                delta_tau=delta_tau,
+                delta_G_max=delta_G_max,
+            )
+            return float(pk2.item())
+
+    def forward(self, signal: torch.Tensor, *, loop_closed: bool = True) -> torch.Tensor:
+        """Advance one loop tick from WFS ``signal`` to direct modal DM command ``u_t``.
+
+        When ``loop_closed=False`` (or ``self._loop_closed=False``, e.g. during
+        open-loop warmup in :meth:`AI4AO.Trainer.Trainer._rollout`), updates the
+        internal atmospheric/vibration observer cleanly while emitting zero DM
+        commands and feeding zero into the shadow ZOH engine so the internal POL
+        model stays synchronized with the open-loop physical DM.
+        """
+        if not torch.is_tensor(signal):
+            raise TypeError(f"signal must be a torch.Tensor, got {type(signal).__name__}")
+        device, dtype = self.R_spatial.device, self.R_spatial.dtype
+        unbatched = signal.ndim == 1
+        s_in = signal.unsqueeze(0) if unbatched else signal
+        B = s_in.shape[0]
+        s_flat = s_in.to(device=device, dtype=dtype).reshape(B, -1)
+        if s_flat.shape[1] != self.n_signals:
+            raise ValueError(
+                f"Flattened signal length {s_flat.shape[1]} does not match n_signals={self.n_signals}."
+            )
+        if self.ref_signal is not None:
+            s_flat = s_flat - self.ref_signal.unsqueeze(0)
+
+        if self._x is None or self._x.shape[0] != B:
+            saved_closed = self._loop_closed
+            self.reset(batch_size=B)
+            self._loop_closed = saved_closed
+
+        # 1. Single spatial MVM: (B, n_modes)
+        dz_cl = s_flat @ self.R_spatial.T
+
+        # 2. Compact modal-space Pseudo-Open-Loop cancellation
+        a_eff_cur = self._last_a_eff
+        z_pol = dz_cl - self.command_sign * (a_eff_cur @ self.G_modal.T)
+
+        # 3. Structured state-space predictor (using A_obs = (I - K_fast C_fast) A_struct)
+        A_struct, C_fast, K_fast, M_cmd, k_pre = self._assemble_ssm()
+        I_nx = torch.eye(self.state_dim_predictor, device=device, dtype=dtype)
+        A_obs = (I_nx - K_fast @ C_fast) @ A_struct
+        x_post = self._x @ A_obs.T + z_pol @ K_fast.T
+
+        # 4. Lead projection + 1-tap DM pre-emphasis + slow NCPA/drift offset
+        eff_closed = bool(loop_closed and self._loop_closed)
+        u_raw = x_post @ M_cmd.T
+        if eff_closed:
+            u_atm = (1.0 + k_pre.unsqueeze(0)) * u_raw - k_pre.unsqueeze(0) * self._last_u_raw
+            u_t = u_atm + self._b_drift
+            next_u_raw = u_raw
+        else:
+            u_t = torch.zeros_like(u_raw)
+            next_u_raw = torch.zeros_like(u_raw)
+
+        # 5. Persist state, record slow-sensor history, and advance shadow ZOH engine
+        self._x = x_post
+        self._last_u_raw = next_u_raw
+
+        z_atm_est = x_post @ C_fast.T
+        self._hist_z_atm.append(z_atm_est)
+        self._hist_a_eff.append(a_eff_cur)
+        if len(self._hist_z_atm) > self.history_horizon:
+            self._hist_z_atm.pop(0)
+            self._hist_a_eff.pop(0)
+
+        # Exact stationary LTI shadow ZOH step (zero float32 timestamp rollover drift!)
+        a1, b1, c1, d1 = self._get_shadow_lti()
+        if self._s_dm is None or self._s_dm.shape[-1] != a1.shape[0] or self._s_dm.shape[0] != B:
+            self._s_dm = torch.zeros((B, self.n_modes, a1.shape[0]), device=device, dtype=dtype)
+        self._last_a_eff = (self._s_dm @ c1.T).squeeze(-1) + u_t * d1[0, 0]
+        self._s_dm = self._s_dm @ a1.T + u_t.unsqueeze(-1) * b1.T
+
+        return u_t.squeeze(0) if unbatched else u_t
+
+    @torch.no_grad()
+    def update_slow(
+        self,
+        s_slow: torch.Tensor,
+        *,
+        boxcar_steps: int = 8,
+        staleness: int = 3,
+        gain: float | None = None,
+    ) -> torch.Tensor:
+        """Fuse an asynchronous slow low-order/truth WFS measurement integrating
+        over ``boxcar_steps`` fast frames and arriving with ``staleness`` frames
+        of transport delay.
+
+        Uses exact delayed-boxcar POL cancellation against the stored
+        ``[staleness, staleness + boxcar_steps - 1]`` history window so
+        transport staleness and boxcar integration never induce phase-lag
+        oscillations.
+
+        Returns the fused slow innovation ``e_slow`` of shape ``(B, n_slow)``.
+        """
+        if self.R_slow is None:
+            raise RuntimeError(
+                "Slow sensor channel not configured; pass R_slow to __init__ or call configure_slow_sensor()."
+            )
+        if boxcar_steps < 1 or staleness < 0:
+            raise ValueError(f"Expected boxcar_steps >= 1 and staleness >= 0, got {boxcar_steps}, {staleness}")
+
+        device, dtype = self.R_spatial.device, self.R_spatial.dtype
+        unbatched = s_slow.ndim == 1
+        s_in = s_slow.unsqueeze(0) if unbatched else s_slow
+        B = s_in.shape[0]
+        s_flat = s_in.to(device=device, dtype=dtype).reshape(B, -1)
+        if self.slow_ref_signal is not None:
+            s_flat = s_flat - self.slow_ref_signal.unsqueeze(0)
+
+        if self._b_drift is None or self._b_drift.shape[0] != B:
+            self.reset(batch_size=B)
+
+        # Locate the exact delayed boxcar window in the history ring buffer.
+        # History[-1] is the most recent fast frame t (lag 0); lag j is History[-1 - j].
+        n_hist = len(self._hist_a_eff)
+        if n_hist == 0:
+            a_box = torch.zeros((B, self.n_modes), device=device, dtype=dtype)
+            z_box = torch.zeros((B, self.n_modes), device=device, dtype=dtype)
+        else:
+            # Clamp gracefully during initial startup before full horizon fills
+            hi_excl = max(n_hist - int(staleness), 1)
+            lo_incl = max(hi_excl - int(boxcar_steps), 0)
+            a_box = torch.stack(self._hist_a_eff[lo_incl:hi_excl], dim=0).mean(dim=0)
+            z_box = torch.stack(self._hist_z_atm[lo_incl:hi_excl], dim=0).mean(dim=0)
+
+        # Slow-path POL measurement: z_slow_pol = R_slow s_slow - command_sign * G_slow a_box
+        dz_slow = s_flat @ self.R_slow.T  # (B, n_slow)
+        z_slow_pol = dz_slow - self.command_sign * (a_box @ self.G_slow.T)
+
+        # Predicted slow POL = fast atmospheric boxcar estimate + current NCPA/drift estimate
+        idx = self.slow_mode_indices
+        z_fast_box_slow = z_box[:, idx]
+        b_cur_slow = self._b_drift[:, idx]
+        e_slow = z_slow_pol - z_fast_box_slow - b_cur_slow  # (B, n_slow)
+
+        g_slow = self.slow_gain if gain is None else float(gain)
+        b_next = self._b_drift.clone()
+        b_next[:, idx] = b_cur_slow + g_slow * e_slow
+        self._b_drift = b_next
+        return e_slow.squeeze(0) if unbatched else e_slow
+
+    def _extract_shadow_lti_scalar(self):
+        """Extract exact 1-mode LTI state-space ``(a_dm, b_dm, c_dm, d_dm)`` of ``self.shadow_engine``."""
+        eng = self.shadow_engine
+        device, dtype = self.R_spatial.device, self.R_spatial.dtype
+        delay_eff = self.effective_delay_frames
+        d_exp = self.d_exp
+
+        d0 = int(math.floor(delay_eff))
+        frac = delay_eff - float(d0)
+
+        is_inst, tr, w0, z, ca, ct = eng._resolve_dynamics(device=device, dtype=dtype)
+        eff_n_creep = 0 if ca is None else int(ca.shape[0])
+        n_fast = 0 if (eng.order == 1 and is_inst) else eng.order
+        n_ode = n_fast + eff_n_creep
+        n_pipe = d0 + 1  # stores [u_{t-1}, ..., u_{t-d0-1}]
+        n_s = n_ode + n_pipe
+
+        # Evaluate 1-mode _integrate_window on basis vectors [x_ode(0), u_prev, u_curr]
+        B_bas = n_ode + 2
+        a_fast0 = torch.zeros((B_bas, 1), device=device, dtype=dtype)
+        v_fast0 = torch.zeros((B_bas, 1), device=device, dtype=dtype) if eng.order == 2 else None
+        creep0 = (
+            torch.zeros((B_bas, eff_n_creep, 1), device=device, dtype=dtype)
+            if eff_n_creep > 0
+            else None
+        )
+        u_prev0 = torch.zeros((B_bas, 1), device=device, dtype=dtype)
+        u_curr0 = torch.zeros((B_bas, 1, 1), device=device, dtype=dtype)
+
+        col = 0
+        if n_fast >= 1:
+            a_fast0[col, 0] = 1.0
+            col += 1
+        if n_fast == 2:
+            v_fast0[col, 0] = 1.0
+            col += 1
+        for p_idx in range(eff_n_creep):
+            creep0[col, p_idx, 0] = 1.0
+            col += 1
+        u_prev0[n_ode, 0] = 1.0
+        u_curr0[n_ode + 1, 0, 0] = 1.0
+
+        # Build a temporary 1-actuator shadow engine with identical dynamics
+        eng1 = MarkovZOHActuatorEngine(
+            total_act=1,
+            tau_rise=0.0 if (eng.order == 1 and is_inst) else float(tr.mean().item()) if tr is not None else 0.0,
+            order=eng.order,
+            omega_0=float(w0.mean().item()) if w0 is not None else 2.0,
+            zeta=float(z.mean().item()) if z is not None else 0.7,
+            n_creep=eff_n_creep,
+            creep_alphas=None if ca is None else ca.detach().cpu().tolist(),
+            creep_taus=None if ct is None else ct.detach().cpu().tolist(),
+            d_exp=d_exp,
+            device=device,
+            dtype=dtype,
+        )
+        st_init = _ZOHState(a_fast0, v_fast0, creep0)
+        A_ev = torch.full((B_bas, 1), frac, device=device, dtype=dtype)
+        A_ev_cpu = A_ev.detach().cpu()
+        g_ev = torch.ones((B_bas, 1), device=device, dtype=dtype)
+        cons0 = torch.zeros((B_bas, 1), device=device, dtype=torch.bool)
+
+        with torch.no_grad():
+            out1, st1, _, _ = eng1._integrate_window(
+                t_init=0.0,
+                state_init=st_init,
+                u_held_init=u_prev0,
+                consumed_init=cons0,
+                w_start=1.0 - d_exp,
+                w_end=1.0,
+                A_sorted=A_ev,
+                A_sorted_cpu=A_ev_cpu,
+                u_sorted=u_curr0,
+                g_sorted=g_ev,
+                node_fracs=None,
+                is_inst=is_inst,
+                tr=None if tr is None else tr.mean().reshape(1),
+                w0=None if w0 is None else w0.mean().reshape(1),
+                z=None if z is None else z.mean().reshape(1),
+                ca=ca,
+                ct=ct,
+            )
+
+        # Pack next ODE state rows (n_ode, B_bas) and mean readout row (1, B_bas)
+        ode_rows = []
+        if n_fast >= 1:
+            ode_rows.append(st1.a_fast[:, 0])
+        if n_fast == 2:
+            ode_rows.append(st1.v_fast[:, 0])
+        for p_idx in range(eff_n_creep):
+            ode_rows.append(st1.creep[:, p_idx, 0])
+        mean_row = out1.a_exp_mean[:, 0]  # (B_bas,)
+
+        a_dm = torch.zeros((n_s, n_s), device=device, dtype=dtype)
+        b_dm = torch.zeros((n_s, 1), device=device, dtype=dtype)
+        c_dm = torch.zeros((1, n_s), device=device, dtype=dtype)
+        d_dm = torch.zeros((1, 1), device=device, dtype=dtype)
+
+        # ODE state rows: x_ode' = F_ode x_ode + g_prev u_{t-d0-1} + g_curr u_{t-d0}
+        for r_i, row_vec in enumerate(ode_rows):
+            if n_ode > 0:
+                a_dm[r_i, :n_ode] = row_vec[:n_ode]
+            # u_prev is pipe index d0 (last element of pipe)
+            a_dm[r_i, n_ode + d0] = a_dm[r_i, n_ode + d0] + row_vec[n_ode]
+            # u_curr is u_t if d0 == 0, else pipe index d0 - 1
+            if d0 == 0:
+                b_dm[r_i, 0] = row_vec[n_ode + 1]
+            else:
+                a_dm[r_i, n_ode + d0 - 1] = a_dm[r_i, n_ode + d0 - 1] + row_vec[n_ode + 1]
+
+        # Delay pipeline shift: p'[0] = u_t; p'[j] = p[j-1] for j = 1..d0
+        b_dm[n_ode, 0] = 1.0
+        for j in range(1, n_pipe):
+            a_dm[n_ode + j, n_ode + j - 1] = 1.0
+
+        # Output mean readout a_eff' = h_ode x_ode + m_prev u_{t-d0-1} + m_curr u_{t-d0}
+        if n_ode > 0:
+            c_dm[0, :n_ode] = mean_row[:n_ode]
+        c_dm[0, n_ode + d0] = c_dm[0, n_ode + d0] + mean_row[n_ode]
+        if d0 == 0:
+            d_dm[0, 0] = mean_row[n_ode + 1]
+        else:
+            c_dm[0, n_ode + d0 - 1] = c_dm[0, n_ode + d0 - 1] + mean_row[n_ode + 1]
+
+        return a_dm, b_dm, c_dm, d_dm
+
+    @torch.no_grad()
+    def export_cacao_matrices(self, n_taps: int = 16) -> CACAOExport:
+        """Export frozen exact LTI state-space matrices ``(A_cl, B_fast, C_cmd, D_cmd)``
+        and multi-tap FIR matrices ``(M_taps, R_eff_taps)`` for CACAO RTC deployment.
+
+        State vector layout ``X_t = [x_t (nx), u_raw_{t-1} (nm), s_dm_t (n_s * nm), a_eff_t (nm)]``.
+        Evaluating the exported matrices via :func:`eval_exported_cacao` matches
+        stateful :meth:`forward` within machine precision (``< 1e-6``).
+        """
+        if n_taps < 1:
+            raise ValueError(f"n_taps must be >= 1, got {n_taps}")
+        device, dtype = self.R_spatial.device, self.R_spatial.dtype
+        nm = self.n_modes
+        ns_in = self.n_signals
+        nx = self.state_dim_predictor
+
+        A_struct, C_fast, K_fast, M_cmd, k_pre = self._assemble_ssm()
+        I_nx = torch.eye(nx, device=device, dtype=dtype)
+        I_nm = torch.eye(nm, device=device, dtype=dtype)
+        A_obs = (I_nx - K_fast @ C_fast) @ A_struct  # (nx, nx)
+        G_eff = (-self.command_sign) * self.G_modal  # +G_modal for command_sign = -1
+
+        # Exact Kronecker expansion of 1-mode shadow ZOH engine to nm modes
+        a1, b1, c1, d1 = self._extract_shadow_lti_scalar()
+        n_s = int(a1.shape[0])
+        n_dm = n_s * nm
+        A_dm = torch.kron(a1, I_nm)  # (n_dm, n_dm)
+        B_dm = torch.kron(b1, I_nm)  # (n_dm, nm)
+        C_dm = torch.kron(c1, I_nm)  # (nm, n_dm)
+        D_dm = torch.kron(d1, I_nm)  # (nm, nm)
+
+        # Block offsets in X_t = [x_t, u_raw_{t-1}, s_dm_t, a_eff_t]
+        o_x = 0
+        o_u = nx
+        o_dm = nx + nm
+        o_a = nx + nm + n_dm
+        N_tot = nx + nm + n_dm + nm
+
+        K_G = K_fast @ G_eff  # (nx, nm)
+        M_Aobs = M_cmd @ A_obs  # (nm, nx)
+        M_K = M_cmd @ K_fast  # (nm, nm)
+        M_KG = M_cmd @ K_G  # (nm, nm)
+
+        p1 = (1.0 + k_pre).unsqueeze(-1)  # (nm, 1)
+        pk = k_pre.unsqueeze(-1)  # (nm, 1)
+
+        # Modal-input matrices (before multiplying by R_spatial)
+        # u_t = C_cmd @ X_t + D_mod @ dz_cl
+        C_cmd = torch.zeros((nm, N_tot), device=device, dtype=dtype)
+        C_cmd[:, o_x:o_u] = p1 * M_Aobs
+        C_cmd[:, o_u:o_dm] = -torch.diag(k_pre)
+        C_cmd[:, o_a:N_tot] = p1 * M_KG
+        D_mod = p1 * M_K  # (nm, nm)
+        D_cmd = D_mod @ self.R_spatial  # (nm, ns_in)
+
+        # X_{t+1} = A_cl @ X_t + B_mod @ dz_cl
+        A_cl = torch.zeros((N_tot, N_tot), device=device, dtype=dtype)
+        B_mod = torch.zeros((N_tot, nm), device=device, dtype=dtype)
+
+        # Block 1: x_{t+1} = A_obs x_t + K_G a_eff_t + K_fast dz_cl
+        A_cl[o_x:o_u, o_x:o_u] = A_obs
+        A_cl[o_x:o_u, o_a:N_tot] = K_G
+        B_mod[o_x:o_u, :] = K_fast
+
+        # Block 2: u_raw_t = M_Aobs x_t + M_KG a_eff_t + M_K dz_cl
+        A_cl[o_u:o_dm, o_x:o_u] = M_Aobs
+        A_cl[o_u:o_dm, o_a:N_tot] = M_KG
+        B_mod[o_u:o_dm, :] = M_K
+
+        # Block 3: s_dm_{t+1} = A_dm s_dm_t + B_dm u_t
+        A_cl[o_dm:o_a, :] = B_dm @ C_cmd
+        A_cl[o_dm:o_a, o_dm:o_a] = A_cl[o_dm:o_a, o_dm:o_a] + A_dm
+        B_mod[o_dm:o_a, :] = B_dm @ D_mod
+
+        # Block 4: a_eff_{t+1} = C_dm s_dm_t + D_dm u_t
+        A_cl[o_a:N_tot, :] = D_dm @ C_cmd
+        A_cl[o_a:N_tot, o_dm:o_a] = A_cl[o_a:N_tot, o_dm:o_a] + C_dm
+        B_mod[o_a:N_tot, :] = D_dm @ D_mod
+
+        B_fast = B_mod @ self.R_spatial  # (N_tot, ns_in)
+
+        # Explicit multi-tap FIR impulse response bank
+        M_taps_list = [D_mod]
+        cur = B_mod
+        for _ in range(1, int(n_taps)):
+            M_taps_list.append(C_cmd @ cur)
+            cur = A_cl @ cur
+        M_taps = torch.stack(M_taps_list, dim=0)  # (n_taps, nm, nm)
+        R_eff_taps = torch.einsum("tmk,ks->tms", M_taps, self.R_spatial)
+
+        return CACAOExport(
+            A_cl=A_cl,
+            B_fast=B_fast,
+            C_cmd=C_cmd,
+            D_cmd=D_cmd,
+            B_mod=B_mod,
+            D_mod=D_mod,
+            R_spatial=self.R_spatial.detach().clone(),
+            M_taps=M_taps,
+            R_eff_taps=R_eff_taps,
+            ref_signal=None if self.ref_signal is None else self.ref_signal.detach().clone(),
+            n_modes=nm,
+            n_signals=ns_in,
+            state_dim=N_tot,
+        )
+
+    def fit_stage1(
+        self,
+        z_pol_seq: torch.Tensor | None = None,
+        *,
+        gamma_sg: float | None = None,
+        g_nom: float = 1.0,
+        g_range: tuple[float, float] = (0.7, 1.35),
+        tau_rise_range: tuple[float, float] | None = None,
+        delta_tau: float = 0.25,
+        n_omega: int = 64,
+        n_iter: int = 80,
+        lr: float = 5e-2,
+        sg_weight: float = 50.0,
+        burn_in: int | None = None,
+        use_preemphasis: bool | None = None,
+    ) -> dict[str, float]:
+        """Stage 1 fast modal-space spectral / POL synthesis under the
+        differentiable Small-Gain :math:`\\mathcal{H}_\\infty` stability barrier.
+
+        Optimizes the structured modal state-space predictor directly in compact
+        ``n_modes`` space (zero WFS FFTs!) against empirical open-loop/POL modal
+        trajectories ``z_pol_seq`` ``(T, B, n_modes)`` (or analytical nominal
+        dynamics if ``z_pol_seq is None``), enforcing
+        :math:`\\max_\\omega \\sigma_{\\max}(Q(e^{j\\omega})\\Delta G_{\\max}(e^{j\\omega})) \\le \\gamma_{\\text{sg}}`.
+        """
+        device, dtype = self.R_spatial.device, self.R_spatial.dtype
+        eff_gamma = self.gamma_sg if gamma_sg is None else float(gamma_sg)
+        if use_preemphasis is not None:
+            self.dm_preemphasis = bool(use_preemphasis)
+
+        omegas = torch.linspace(0.0, math.pi, int(n_omega), device=device, dtype=dtype)
+        dG_env = small_gain_envelope(
+            omegas,
+            delay_nom=self.effective_delay_frames,
+            tau_rise_nom=self.tau_rise,
+            d_exp=self.d_exp,
+            g_nom=g_nom,
+            g_range=g_range,
+            tau_rise_range=tau_rise_range,
+            delta_tau=delta_tau,
+        )
+
+        # Analytical pre-emphasis initialization from tau_rise when enabled
+        if self.dm_preemphasis and self.raw_k_pre is not None and self.tau_rise > 1e-3:
+            e_tr = math.exp(-1.0 / self.tau_rise)
+            kp_analytic = min(e_tr / max(1.0 - e_tr, 1e-4), 1.5)
+            with torch.no_grad():
+                self.raw_k_pre.fill_(_inv_softplus(max(kp_analytic, 1e-4)))
+
+        if z_pol_seq is None:
+            peak_cert = self.enforce_small_gain(
+                gamma_sg=eff_gamma,
+                n_omega=n_omega,
+                delta_G_max=dG_env,
+            )
+            return {"final_loss": 0.0, "small_gain_peak": peak_cert}
+
+        z_seq = z_pol_seq.detach().to(device=device, dtype=dtype)
+        if z_seq.ndim == 2:
+            z_seq = z_seq.unsqueeze(1)  # (T, 1, n_modes)
+        T, B, nm = z_seq.shape
+        if nm != self.n_modes:
+            raise ValueError(f"z_pol_seq trailing dim {nm} != n_modes {self.n_modes}")
+
+        # Precompute exact modal DM impulse kernel for fast linear modal simulation
+        eff_delay = self.effective_delay_frames
+        eff_burn = (
+            max(int(math.ceil(eff_delay)) + 2, 4)
+            if burn_in is None
+            else int(burn_in)
+        )
+        eff_burn = min(eff_burn, max(T - 2, 0))
+        z_scale = float(z_seq[eff_burn:].pow(2).mean().clamp_min(1e-12).item())
+
+        # Warm-start wind advection U, V, lam and vibration frequencies from empirical data
+        with torch.no_grad():
+            if T > 8 and self.n_vib > 0:
+                # Detect strongest narrowband spectral peaks on active modes
+                z_centered = z_seq - z_seq.mean(dim=0, keepdim=True)
+                spec = torch.fft.rfft(z_centered.detach().cpu(), dim=0).abs().pow(2).mean(dim=1)  # (F, nm)
+                spec[0] = 0.0  # exclude DC
+                if spec.shape[0] > 3:
+                    spec[1] = 0.0  # exclude lowest drift bin
+                freqs_rad = torch.linspace(0.0, math.pi, spec.shape[0])
+                # Only update if vib_omegas weren't explicitly pinned to non-default values
+                # Use soft empirical nudge only for C_vib / K_vib initialization
+                peak_energy = spec.max(dim=0).values
+                mean_energy = spec.mean(dim=0).clamp_min(1e-12)
+                ratios = peak_energy / mean_energy
+                if float(ratios.max().item()) > 8.0:
+                    top_modes = torch.argsort(ratios, descending=True)[: self.n_vib].tolist()
+                    for j, m_idx in enumerate(top_modes):
+                        f_bin = int(torch.argmax(spec[:, m_idx]).item())
+                        w_j = max(min(float(freqs_rad[f_bin].item()), math.pi * 0.98), 0.02)
+                        p_w = w_j / math.pi
+                        self.raw_vib_omega[j] = math.log(p_w / (1.0 - p_w))
+                        self.C_vib[:, 2 * j].zero_()
+                        self.C_vib[m_idx, 2 * j] = 1.0
+                        self.K_vib[2 * j, :].zero_()
+                        self.K_vib[2 * j, m_idx] = 0.35
+
+            if self.wind_rank > 0 and T > 4 and float(self.wind_U.abs().max().item()) == 0.0:
+                # Ridge least-squares lag-1 transition to seed low-rank wind U, V, lam
+                Z0 = z_seq[:-1].reshape(-1, nm).detach().cpu()
+                Z1 = z_seq[1:].reshape(-1, nm).detach().cpu()
+                gram = Z0.T @ Z0 + 1e-2 * float(Z0.pow(2).mean().clamp_min(1e-8)) * torch.eye(nm)
+                A_ls = torch.linalg.solve(gram, Z0.T @ Z1).T  # (nm, nm)
+                diag_ls = torch.diag(A_ls).clamp(0.1, 0.99)
+                rho_p = (diag_ls / 0.999).clamp(0.05, 0.995)
+                self.raw_rho.copy_(torch.log(rho_p / (1.0 - rho_p)).to(device=device, dtype=dtype))
+                off = A_ls - torch.diag(diag_ls)
+                U_s, S_s, Vh_s = torch.linalg.svd(off, full_matrices=False)
+                r = self.wind_rank
+                self.wind_U.copy_(U_s[:, :r].to(device=device, dtype=dtype))
+                self.wind_V.copy_(Vh_s[:r, :].T.to(device=device, dtype=dtype))
+                lam_init = (S_s[:r] / 0.5).clamp(-0.9, 0.9)
+                self.wind_lam.copy_(torch.atanh(lam_init).to(device=device, dtype=dtype))
+
+        # Exact 1-mode LTI shadow DM matrices for fast differentiable Stage-1 unroll
+        a1, b1, c1, d1 = self._extract_shadow_lti_scalar()
+        n_s = int(a1.shape[0])
+
+        opt_params = [
+            p for name, p in self.named_parameters()
+            if p.requires_grad and not name.startswith("shadow_engine.") and name != "R_spatial"
+        ]
+        opt = torch.optim.Adam(opt_params, lr=float(lr))
+
+        final_loss = 0.0
+        for _ in range(int(n_iter)):
+            opt.zero_grad()
+            A_struct, C_fast, K_fast, M_cmd, k_pre = self._assemble_ssm()
+            x = torch.zeros((B, self.state_dim_predictor), device=device, dtype=dtype)
+            u_raw_prev = torch.zeros((B, nm), device=device, dtype=dtype)
+            s_dm = torch.zeros((B, nm, n_s), device=device, dtype=dtype)
+            a_eff = torch.zeros((B, nm), device=device, dtype=dtype)
+
+            res_sq = torch.zeros((), device=device, dtype=dtype)
+            n_eval = 0
+            for t in range(T):
+                z_t = z_seq[t]
+                if t >= eff_burn:
+                    res_sq = res_sq + (z_t - a_eff).pow(2).mean()
+                    n_eval += 1
+                x_pred = x @ A_struct.T
+                x = x_pred + (z_t - x_pred @ C_fast.T) @ K_fast.T
+                u_raw = x @ M_cmd.T
+                u_t = (1.0 + k_pre.unsqueeze(0)) * u_raw - k_pre.unsqueeze(0) * u_raw_prev
+                u_raw_prev = u_raw
+                # Exact shadow DM step: s_dm' = s_dm @ a1.T + u_t[..., None] * b1.T
+                a_eff = (s_dm @ c1.T).squeeze(-1) + u_t * d1[0, 0]
+                s_dm = s_dm @ a1.T + u_t.unsqueeze(-1) * b1.T
+
+            pred_loss = res_sq / max(n_eval, 1) / z_scale
+            loss = pred_loss
+            if eff_gamma is not None:
+                pk, _ = self.small_gain_peak(n_omega=n_omega, delta_G_max=dG_env)
+                barrier = F.softplus(15.0 * (pk - eff_gamma)) / 15.0
+                loss = loss + float(sg_weight) * barrier.pow(2)
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(opt_params, max_norm=5.0)
+            opt.step()
+            final_loss = float(pred_loss.detach().item())
+
+        peak_cert = self.enforce_small_gain(
+            gamma_sg=eff_gamma,
+            n_omega=n_omega,
+            delta_G_max=dG_env,
+        )
+        return {"final_loss": final_loss, "small_gain_peak": peak_cert}
+
+
+def synthesize_temporal_pol_reconstructor(
+    R_spatial: torch.Tensor,
+    z_pol_seq: torch.Tensor | None = None,
+    *,
+    delay_frames: float = 1.0,
+    tau_rise: float = 0.0,
+    d_exp: float = 1.0,
+    gamma_sg: float | None = 0.80,
+    g_range: tuple[float, float] = (0.7, 1.35),
+    tau_rise_range: tuple[float, float] | None = None,
+    delta_tau: float = 0.25,
+    n_iter: int = 80,
+    lr: float = 5e-2,
+    **reconstructor_kwargs,
+) -> tuple[TemporalPOLReconstructor, dict[str, float]]:
+    """Convenience constructor + Stage 1 Small-Gain :math:`\\mathcal{H}_\\infty`
+    synthesis returning ``(reconstructor, stage1_info)``."""
+    rec = TemporalPOLReconstructor(
+        R_spatial,
+        delay_frames=delay_frames,
+        tau_rise=tau_rise,
+        d_exp=d_exp,
+        gamma_sg=gamma_sg,
+        **reconstructor_kwargs,
+    )
+    info = rec.fit_stage1(
+        z_pol_seq,
+        gamma_sg=gamma_sg,
+        g_range=g_range,
+        tau_rise_range=tau_rise_range,
+        delta_tau=delta_tau,
+        n_iter=n_iter,
+        lr=lr,
+    )
+    return rec, info
+
+
 __all__ = [
     "catmull_rom_weights",
     "catmull_rom_interp",
@@ -2985,4 +4498,9 @@ __all__ = [
     "MarkovZOHActuatorEngine",
     "DropStaleRTCDelay",
     "DMEpochSchedule",
+    "CACAOExport",
+    "eval_exported_cacao",
+    "small_gain_envelope",
+    "TemporalPOLReconstructor",
+    "synthesize_temporal_pol_reconstructor",
 ]

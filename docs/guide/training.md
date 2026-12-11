@@ -202,27 +202,33 @@ print(evaluation.table())
 The WFS and DM must be in eval mode. The model frame is always noise-free, even when the
 WFS has `useNoise=True`, so measurement noise in the frames is not modelled by the fit.
 
-## Multi-step BPTT, stochastic latency, and DM settling
+## Multi-step BPTT, stochastic latency, and continuous-time DM dynamics
 
 By default `train_many` and `train` detach the closed-loop state between iterations
 (`bptt=False`) and use a fixed scalar delay. For systems with fractional or stochastic
-latency and finite DM actuator settling, pass opt-in temporal modules from
-{mod}`AI4AO.Temporal` (`DifferentiableDelayLine`, `MeanRevertingDelay`,
-`DMSettlingFilter`) and optionally enable cross-step backpropagation (`bptt=True`,
-with `checkpoint_wfs=True` to trade one extra WFS forward for lower activation memory):
+RTC latency and continuous-time ZOH deformable mirror dynamics, pass opt-in temporal
+modules from {mod}`AI4AO.Temporal` (`DropStaleRTCDelay`, `MarkovZOHActuatorEngine`),
+enable cross-step backpropagation (`bptt=True`, optionally with `checkpoint_wfs=True` and
+`rollout_mode="on_sky"` to optimize post-burn-in science residual phase variance plus
+intra-exposure smearing and command slew), and synchronize stochastic latency draws
+automatically across parallel runs in `train_many`:
 
 ```python
-from AI4AO import MeanRevertingDelay, DMSettlingFilter
+from AI4AO import DropStaleRTCDelay, MarkovZOHActuatorEngine
 
-stoch_delay = MeanRevertingDelay(tau_max=3.0, mu_z=0.0, alpha=0.8, sigma_z=0.25, device=device)
-settling = DMSettlingFilter(total_act=int(dm.totalAct.item()), beta=0.75, device=device)
+stoch_delay = DropStaleRTCDelay(
+    tau_min=0.5, tau_max=3.0, mu_z=0.0, alpha=0.8, sigma_z=0.25, device=device
+)
+dm_dynamics = MarkovZOHActuatorEngine(
+    total_act=int(dm.totalAct.item()), tau_rise=0.5, device=device
+)
 
 bptt_net = small_cnn()
 bptt_report = trainer.train_many(
     [TrainingRun("bptt_stoch", bptt_net, recipes=Recipe(lr=3e-4))],
     [Stage(frames=6, closed_loop_iterations=3)],
     delay=stoch_delay,
-    dm_settling=settling,
+    dm_dynamics=dm_dynamics,
     bptt=True,
     checkpoint_wfs=True,
     seed=0,
@@ -232,7 +238,7 @@ bptt_eval = trainer.evaluate_many(
     seeds=(1,),
     n_steps=15,
     delay=stoch_delay,
-    dm_settling=settling,
+    dm_dynamics=dm_dynamics,
     references=("linear",),
     baseline="linear",
 )

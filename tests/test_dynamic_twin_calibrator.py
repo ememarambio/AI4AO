@@ -931,6 +931,182 @@ def test_online_reconstructor_refresh_outperforms_frozen_under_dm_drift(
     )
 
 
+def test_online_temporal_pol_refresh_beats_frozen_and_static_under_dm_drift(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    """Spec scenario: multi-epoch closed-loop turbulent rollout (delay=1.6 frames,
+    tau_rise=0.6 frames) across which physical DM rotationAngle drifts to 8.0 deg
+    and mechCoupling shifts by +0.10. Periodic step_online TemporalPOLReconstructor
+    refresh achieves strictly lower steady-state residual nm RMS than BOTH frozen
+    R_0 AND static spatial-only R_k refresh on identical seeds."""
+    wfs_params = dict(
+        tiny_wfs_params(modulation=3.0),
+        Nres=16,
+        sampling=2.0,
+        D=1.0,
+        centralObstruction=0.2,
+        useNoise=False,
+    )
+    init_mech = 0.30
+    dm_params = dict(
+        tiny_dm_params,
+        Nactuator=5,
+        Nmodes=6,
+        signedAmplitude=1e-5,
+        MechCoupling=init_mech,
+    )
+
+    n_modes = 6
+    B = 6
+    probe_steps = 110
+    eval_steps = 50
+    steps_per_epoch = probe_steps + eval_steps
+    n_epochs = 2
+    total_steps = steps_per_epoch * n_epochs
+    rot_schedule = [4.0, 8.0]
+    mech_schedule = [init_mech + 0.05, init_mech + 0.10]
+    delay_true = 1.6
+    tau_rise_true = 0.6
+    omega_vib = 2.0 * math.pi * 45.0 / 1000.0
+
+    torch.manual_seed(131)
+    base_dm = DeformableMirror(wfs_params, dm_params, device).eval()
+    M2C = base_dm.MakeZernikeM2C(n_modes)
+    probe_std = 0.06
+    with torch.no_grad():
+        A_wind = torch.eye(n_modes, device=device) * 0.96
+        for k in range(0, n_modes - 1, 2):
+            A_wind[k, k + 1] = 0.10
+            A_wind[k + 1, k] = -0.10
+        atmos_z_seq = []
+        az = 0.20 * torch.randn(B, n_modes, device=device)
+        t_grid = torch.arange(total_steps, device=device, dtype=torch.float32)
+        phase0 = 2.0 * math.pi * torch.rand(B, 1, device=device)
+        vib = 0.25 * torch.sin(omega_vib * t_grid.unsqueeze(0) + phase0)
+        for t in range(total_steps):
+            az = az @ A_wind.T + 0.05 * torch.randn(B, n_modes, device=device)
+            zt = az.clone()
+            zt[:, 0] = zt[:, 0] + vib[:, t]
+            atmos_z_seq.append(zt)
+        atmos_z_all = torch.stack(atmos_z_seq, dim=0)  # (total_steps, B, n_modes)
+        atmos_opd_seq = [base_dm(atmos_z_all[t] @ M2C.T) for t in range(total_steps)]
+        probe_seq = probe_std * torch.randn(total_steps, B, n_modes, device=device)
+
+    def _run_mode(mode: str):
+        # mode in {"frozen", "static_online", "temporal_online"}
+        wfs_loop = PyramidWFS(wfs_params, device).eval()
+        dm_phys = DeformableMirror(wfs_params, dm_params, device).eval()
+        dm_twin = DeformableMirror(wfs_params, dm_params, device).eval()
+        cal = DynamicTwinCalibrator(wfs_loop, dm_twin, device)
+        cal.rebuild_reconstruction_matrix(M2C, enable_grad=False)
+
+        acc = ProbeLagAccumulator(
+            L_max=5,
+            n_probes=n_modes,
+            n_modes=n_modes,
+            frame_shape=(wfs_loop.Ndet, wfs_loop.Ndet),
+            probe_std=probe_std,
+            command_sign=-1.0,
+            device=device,
+        )
+        eng_phys = MarkovZOHActuatorEngine(
+            total_act=int(dm_phys.totalAct.item()), tau_rise=tau_rise_true, device=device
+        )
+        eng_shadow = MarkovZOHActuatorEngine(
+            total_act=n_modes, tau_rise=tau_rise_true, device=device
+        )
+        pupil_mask = wfs_loop.pupil.bool()
+
+        temporal_rec = None
+        z_ctrl = torch.zeros(B, n_modes, device=device)
+        a_shadow_prev = torch.zeros(B, n_modes, device=device)
+        opd_dm = torch.zeros(B, wfs_loop.Nres, wfs_loop.Nres, device=device)
+        pol_buf: list[torch.Tensor] = []
+        rms_nm_history = []
+
+        for epoch in range(n_epochs):
+            with torch.no_grad():
+                dm_phys.rotationAngle = torch.tensor([rot_schedule[epoch]], device=device)
+                dm_phys.mechCoupling = torch.tensor([mech_schedule[epoch]], device=device)
+                dm_phys.MakeZonalModes()
+
+            for local_t in range(steps_per_epoch):
+                t = epoch * steps_per_epoch + local_t
+                with torch.no_grad():
+                    residual = atmos_opd_seq[t] - opd_dm
+                    res_p = residual[:, pupil_mask]
+                    res_p = res_p - res_p.mean(dim=-1, keepdim=True)
+                    rms_nm_history.append(float(res_p.pow(2).mean().sqrt().item() * 1e9))
+
+                    frames = wfs_loop(residual)
+                    z_rec = wfs_loop.GetReconstructedOPD(frames)
+                    pol_buf.append((z_rec + a_shadow_prev).detach())
+
+                    if mode == "temporal_online" and temporal_rec is not None:
+                        z_ctrl = temporal_rec(frames)
+                    else:
+                        z_ctrl = 0.99 * z_ctrl + 0.30 * z_rec
+
+                    p_t = probe_seq[t] if local_t < probe_steps else torch.zeros_like(probe_seq[t])
+                    if local_t < probe_steps:
+                        acc.update(frames, p_t, modal_commands=z_ctrl)
+
+                    u_tot_modal = z_ctrl + p_t
+                    a_eff = eng_phys.step(u_tot_modal @ M2C.T, delay=delay_true).a_exp_mean
+                    a_shadow_prev = eng_shadow.step(u_tot_modal, delay=delay_true).a_exp_mean
+                    opd_dm = dm_phys(a_eff)
+
+                if mode in ("static_online", "temporal_online") and local_t == probe_steps - 1:
+                    pol_hist = torch.stack(pol_buf[-probe_steps:], dim=0)
+                    res_step = cal.step_online(
+                        acc,
+                        M2C,
+                        M2C,
+                        active_params=("rotationAngle", "mechCoupling"),
+                        tau_min=0.5,
+                        tau_max=3.5,
+                        init_mu_tau=1.5,
+                        init_tau_rise=0.5,
+                        loop_step_offset=1,
+                        fit_tau_rise=True,
+                        fit_optical_gain=True,
+                        n_iter=70,
+                        lr_dm=1.5e-2,
+                        lr_temporal=5e-2,
+                        lr_gain=5e-2,
+                        rw_weight=1e-4,
+                        reset_accumulator=True,
+                        reconstructor=temporal_rec,
+                        build_temporal_reconstructor=(mode == "temporal_online"),
+                        pol_history=pol_hist if mode == "temporal_online" else None,
+                        gamma_sg=0.80,
+                        g_range=(0.8, 1.2),
+                        tau_rise_range=(0.3, 0.9),
+                        delta_tau=0.2,
+                        stage1_iters=70,
+                        wind_rank=4,
+                        n_vib=1,
+                    )
+                    if mode == "temporal_online":
+                        temporal_rec = res_step.temporal_reconstructor
+                        temporal_rec.reset(batch_size=B)
+
+        tail = rms_nm_history[-eval_steps:]
+        return sum(tail) / len(tail)
+
+    rms_frozen = _run_mode("frozen")
+    rms_static = _run_mode("static_online")
+    rms_temporal = _run_mode("temporal_online")
+
+    assert rms_static < rms_frozen, (
+        f"Static online R_k ({rms_static:.2f} nm) did not beat frozen R_0 ({rms_frozen:.2f} nm)"
+    )
+    assert rms_temporal < rms_static, (
+        f"TemporalPOLReconstructor step_online ({rms_temporal:.2f} nm) did not beat "
+        f"static R_k ({rms_static:.2f} nm) and frozen R_0 ({rms_frozen:.2f} nm)"
+    )
+
+
 # ---------------------------------------------------------------------------
 # MPS float32 compatibility guard
 # ---------------------------------------------------------------------------

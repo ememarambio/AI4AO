@@ -333,6 +333,8 @@ class StepDraw:
     batches: list[dict]          # dataset[0..cl-1]
     frames0_raw: torch.Tensor    # first iteration's WFS frame: depends on the atmosphere only
     frames0: torch.Tensor        # ... preprocessed (with pupil noise)
+    delay_draws: tuple[torch.Tensor, torch.Tensor] | None = None   # shared (A_seq, g_seq) for DropStaleRTCDelay
+    _delay_eps: torch.Tensor | None = None                         # underlying eps for optional pathwise grad
 
 
 # =====================================================================
@@ -463,64 +465,160 @@ class Trainer:
     # -----------------------------------------------------------------
 
     @torch.no_grad()
-    def draw_step(self, closed_loop_iterations):
+    def draw_step(self, closed_loop_iterations, *, delay=None):
         """Everything one optimizer step needs that is model-independent: the atmosphere
-        for every closed-loop iteration and the first iteration's WFS frames (no correction
-        is applied yet, so they don't depend on the model). Shared by every run."""
+        for every closed-loop iteration, the first iteration's WFS frames (no correction
+        is applied yet, so they don't depend on the model), and shared stochastic delay
+        draws ``(A_seq, g_seq)`` when ``delay`` is a :class:`DropStaleRTCDelay`. Shared
+        by every run in :meth:`train_many`."""
         batches = [self.dataset[i] for i in range(closed_loop_iterations)]
         self.wfs.SetPhotonsAndRON(batches[0]["nphotons"], batches[0]["ron"])
         frames0_raw = self.wfs(batches[0]["opd"], batches[0]["pupil"])
-        return StepDraw(batches, frames0_raw, self.framePreprocessor.ProcessFrame(frames0_raw))
+        frames0 = self.framePreprocessor.ProcessFrame(frames0_raw)
+
+        delay_draws = None
+        delay_eps = None
+        if isinstance(delay, DropStaleRTCDelay):
+            B = batches[0]["opd"].shape[0]
+            dtype = delay.mu_z.dtype
+            dev = delay.mu_z.device
+            delay_eps = torch.randn((B, int(closed_loop_iterations)), device=dev, dtype=dtype)
+            A_seq, g_seq = delay.sample_trajectory(
+                int(closed_loop_iterations), batch_size=B, eps=delay_eps
+            )
+            delay_draws = (A_seq.detach(), g_seq.detach())
+
+        return StepDraw(batches, frames0_raw, frames0, delay_draws=delay_draws, _delay_eps=delay_eps)
 
     @staticmethod
     def _is_legacy_delay(delay):
         return isinstance(delay, (int, float)) and not isinstance(delay, bool)
 
     @staticmethod
-    def _open_delay(delay):
-        """Return a per-frame callable ``step(z_in) -> z_delayed`` for temporal
-        delay models (scalar/tensor lag, ``DifferentiableDelayLine``,
-        ``MeanRevertingDelay``, or zero-arg factory)."""
-        if callable(delay) and not isinstance(delay, (DifferentiableDelayLine, MeanRevertingDelay)):
+    def _resolve_dynamics(dm_dynamics=None, dm_settling=None):
+        if dm_dynamics is not None and dm_settling is not None:
+            raise ValueError("Pass only one of dm_dynamics or dm_settling (alias), not both.")
+        return dm_dynamics if dm_dynamics is not None else dm_settling
+
+    @staticmethod
+    def _delay_bounds(delay_obj) -> tuple[float, float]:
+        """Return ``(min_delay, max_delay)`` in frames for rollout burn-in validation."""
+        if isinstance(delay_obj, DropStaleRTCDelay):
+            return float(delay_obj.tau_min), float(delay_obj.tau_max)
+        if torch.is_tensor(delay_obj):
+            d_cpu = delay_obj.detach().cpu()
+            return float(d_cpu.min().item()), float(d_cpu.max().item())
+        if isinstance(delay_obj, (int, float)) and not isinstance(delay_obj, bool):
+            v = float(delay_obj)
+            return v, v
+        return 0.0, 0.0
+
+    def _prepare_temporal_plant(self, delay, dm_dynamics, n_steps: int, batch_size: int, work_dtype, draw=None, *, bptt: bool = False, delay_offset: float = 0.0):
+        """Prepare ``(engine, A_seq, g_seq, resolved_delay_obj)`` for ZOH rollout."""
+        if callable(delay) and not isinstance(delay, DropStaleRTCDelay):
             delay_obj = delay()
         else:
             delay_obj = delay
 
-        if isinstance(delay_obj, DifferentiableDelayLine):
-            delay_obj.reset()
-            return lambda z_in: delay_obj.step(z_in)
-
-        if isinstance(delay_obj, MeanRevertingDelay):
-            delay_obj.reset()
-            d_max = max(4, int(math.ceil(float(delay_obj.tau_max))) + 2)
-            dline = DifferentiableDelayLine(D_max=d_max)
-            return lambda z_in: dline.step(z_in, tau=delay_obj.step(batch_size=z_in.shape[0]))
-
-        if torch.is_tensor(delay_obj):
-            max_lag = float(delay_obj.detach().max().item())
-        elif isinstance(delay_obj, (int, float)) and not isinstance(delay_obj, bool):
-            max_lag = float(delay_obj)
+        total_act = int(self.dm.totalAct.item())
+        if dm_dynamics is None:
+            engine = MarkovZOHActuatorEngine(
+                total_act=total_act,
+                tau_rise=0.0,
+                device=self.device,
+                dtype=work_dtype,
+            )
+        elif isinstance(dm_dynamics, MarkovZOHActuatorEngine):
+            engine = dm_dynamics
+            engine.reset()
         else:
             raise TypeError(
-                f"delay must be None, numeric, Tensor, DifferentiableDelayLine, "
-                f"MeanRevertingDelay, or a zero-arg factory, got {type(delay_obj).__name__}"
+                f"dm_dynamics must be None or MarkovZOHActuatorEngine, got {type(dm_dynamics).__name__}"
             )
-        d_max = max(4, int(math.ceil(max_lag)) + 2)
-        dline = DifferentiableDelayLine(D_max=d_max, tau=delay_obj)
-        return lambda z_in: dline.step(z_in)
+
+        t_idx = torch.arange(n_steps, device=self.device, dtype=work_dtype).unsqueeze(0)
+        if isinstance(delay_obj, DropStaleRTCDelay):
+            needs_grad = bptt and any(p.requires_grad for p in delay_obj.parameters())
+            if draw is not None and draw.delay_draws is not None and not needs_grad:
+                A_seq = draw.delay_draws[0].to(device=self.device, dtype=work_dtype)
+                g_seq = draw.delay_draws[1].to(device=self.device, dtype=work_dtype)
+            elif draw is not None and draw._delay_eps is not None and needs_grad:
+                A_seq, g_seq = delay_obj.sample_trajectory(
+                    n_steps, batch_size=batch_size, eps=draw._delay_eps
+                )
+                A_seq = A_seq.to(device=self.device, dtype=work_dtype)
+                g_seq = g_seq.to(device=self.device, dtype=work_dtype)
+            else:
+                A_seq, g_seq = delay_obj.sample_trajectory(n_steps, batch_size=batch_size)
+                A_seq = A_seq.to(device=self.device, dtype=work_dtype)
+                g_seq = g_seq.to(device=self.device, dtype=work_dtype)
+            if delay_offset != 0.0:
+                A_seq = A_seq + float(delay_offset)
+        elif torch.is_tensor(delay_obj):
+            d_t = delay_obj.to(device=self.device, dtype=work_dtype)
+            if d_t.ndim == 0:
+                d_grid = d_t.expand(batch_size, n_steps)
+            elif d_t.ndim == 1 and d_t.shape[0] == batch_size:
+                d_grid = d_t.unsqueeze(1).expand(batch_size, n_steps)
+            elif d_t.ndim == 1 and d_t.shape[0] == n_steps:
+                d_grid = d_t.unsqueeze(0).expand(batch_size, n_steps)
+            elif d_t.ndim == 2:
+                d_grid = torch.broadcast_to(d_t, (batch_size, n_steps))
+            else:
+                raise ValueError(f"Unsupported delay tensor shape {tuple(d_t.shape)}")
+            A_seq = t_idx + d_grid + float(delay_offset)
+            g_seq = torch.ones((batch_size, n_steps), device=self.device, dtype=work_dtype)
+        elif isinstance(delay_obj, (int, float)) and not isinstance(delay_obj, bool):
+            d_val = max(float(delay_obj) + float(delay_offset), 0.0)
+            A_seq = (t_idx + d_val).expand(batch_size, n_steps)
+            g_seq = torch.ones((batch_size, n_steps), device=self.device, dtype=work_dtype)
+        else:
+            raise TypeError(
+                f"delay must be None, numeric, Tensor, DropStaleRTCDelay, or a zero-arg factory, "
+                f"got {type(delay_obj).__name__}"
+            )
+
+        return engine, A_seq, g_seq, delay_obj
 
     def closed_loop_loss(self, model, loss_fn, draw, delay=None, track_ideal=False, *,
-                         bptt=False, checkpoint_wfs=False, dm_settling=None):
-        """One model's closed loop on a pre-drawn step. Returns (loss, ideal_loss), both
-        averaged over the closed-loop iterations; ideal_loss is None unless track_ideal.
-        The loop delay `delay` (frames, may be fractional) follows DelayLine's convention
-        when numeric; it may also be a `DifferentiableDelayLine`, `MeanRevertingDelay`,
-        lag tensor, or zero-arg factory. None (default) is the dataset's
-        LoopParams["delayFrames"]. With `bptt=True`, gradients flow across closed-loop
-        iterations through the DM, WFS, and frame preprocessor (using gradient
-        checkpointing when `checkpoint_wfs=True`)."""
+                         bptt=False, checkpoint_wfs=False, dm_dynamics=None, dm_settling=None,
+                         rollout_mode="instantaneous", burn_in=None, slew_weight=0.0,
+                         intra_exp_weight=1.0, domain_randomizer=None):
+        """One model's closed loop on a pre-drawn step. Returns ``(loss, ideal_loss)``.
+
+        Supports two rollout modes:
+
+        - ``rollout_mode="instantaneous"`` (default): evaluates ``loss_fn`` on
+          every iteration's instantaneous correction. With ``bptt=False``,
+          scalar ``delay``, no ``dm_dynamics``, and non-``direct_command``
+          models, executes the exact legacy ``DelayLine`` path bit-identically.
+        - ``rollout_mode="on_sky"``: evaluates post-burn-in (``i >= burn_in``)
+          pupil-masked piston-removed science residual phase variance (``rad^2``)
+          plus analytical intra-exposure OPD variance from ``a_exp_var`` and
+          command slew penalty ``slew_weight * (u_i - u_{i-1})^2``, skipping the
+          terminal model evaluation when its command cannot arrive before rollout
+          end. Raises ``ValueError`` if ``closed_loop_iterations < burn_in + 1``.
+
+        Calls ``model.reset()`` at rollout start if present, and dispatches
+        ``u_modal = z_output`` directly into the ZOH plant when
+        ``getattr(model, "direct_command", False)`` is ``True``.
+        """
+        if rollout_mode not in ("instantaneous", "on_sky"):
+            raise ValueError(f"rollout_mode must be 'instantaneous' or 'on_sky', got {rollout_mode!r}")
+
+        eff_dynamics = self._resolve_dynamics(dm_dynamics, dm_settling)
         delay = self._resolve_delay(delay)
-        if not bptt and dm_settling is None and self._is_legacy_delay(delay):
+        direct_cmd = bool(getattr(model, "direct_command", False))
+        if hasattr(model, "reset") and callable(model.reset):
+            model.reset()
+
+        if (
+            rollout_mode == "instantaneous"
+            and not bptt
+            and eff_dynamics is None
+            and not direct_cmd
+            and self._is_legacy_delay(delay)
+        ):
             M2C_T = self.M2C.T
             gain, leak = draw.batches[0]["loop_gain"], draw.batches[0]["loop_leak"]
             n = len(draw.batches)
@@ -556,6 +654,7 @@ class Trainer:
             return total, ideal
 
         opd0 = draw.batches[0]["opd"]
+        B = opd0.shape[0]
         work_dtype = opd0.dtype
         M2C_T = self.M2C.T
         if M2C_T.dtype != work_dtype:
@@ -570,12 +669,49 @@ class Trainer:
             leak = leak.to(dtype=work_dtype)
         n = len(draw.batches)
 
-        z_estimated = torch.zeros(opd0.shape[0], z_inv.shape[-1], device=self.device, dtype=work_dtype)
+        # Optional per-draw domain randomization overrides
+        dr = domain_randomizer(draw) if callable(domain_randomizer) else None
+        delay_offset = float(dr.get("delay_offset", 0.0)) if isinstance(dr, dict) else 0.0
+        tau_rise_override = dr.get("tau_rise", None) if isinstance(dr, dict) else None
+        optical_gain_override = dr.get("optical_gain", None) if isinstance(dr, dict) else None
+
+        engine, A_seq, g_seq, delay_obj = self._prepare_temporal_plant(
+            delay,
+            eff_dynamics,
+            n_steps=n,
+            batch_size=B,
+            work_dtype=work_dtype,
+            draw=draw,
+            bptt=bptt,
+            delay_offset=delay_offset,
+        )
+
+        # Validate burn-in for on_sky rollout mode
+        if rollout_mode == "on_sky":
+            min_d, max_d = self._delay_bounds(delay_obj)
+            eff_burn_in = int(math.floor(max(max_d + delay_offset, 0.0))) + 1 if burn_in is None else int(burn_in)
+            if eff_burn_in < 0:
+                raise ValueError(f"burn_in must be >= 0, got {eff_burn_in}")
+            if n < eff_burn_in + 1:
+                raise ValueError(
+                    f"rollout_mode='on_sky' requires closed_loop_iterations ({n}) >= "
+                    f"burn_in + 1 ({eff_burn_in + 1}) so post-burn-in frames carry causal gradients."
+                )
+            skip_terminal_model = (min_d + delay_offset >= 1.0) or (eff_burn_in >= 1)
+            wl_mean = float(torch.as_tensor(self.wfs.wavelength).detach().cpu().double().reshape(-1).mean().item())
+            k_sq = (2.0 * math.pi / wl_mean) ** 2
+        else:
+            eff_burn_in = 0
+            skip_terminal_model = False
+            k_sq = 1.0
+
+        z_estimated = torch.zeros(B, z_inv.shape[-1], device=self.device, dtype=work_dtype)
         opd_reconstructed = torch.zeros_like(opd0)
-        delay_step = self._open_delay(delay)
-        if dm_settling is not None:
-            dm_settling.reset()
-        total, ideal = 0, (0 if track_ideal else None)
+        last_a_var = None
+        prev_u_modal = None
+        total = torch.zeros((), device=self.device, dtype=work_dtype)
+        ideal = torch.zeros((), device=self.device, dtype=work_dtype) if track_ideal else None
+        n_scored = 0
 
         def _wfs_and_preprocess(res_opd, pup):
             wf = self.wfs(res_opd, pup)
@@ -602,63 +738,143 @@ class Trainer:
                 return _grad_checkpoint(_fn, res_opd, pup, use_reentrant=False)
             return _grad_checkpoint(_wfs_and_preprocess, res_opd, pup, use_reentrant=False)
 
+        def _model_input(wfs_fr, prep_fr):
+            if (
+                getattr(model, "ref_signal", None) is not None
+                and hasattr(model, "n_signals")
+                and wfs_fr.shape[-2] * wfs_fr.shape[-1] == model.n_signals
+            ):
+                return wfs_fr
+            return prep_fr
+
         for i, batch in enumerate(draw.batches):
             opd_gt, pupil = batch["opd"], batch["pupil"]
+            is_terminal_skip = (rollout_mode == "on_sky") and skip_terminal_model and (i == n - 1)
+
             if bptt:
                 residual_opd = opd_gt - opd_reconstructed
-                Ze = residual_opd.flatten(start_dim=-2) @ z_inv
-                if i == 0:
-                    wfs_frames, frames = draw.frames0_raw, draw.frames0
-                elif checkpoint_wfs:
-                    wfs_frames, frames = _wfs_and_preprocess_ckpt(residual_opd, pupil)
-                else:
-                    wfs_frames, frames = _wfs_and_preprocess(residual_opd, pupil)
-            else:
-                with torch.no_grad():
-                    residual_opd = opd_gt - opd_reconstructed
+                if not is_terminal_skip:
                     Ze = residual_opd.flatten(start_dim=-2) @ z_inv
                     if i == 0:
                         wfs_frames, frames = draw.frames0_raw, draw.frames0
+                    elif checkpoint_wfs:
+                        wfs_frames, frames = _wfs_and_preprocess_ckpt(residual_opd, pupil)
                     else:
-                        wfs_frames = self.wfs(residual_opd, pupil)
-                        frames = self.framePreprocessor.ProcessFrame(wfs_frames)
-
-            z_output = model(frames)
-            corrected = residual_opd - self.dm(z_output @ M2C_T)
-            total = total + loss_fn(Ze, z_output, pupil, residual_opd, corrected, wfs_frames) / n
-
-            if track_ideal:
-                with torch.no_grad():
-                    res_det = residual_opd.detach()
-                    ze_det = Ze.detach()
-                    wf_det = wfs_frames.detach()
-                    ideal_corrected = res_det - self.dm(ze_det @ M2C_T)
-                    ideal = ideal + loss_fn(ze_det, ze_det, pupil, res_det, ideal_corrected, wf_det) / n
-
-            if bptt:
-                z_delayed = delay_step(z_output)
-                z_estimated = z_estimated * leak + gain * z_delayed
-                u_act = z_estimated @ M2C_T
-                a_act = dm_settling.step(u_act) if dm_settling is not None else u_act
-                opd_reconstructed = self.dm(a_act)
+                        wfs_frames, frames = _wfs_and_preprocess(residual_opd, pupil)
             else:
                 with torch.no_grad():
-                    z_delayed = delay_step(z_output.detach())
-                    z_estimated = z_estimated * leak + gain * z_delayed
-                    u_act = z_estimated @ M2C_T
-                    a_act = dm_settling.step(u_act) if dm_settling is not None else u_act
-                    opd_reconstructed = self.dm(a_act)
+                    residual_opd = opd_gt - opd_reconstructed
+                    if not is_terminal_skip:
+                        Ze = residual_opd.flatten(start_dim=-2) @ z_inv
+                        if i == 0:
+                            wfs_frames, frames = draw.frames0_raw, draw.frames0
+                        else:
+                            wfs_frames = self.wfs(residual_opd, pupil)
+                            frames = self.framePreprocessor.ProcessFrame(wfs_frames)
+
+            if rollout_mode == "on_sky":
+                if i >= eff_burn_in:
+                    mask_f = (pupil > 0).to(work_dtype)
+                    n_pup = mask_f.sum(dim=(-2, -1), keepdim=True).clamp_min(1.0)
+                    mean_p = (residual_opd * mask_f).sum(dim=(-2, -1), keepdim=True) / n_pup
+                    centered = (residual_opd - mean_p) * mask_f
+                    sci_var = centered.pow(2).sum(dim=(-2, -1)) / n_pup.squeeze(-1).squeeze(-1)  # (B,) m^2
+                    step_loss = (k_sq * sci_var).mean()
+                    if float(intra_exp_weight) > 0.0 and last_a_var is not None:
+                        if_sq = self.dm.IF.to(device=self.device, dtype=work_dtype).pow(2)
+                        pup0 = mask_f[0]
+                        pup_mean_if_sq = (if_sq * pup0.unsqueeze(0)).sum(dim=(-2, -1)) / pup0.sum().clamp_min(1.0)
+                        intra_var = (last_a_var * pup_mean_if_sq.unsqueeze(0)).sum(dim=-1)
+                        step_loss = step_loss + float(intra_exp_weight) * (k_sq * intra_var).mean()
+                    total = total + step_loss
+                    n_scored += 1
+
+                    if track_ideal:
+                        with torch.no_grad():
+                            ideal_res = opd_gt - self.dm((opd_gt.flatten(start_dim=-2) @ z_inv) @ M2C_T)
+                            m_i = (ideal_res * mask_f).sum(dim=(-2, -1), keepdim=True) / n_pup
+                            c_i = (ideal_res - m_i) * mask_f
+                            i_var = c_i.pow(2).sum(dim=(-2, -1)) / n_pup.squeeze(-1).squeeze(-1)
+                            ideal = ideal + (k_sq * i_var).mean()
+
+                if is_terminal_skip:
+                    break
+
+                z_output = model(_model_input(wfs_frames, frames))
+                if optical_gain_override is not None:
+                    z_output = z_output * float(optical_gain_override)
+            else:
+                z_output = model(_model_input(wfs_frames, frames))
+                if optical_gain_override is not None:
+                    z_output = z_output * float(optical_gain_override)
+                corrected = residual_opd - self.dm(z_output @ M2C_T)
+                total = total + loss_fn(Ze, z_output, pupil, residual_opd, corrected, wfs_frames) / n
+                if track_ideal:
+                    with torch.no_grad():
+                        res_det = residual_opd.detach()
+                        ze_det = Ze.detach()
+                        wf_det = wfs_frames.detach()
+                        ideal_corrected = res_det - self.dm(ze_det @ M2C_T)
+                        ideal = ideal + loss_fn(ze_det, ze_det, pupil, res_det, ideal_corrected, wf_det) / n
+
+            # Advance command -> MarkovZOHActuatorEngine -> DM
+            if bptt:
+                if direct_cmd:
+                    u_modal = z_output
+                else:
+                    z_estimated = z_estimated * leak + gain * z_output
+                    u_modal = z_estimated
+                if rollout_mode == "on_sky" and float(slew_weight) > 0.0 and prev_u_modal is not None:
+                    total = total + float(slew_weight) * (u_modal - prev_u_modal).pow(2).mean()
+                prev_u_modal = u_modal
+                u_act = u_modal @ M2C_T
+                zoh_out = engine.step(
+                    u_act,
+                    arrival=A_seq[:, i],
+                    preemption=g_seq[:, i],
+                    tau_rise=tau_rise_override,
+                )
+                last_a_var = zoh_out.a_exp_var
+                opd_reconstructed = self.dm(zoh_out.a_exp_mean)
+            else:
+                with torch.no_grad():
+                    if direct_cmd:
+                        u_modal = z_output.detach()
+                    else:
+                        z_estimated = z_estimated * leak + gain * z_output.detach()
+                        u_modal = z_estimated
+                    prev_u_modal = u_modal
+                    u_act = u_modal @ M2C_T
+                    zoh_out = engine.step(
+                        u_act,
+                        arrival=A_seq[:, i],
+                        preemption=g_seq[:, i],
+                        tau_rise=tau_rise_override,
+                    )
+                    last_a_var = zoh_out.a_exp_var
+                    opd_reconstructed = self.dm(zoh_out.a_exp_mean)
+
+        if rollout_mode == "on_sky" and n_scored > 0:
+            total = total / float(n_scored)
+            if track_ideal and ideal is not None:
+                ideal = ideal / float(n_scored)
         return total, ideal
 
     def _train_step(self, run, optimizer, scheduler, draw, delay, global_step, *,
-                    bptt=False, checkpoint_wfs=False, dm_settling=None):
+                    bptt=False, checkpoint_wfs=False, dm_dynamics=None, dm_settling=None,
+                    rollout_mode="instantaneous", burn_in=None, slew_weight=0.0,
+                    intra_exp_weight=1.0, domain_randomizer=None):
         log = run.diagnostics is not None and global_step % run.log_every == 0
         # CNNDiagnostics contract: backward() and step() inside the capture block
         with (run.diagnostics.capture(activations=False) if log else nullcontext()):
             loss_fn = run.loss if run.loss is not None else self.loss
             loss, ideal = self.closed_loop_loss(
                 run.model, loss_fn, draw, delay, run.track_ideal,
-                bptt=bptt, checkpoint_wfs=checkpoint_wfs, dm_settling=dm_settling,
+                bptt=bptt, checkpoint_wfs=checkpoint_wfs,
+                dm_dynamics=dm_dynamics, dm_settling=dm_settling,
+                rollout_mode=rollout_mode, burn_in=burn_in,
+                slew_weight=slew_weight, intra_exp_weight=intra_exp_weight,
+                domain_randomizer=domain_randomizer,
             )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -669,7 +885,7 @@ class Trainer:
             scheduler.step()
         return loss.detach(), ideal
 
-    def _validate(self, runs, stages, default_recipe):
+    def _validate(self, runs, stages, default_recipe, *, rollout_mode="instantaneous"):
         if not runs:
             raise ValueError("train_many needs at least one TrainingRun")
         if not stages:
@@ -689,7 +905,7 @@ class Trainer:
         if duplicates:
             raise ValueError(f"several runs share an output path: {duplicates}")
         for r in runs:
-            if r.loss is None and self.loss is None:
+            if rollout_mode != "on_sky" and r.loss is None and self.loss is None:
                 raise ValueError(f"run {r.name!r} has no loss, and the trainer has none either")
             if isinstance(r.recipes, (list, tuple)) and len(r.recipes) != len(stages):
                 raise ValueError(f"run {r.name!r}: {len(r.recipes)} recipes for {len(stages)} stages")
@@ -703,37 +919,20 @@ class Trainer:
 
     def train_many(self, runs, stages, *, default_recipe=Recipe(), delay=None, seed=None,
                    skip_trained=False, print_every=None, time_runs=False,
-                   bptt=False, checkpoint_wfs=False, dm_settling=None):
+                   bptt=False, checkpoint_wfs=False, dm_dynamics=None, dm_settling=None,
+                   rollout_mode="instantaneous", burn_in=None, slew_weight=0.0,
+                   intra_exp_weight=1.0, domain_randomizer=None):
         """Train every run on the same draws, stage by stage, one graph alive at a time.
 
-        dm and wfs are put in eval mode: the twin is frozen while the networks train.
-        Shared between runs: the atmosphere and the first closed-loop iteration's frames.
-        Not shared: WFS/preprocessing noise in iterations i > 0, drawn per model (same
-        statistics, different draws). Every run gets a fresh AdamW (and scheduler) per
-        stage from its recipe: continuing a network means new recipes on loaded weights.
-
-        What happens to each run (Ideas/28):
-
-        1. Skip: with skip_trained=True, a run whose `output` exists is loaded from it and
-           not trained, whatever its `init`. Only the output decides.
-        2. Start: otherwise, a run whose `init` exists loads it first and continues from
-           it. A run with no `init`, or whose `init` doesn't exist (a printed note says
-           so), trains from the model's current in-memory weights: scratch for a freshly
-           built model.
-        3. Save: after the last stage, the final weights (state_dict only) go to `output`,
-           overwriting it. Nothing is written if training is interrupted.
-
-        Weights that don't fit the model (from `init` or a skip target) always raise.
-        Every run prints one line saying which of these happened.
-
-        `delay` is the loop delay in frames (DelayLine's convention); None (default) is
-        the dataset's LoopParams["delayFrames"], the same delay evaluate_many uses.
-        `seed` (optional) is applied once with seed_everything before the first draw.
-        With `time_runs`, CUDA or MPS is synchronized around every step to time each run.
-        Returns a TrainingReport.
+        dm and wfs (plus any temporal twin modules ``delay`` / ``dm_dynamics``) stay
+        frozen during training so their parameters never accumulate leaked ``.grad``
+        buffers. Shared between runs: the atmosphere, the first closed-loop
+        iteration's frames, and any stochastic :class:`DropStaleRTCDelay` latency
+        trajectories drawn in :meth:`draw_step`.
         """
         runs, stages = list(runs), list(stages)
-        self._validate(runs, stages, default_recipe)
+        eff_dynamics = self._resolve_dynamics(dm_dynamics, dm_settling)
+        self._validate(runs, stages, default_recipe, rollout_mode=rollout_mode)
         delay = self._resolve_delay(delay)
         t_start = time.perf_counter()
         self.refresh()
@@ -782,45 +981,64 @@ class Trainer:
         if todo and seed is not None:
             seed_everything(seed)
 
-        global_step = 0
-        for k, stage in enumerate(stages if todo else []):
-            opt, sched = {}, {}
-            for r in todo:
-                r.model.train()
-                recipe = r.recipe_for(k, default_recipe)
-                opt[r.name] = make_optimizer(r.model, recipe)
-                sched[r.name] = make_scheduler(opt[r.name], recipe, stage.steps)
-            loss = {r.name: torch.zeros(stage.steps, device=self.device) for r in todo}
-            ideal = {r.name: torch.zeros(stage.steps, device=self.device) for r in todo if r.track_ideal}
-            lr = {r.name: [] for r in todo}
+        # Isolate frozen twin parameters so backward never leaks .grad onto them
+        twin_modules = [m for m in (self.wfs, self.dm, self._camera, delay, eff_dynamics) if isinstance(m, nn.Module)]
+        saved_req_grad: list[tuple[nn.Parameter, bool]] = []
+        seen_ids: set[int] = set()
+        for mod in twin_modules:
+            for p in mod.parameters():
+                if id(p) not in seen_ids:
+                    seen_ids.add(id(p))
+                    saved_req_grad.append((p, p.requires_grad))
+                    p.requires_grad_(False)
+                    p.grad = None
 
-            bar = tqdm(range(stage.steps), desc=f"stage {k + 1}/{len(stages)}")
-            every = print_every or max(1, stage.steps // 100)
-            for step in bar:
-                sync(); t0 = time.perf_counter()
-                draw = self.draw_step(stage.closed_loop_iterations)
-                sync(); draw_seconds += time.perf_counter() - t0
+        try:
+            global_step = 0
+            for k, stage in enumerate(stages if todo else []):
+                opt, sched = {}, {}
                 for r in todo:
-                    lr[r.name].append([g["lr"] for g in opt[r.name].param_groups])  # lr used by this step
-                    t0 = time.perf_counter()
-                    loss[r.name][step], ideal_loss = self._train_step(
-                        r, opt[r.name], sched[r.name], draw, delay, global_step,
-                        bptt=bptt, checkpoint_wfs=checkpoint_wfs, dm_settling=dm_settling)
+                    r.model.train()
+                    recipe = r.recipe_for(k, default_recipe)
+                    opt[r.name] = make_optimizer(r.model, recipe)
+                    sched[r.name] = make_scheduler(opt[r.name], recipe, stage.steps)
+                loss = {r.name: torch.zeros(stage.steps, device=self.device) for r in todo}
+                ideal = {r.name: torch.zeros(stage.steps, device=self.device) for r in todo if r.track_ideal}
+                lr = {r.name: [] for r in todo}
+
+                bar = tqdm(range(stage.steps), desc=f"stage {k + 1}/{len(stages)}")
+                every = print_every or max(1, stage.steps // 100)
+                for step in bar:
+                    sync(); t0 = time.perf_counter()
+                    draw = self.draw_step(stage.closed_loop_iterations, delay=delay)
+                    sync(); draw_seconds += time.perf_counter() - t0
+                    for r in todo:
+                        lr[r.name].append([g["lr"] for g in opt[r.name].param_groups])  # lr used by this step
+                        t0 = time.perf_counter()
+                        loss[r.name][step], ideal_loss = self._train_step(
+                            r, opt[r.name], sched[r.name], draw, delay, global_step,
+                            bptt=bptt, checkpoint_wfs=checkpoint_wfs, dm_dynamics=eff_dynamics,
+                            rollout_mode=rollout_mode, burn_in=burn_in,
+                            slew_weight=slew_weight, intra_exp_weight=intra_exp_weight,
+                            domain_randomizer=domain_randomizer)
+                        if r.track_ideal and ideal_loss is not None:
+                            ideal[r.name][step] = ideal_loss.detach()
+                        if time_runs:
+                            sync(); history[r.name].seconds += time.perf_counter() - t0
+                    global_step += 1
+                    if step % every == 0 or step == stage.steps - 1:
+                        window = slice(max(0, step - every + 1), step + 1)
+                        bar.set_postfix({n: float(l[window].mean()) for n, l in loss.items()})
+                for r in todo:
+                    h = history[r.name]
+                    h.loss.append(loss[r.name])
+                    h.lr.append(torch.tensor(lr[r.name], dtype=torch.float64)
+                                .reshape(stage.steps, len(opt[r.name].param_groups)))
                     if r.track_ideal:
-                        ideal[r.name][step] = ideal_loss.detach()
-                    if time_runs:
-                        sync(); history[r.name].seconds += time.perf_counter() - t0
-                global_step += 1
-                if step % every == 0 or step == stage.steps - 1:
-                    window = slice(max(0, step - every + 1), step + 1)
-                    bar.set_postfix({n: float(l[window].mean()) for n, l in loss.items()})
-            for r in todo:
-                h = history[r.name]
-                h.loss.append(loss[r.name])
-                h.lr.append(torch.tensor(lr[r.name], dtype=torch.float64)
-                            .reshape(stage.steps, len(opt[r.name].param_groups)))
-                if r.track_ideal:
-                    h.loss_ideal.append(ideal[r.name])
+                        h.loss_ideal.append(ideal[r.name])
+        finally:
+            for p, orig_rg in saved_req_grad:
+                p.requires_grad_(orig_rg)
 
         for r in todo:
             if r.output is not None:
@@ -831,26 +1049,23 @@ class Trainer:
 
     def train(self, training_steps=1000, closed_loop_iterations=1, *, recipe=Recipe(), init=None,
               output=None, skip_trained=False, delay=None, diagnostics=None, log_every=250,
-              track_ideal=True, bptt=False, checkpoint_wfs=False, dm_settling=None):
+              track_ideal=True, bptt=False, checkpoint_wfs=False, dm_dynamics=None,
+              dm_settling=None, rollout_mode="instantaneous", burn_in=None,
+              slew_weight=0.0, intra_exp_weight=1.0, domain_randomizer=None):
         """Train self.phaseReconstructor for training_steps // closed_loop_iterations
         optimizer steps (training_steps counts simulated frames), with a fresh AdamW and
-        scheduler built from `recipe`. Single-network wrapper of train_many: `init`,
-        `output` and `skip_trained` follow its run rules (load `init` if it exists and
-        continue from it; write the final weights to `output`; with skip_trained, load an
-        existing `output` and don't train). dm and wfs are put in eval mode (the twin is
-        frozen). The constant-lr AdamW of the old notebooks is
-        recipe=Recipe(lr=lr, schedule="constant").
-
-        Returns (loss_tracker, loss_tracker_ideal), the latter None unless track_ideal; both
-        are NaN when the run was skipped. The full TrainingReport is kept in
-        self.last_report."""
+        scheduler built from `recipe`. Single-network wrapper of train_many."""
         self._require_reconstructor("train")
         run = TrainingRun("model", self.phaseReconstructor, recipes=recipe, loss=self.loss,
                           diagnostics=diagnostics, log_every=log_every, init=init, output=output,
                           track_ideal=track_ideal)
         report = self.train_many([run], [Stage(training_steps, closed_loop_iterations)], delay=delay,
                                  skip_trained=skip_trained, bptt=bptt,
-                                 checkpoint_wfs=checkpoint_wfs, dm_settling=dm_settling)
+                                 checkpoint_wfs=checkpoint_wfs, dm_dynamics=dm_dynamics,
+                                 dm_settling=dm_settling, rollout_mode=rollout_mode,
+                                 burn_in=burn_in, slew_weight=slew_weight,
+                                 intra_exp_weight=intra_exp_weight,
+                                 domain_randomizer=domain_randomizer)
         h = report.runs["model"]
         self.last_report = report
         return h.loss[0], (h.loss_ideal[0] if track_ideal else None)
@@ -860,11 +1075,23 @@ class Trainer:
     # -----------------------------------------------------------------
 
     def as_reconstructor(self, r):
-        """nn.Module -> put in eval mode and fed preprocessed frames (no pupil noise);
+        """nn.Module -> put in eval mode and fed preprocessed frames (or raw frames
+        when a raw-frame module such as ``TemporalPOLReconstructor`` expects them);
         any other callable (wfs_frames, residual_opd) -> modal coefficients is used as is."""
         if isinstance(r, nn.Module):
             r.eval()
-            return lambda wfs_frames, residual_opd: r(self.framePreprocessor.ProcessFrame(wfs_frames, False))
+
+            def _wrapped(wfs_frames, residual_opd):
+                if (
+                    getattr(r, "ref_signal", None) is not None
+                    and hasattr(r, "n_signals")
+                    and wfs_frames.shape[-2] * wfs_frames.shape[-1] == r.n_signals
+                ):
+                    return r(wfs_frames)
+                return r(self.framePreprocessor.ProcessFrame(wfs_frames, False))
+
+            _wrapped._module = r
+            return _wrapped
         return r
 
     def linear_reconstructor(self):
@@ -883,38 +1110,40 @@ class Trainer:
     @torch.no_grad()
     def _rollout(self, reconstruct, dataset, n_steps, delay=None, gain=None, leak=None,
                  loop_start=0.2, record_start=0.3, keep_trajectories=False,
-                 psf_sampling=4, psf_fov=20, *, dm_settling=None):
-        """Closed-loop rollout of `reconstruct(wfs_frames, residual_opd) -> modes`.
+                 psf_sampling=4, psf_fov=20, *, dm_dynamics=None, dm_settling=None):
+        """Closed-loop rollout of ``reconstruct(wfs_frames, residual_opd) -> modes``."""
+        eff_dynamics = self._resolve_dynamics(dm_dynamics, dm_settling)
+        mod = getattr(reconstruct, "_module", reconstruct)
+        if hasattr(mod, "reset") and callable(mod.reset):
+            mod.reset()
+        direct_cmd = bool(getattr(mod, "direct_command", False))
 
-        The integrator runs for i > loop_start * n_steps. Metrics are accumulated on the
-        fly over frames i >= int(record_start * n_steps), over the telescope aperture
-        (wfs.pupil, central obstruction excluded: the OPD behind it is neither sensed
-        nor seen by the science path, so it must not count):
-        nm_rms (residual OPD, nm RMS), strehl (PSF peak / diffraction-limited peak, mean,
-        from self.camera at psf_sampling and psf_fov) and strehl_marechal (exp(-mean
-        per-frame, per-sample piston-free residual phase variance), at the camera
-        wavelength, the band mean if polychromatic). With
-        record_start <= loop_start the first recorded frames are uncorrected (the old
-        evaluate window, loop_start=0.3). Returns (metrics, EvaluationResult or None);
-        the trajectories are stacked only when keep_trajectories."""
         M2C_T = self.M2C.T
         batch = dataset[0]
         opd_gt, pupil_gt = batch["opd"], batch["pupil"]
+        B = opd_gt.shape[0]
+        work_dtype = opd_gt.dtype
         gain = gain if gain is not None else batch["loop_gain"]
         leak = leak if leak is not None else batch["loop_leak"]
         self.wfs.SetPhotonsAndRON(batch["nphotons"], batch["ron"])
-        z_estimated = torch.zeros(opd_gt.shape[0], self.z_inv.shape[-1], device=self.device, dtype=opd_gt.dtype)
+        z_estimated = torch.zeros(B, self.z_inv.shape[-1], device=self.device, dtype=work_dtype)
         opd_reconstructed = torch.zeros_like(opd_gt)
         resolved_delay = self._resolve_delay(delay, dataset)
-        use_legacy = dm_settling is None and self._is_legacy_delay(resolved_delay)
+        use_legacy = eff_dynamics is None and not direct_cmd and self._is_legacy_delay(resolved_delay)
         if use_legacy:
             line = DelayLine(resolved_delay)
-            delay_step = None
+            engine = A_seq = g_seq = None
         else:
             line = None
-            delay_step = self._open_delay(resolved_delay)
-            if dm_settling is not None:
-                dm_settling.reset()
+            engine, A_seq, g_seq, _ = self._prepare_temporal_plant(
+                resolved_delay,
+                eff_dynamics,
+                n_steps=n_steps,
+                batch_size=B,
+                work_dtype=work_dtype,
+                draw=None,
+                bptt=False,
+            )
 
         record_from = int(n_steps * record_start)
         pupil = self.wfs.pupil.bool()
@@ -928,39 +1157,50 @@ class Trainer:
         keep = {key: [] for key in ("opd", "pupil", "opd_reconstructed", "residual_opd",
                                     "wfs_frames", "psfs", "z_output")}
 
-        for i in range(n_steps):
-            if i > 0:
-                batch = dataset[i]
-                opd_gt, pupil_gt = batch["opd"], batch["pupil"]
-            residual_opd = opd_gt - opd_reconstructed
-            wfs_frames = self.wfs(residual_opd, pupil_gt)
-            with self.camera.configured(sampling=psf_sampling, fov=psf_fov):
-                psf = self.camera(residual_opd, pupil_gt)
-            z_output = reconstruct(wfs_frames, residual_opd)
-            if use_legacy:
-                line.push(z_output)              # pushed every frame, also before the loop closes
-                if i > n_steps * loop_start:
-                    z_estimated = z_estimated * leak + gain * line.read()
-                opd_reconstructed = self.dm(z_estimated @ M2C_T)
-            else:
-                z_delayed = delay_step(z_output)
-                if i > n_steps * loop_start:
-                    z_estimated = z_estimated * leak + gain * z_delayed
-                u_act = z_estimated @ M2C_T
-                a_act = dm_settling.step(u_act) if dm_settling is not None else u_act
-                opd_reconstructed = self.dm(a_act)
+        has_loop_closed_flag = hasattr(mod, "_loop_closed")
+        try:
+            for i in range(n_steps):
+                if i > 0:
+                    batch = dataset[i]
+                    opd_gt, pupil_gt = batch["opd"], batch["pupil"]
+                residual_opd = opd_gt - opd_reconstructed
+                wfs_frames = self.wfs(residual_opd, pupil_gt)
+                with self.camera.configured(sampling=psf_sampling, fov=psf_fov):
+                    psf = self.camera(residual_opd, pupil_gt)
+                is_closed = i > n_steps * loop_start
+                if has_loop_closed_flag:
+                    mod._loop_closed = is_closed
+                z_output = reconstruct(wfs_frames, residual_opd)
+                if use_legacy:
+                    line.push(z_output)              # pushed every frame, also before the loop closes
+                    if is_closed:
+                        z_estimated = z_estimated * leak + gain * line.read()
+                    opd_reconstructed = self.dm(z_estimated @ M2C_T)
+                else:
+                    if direct_cmd:
+                        u_modal = z_output if is_closed else torch.zeros_like(z_output)
+                    else:
+                        if is_closed:
+                            z_estimated = z_estimated * leak + gain * z_output
+                        u_modal = z_estimated
+                    u_act = u_modal @ M2C_T.to(dtype=work_dtype)
+                    zoh_out = engine.step(u_act, arrival=A_seq[:, i], preemption=g_seq[:, i])
+                    opd_reconstructed = self.dm(zoh_out.a_exp_mean)
 
-            if i >= record_from:
-                v = residual_opd[..., pupil]
-                sq_steps.append((v ** 2).sum())
-                strehl_steps.append((psf.flatten(1).amax(1) / peak0).sum())
-                var_steps.append(torch.var(k * v, dim=-1).sum())
-                n_values += v.numel()
-                n_samples += v.shape[0]
-            if keep_trajectories:
-                for key, value in zip(keep, (opd_gt, pupil_gt, opd_reconstructed, residual_opd,
-                                             wfs_frames, psf, z_output)):
-                    keep[key].append(value)
+                if i >= record_from:
+                    v = residual_opd[..., pupil]
+                    sq_steps.append((v ** 2).sum())
+                    strehl_steps.append((psf.flatten(1).amax(1) / peak0).sum())
+                    var_steps.append(torch.var(k * v, dim=-1).sum())
+                    n_values += v.numel()
+                    n_samples += v.shape[0]
+                if keep_trajectories:
+                    for key, value in zip(keep, (opd_gt, pupil_gt, opd_reconstructed, residual_opd,
+                                                 wfs_frames, psf, z_output)):
+                        keep[key].append(value)
+        finally:
+            if has_loop_closed_flag:
+                mod._loop_closed = True
 
         if n_samples:
             sum_sq = float(torch.stack(sq_steps).cpu().double().sum())
@@ -979,18 +1219,9 @@ class Trainer:
     def evaluate_many(self, reconstructors, seeds=EVAL_SEEDS, n_steps=100, *, dataset=None,
                       baseline=None, references=(), delay=None, gain=None, leak=None, loop_start=0.2,
                       record_start=0.3, keep_trajectories=False, psf_sampling=4, psf_fov=20,
-                      dm_settling=None):
+                      dm_dynamics=None, dm_settling=None):
         """Closed-loop rollouts of every reconstructor (name -> nn.Module or callable
-        (wfs_frames, residual_opd) -> modes) under identical conditions:
-        seed_everything(seed) before each model's rollout, so the atmosphere and the noise
-        are the same for all of them (reconstructors must not draw random numbers).
-        `references` adds the reference reconstructors, after the networks and under
-        their own names: "linear" (linear_reconstructor()) and/or "oracle"
-        (oracle_reconstructor(), the floor), e.g. references=("linear", "oracle").
-        They can also serve as the baseline. dm and wfs are put in eval mode. The loop
-        delay `delay` (frames) defaults to the dataset's LoopParams["delayFrames"], as in
-        train_many. See _rollout for the window and the metrics. Returns an EvaluationReport;
-        print(report.table()) for the summary."""
+        (wfs_frames, residual_opd) -> modes) under identical conditions."""
         seeds = list(seeds)
         if not seeds:
             raise ValueError("evaluate_many needs at least one seed")
@@ -1018,7 +1249,8 @@ class Trainer:
                 seed_everything(seed)
                 metrics, result = self._rollout(rec, dataset, n_steps, delay, gain, leak,
                                                 loop_start, record_start, keep_trajectories,
-                                                psf_sampling, psf_fov, dm_settling=dm_settling)
+                                                psf_sampling, psf_fov,
+                                                dm_dynamics=dm_dynamics, dm_settling=dm_settling)
                 nm_rms[name].append(metrics["nm_rms"])
                 strehl[name].append(metrics["strehl"])
                 strehl_marechal[name].append(metrics["strehl_marechal"])
@@ -1030,22 +1262,16 @@ class Trainer:
     @torch.no_grad()
     def evaluate(self, n_steps = 100, dataset = None, gain = None, leak = None, psf_sampling = 4,
                  psf_fov = 20, delay = None, loop_start = 0.2, record_start = 0.3, *,
-                 dm_settling = None):
+                 dm_dynamics = None, dm_settling = None):
         """Closed-loop rollout of self.phaseReconstructor with no backprop and no pupil
-        noise, for inspection/plotting. Does not reseed. dm and wfs are put in eval mode.
-        Returns an EvaluationResult with every frame, and the metrics of frames
-        i >= int(record_start * n_steps) in result.metrics (see _rollout).
-        The loop closes for i > loop_start * n_steps. `delay` defaults to the dataset's
-        LoopParams["delayFrames"] (before PHY-16 it was 0 here and 2 in train());
-        delay=0, loop_start=0.3 reproduces the evaluate() of before
-        train_many/evaluate_many exactly."""
+        noise, for inspection/plotting."""
         self._require_reconstructor("evaluate")
         self.refresh()
         _, result = self._rollout(self.as_reconstructor(self.phaseReconstructor),
                                   dataset if dataset is not None else self.dataset, n_steps,
                                   delay, gain, leak, loop_start=loop_start, record_start=record_start,
                                   keep_trajectories=True, psf_sampling=psf_sampling, psf_fov=psf_fov,
-                                  dm_settling=dm_settling)
+                                  dm_dynamics=dm_dynamics, dm_settling=dm_settling)
         return result
 
     # -----------------------------------------------------------------

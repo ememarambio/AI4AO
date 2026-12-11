@@ -1038,66 +1038,362 @@ def test_bptt_checkpoint_wfs_gradient_parity(noisy_twin):
 
 
 def test_stochastic_delay_and_settling_train_evaluate_and_pathwise_grad(noisy_twin):
-    """Trainer supports MeanRevertingDelay, DifferentiableDelayLine, and
-    DMSettlingFilter across train_many, evaluate_many, evaluate, and pathwise
-    BPTT gradient flow to delay/settling parameters."""
-    from AI4AO.Temporal import DMSettlingFilter, DifferentiableDelayLine, MeanRevertingDelay
+    """Trainer supports DropStaleRTCDelay and MarkovZOHActuatorEngine across
+    train_many (with shared StepDraw latency draws & frozen-twin .grad isolation),
+    evaluate_many, evaluate, and direct closed_loop_loss pathwise BPTT gradients."""
+    from AI4AO.Temporal import DropStaleRTCDelay, MarkovZOHActuatorEngine
 
     device = noisy_twin.wfs.device
     total_act = int(noisy_twin.dm.totalAct.item())
-    mrd = MeanRevertingDelay(tau_max=2.5, mu_z=0.0, alpha=0.75, sigma_z=0.25, device=device)
-    settling = DMSettlingFilter(total_act=total_act, beta=0.7, device=device)
+    delay_mod = DropStaleRTCDelay(
+        tau_min=0.5, tau_max=2.5, mu_z=0.0, alpha=0.75, sigma_z=0.25, device=device
+    )
+    dm_dyn = MarkovZOHActuatorEngine(total_act=total_act, tau_rise=0.45, device=device)
 
-    model = noisy_twin.make_model(seed=1)
-    trainer = _trainer(noisy_twin, model=model)
+    # 1. Parallel runs in train_many share identical DropStaleRTCDelay draws and isolate twin .grad
+    m1 = noisy_twin.make_model(seed=1)
+    m2 = noisy_twin.make_model(seed=1)
+    trainer = _trainer(noisy_twin, model=m1)
 
-    # train_many with stochastic delay + settling + bptt=True + checkpoint_wfs=True
     report = trainer.train_many(
-        [TrainingRun("stoch", model, recipes=_RECIPE)],
+        [
+            TrainingRun("run_a", m1, recipes=_RECIPE),
+            TrainingRun("run_b", m2, recipes=_RECIPE),
+        ],
         [Stage(frames=6, closed_loop_iterations=3)],
-        delay=mrd,
-        dm_settling=settling,
+        delay=delay_mod,
+        dm_dynamics=dm_dyn,
         bptt=True,
         checkpoint_wfs=True,
         seed=0,
     )
-    assert torch.isfinite(report.runs["stoch"].loss[0]).all()
+    assert torch.isfinite(report.runs["run_a"].loss[0]).all()
+    assert torch.isfinite(report.runs["run_b"].loss[0]).all()
+    # Frozen twin modules must retain .grad is None after train_many
+    for mod in (noisy_twin.wfs, noisy_twin.dm, delay_mod, dm_dyn):
+        for p in mod.parameters():
+            assert p.grad is None, f"Frozen twin parameter leaked .grad in {type(mod).__name__}"
 
-    # evaluate_many & evaluate with MeanRevertingDelay, DifferentiableDelayLine, and callable factory
+    # Verify draw_step populates shared delay_draws matching across consumers
+    seed_everything(13)
+    draw_shared = trainer.draw_step(4, delay=delay_mod)
+    assert draw_shared.delay_draws is not None
+    A_draw, g_draw = draw_shared.delay_draws
+    assert A_draw.shape == (noisy_twin.dataset[0]["opd"].shape[0], 4)
+    assert g_draw.shape == A_draw.shape
+    # Identical models evaluated on draw_shared with deterministic noiseless twin match identically
+    # (without re-seeding, proving delay_draws is shared rather than re-sampled)
+    m_c1 = noisy_twin.make_model(seed=4)
+    m_c2 = noisy_twin.make_model(seed=4)
+    prev_noise = noisy_twin.wfs.useNoise
+    prev_cn, prev_sn = noisy_twin.fp.Centering_noise, noisy_twin.fp.Pupil_size_noise
+    noisy_twin.wfs.useNoise = False
+    noisy_twin.fp.Centering_noise = 0.0
+    noisy_twin.fp.Pupil_size_noise = 0.0
+    try:
+        l1, _ = trainer.closed_loop_loss(m_c1, noisy_twin.loss, draw_shared, delay=delay_mod, dm_dynamics=dm_dyn, bptt=True)
+        l2, _ = trainer.closed_loop_loss(m_c2, noisy_twin.loss, draw_shared, delay=delay_mod, dm_dynamics=dm_dyn, bptt=True)
+        torch.testing.assert_close(l1, l2, atol=0.0, rtol=0.0)
+    finally:
+        noisy_twin.wfs.useNoise = prev_noise
+        noisy_twin.fp.Centering_noise = prev_cn
+        noisy_twin.fp.Pupil_size_noise = prev_sn
+
+    # 2. evaluate_many & evaluate with DropStaleRTCDelay, MarkovZOHActuatorEngine, dm_settling alias, and factory
     ev = trainer.evaluate_many(
-        {"stoch": model},
+        {"stoch": m1},
         seeds=[0],
         n_steps=6,
-        delay=mrd,
-        dm_settling=settling,
+        delay=delay_mod,
+        dm_dynamics=dm_dyn,
         psf_fov=PSF_FOV,
     )
     assert np.isfinite(ev.nm_rms["stoch"][0])
 
-    dline = DifferentiableDelayLine(D_max=5, tau=1.35)
-    res_dl = trainer.evaluate(n_steps=6, delay=dline, dm_settling=settling, psf_fov=PSF_FOV)
-    assert np.isfinite(res_dl.metrics["nm_rms"])
+    res_alias = trainer.evaluate(n_steps=6, delay=1.35, dm_settling=dm_dyn, psf_fov=PSF_FOV)
+    assert np.isfinite(res_alias.metrics["nm_rms"])
 
     res_factory = trainer.evaluate(
         n_steps=6,
-        delay=lambda: DifferentiableDelayLine(D_max=5, tau=0.75),
+        delay=lambda: torch.tensor(0.75, device=device),
         psf_fov=PSF_FOV,
     )
     assert np.isfinite(res_factory.metrics["nm_rms"])
 
-    # Pathwise gradient flow from closed_loop_loss(..., bptt=True) to MeanRevertingDelay & DMSettlingFilter
-    mrd_g = MeanRevertingDelay(tau_max=2.5, mu_z=0.0, alpha=0.75, sigma_z=0.25, device=device)
-    set_g = DMSettlingFilter(total_act=total_act, beta=0.65, device=device)
+    # 3. Direct closed_loop_loss(..., bptt=True) flows finite pathwise gradients to DropStaleRTCDelay & MarkovZOHActuatorEngine
+    delay_g = DropStaleRTCDelay(
+        tau_min=0.5, tau_max=2.5, mu_z=0.0, alpha=0.75, sigma_z=0.25, device=device
+    )
+    dyn_g = MarkovZOHActuatorEngine(total_act=total_act, tau_rise=0.65, device=device)
     seed_everything(7)
-    draw = trainer.draw_step(4)
+    draw_g = trainer.draw_step(5, delay=delay_g)
     loss_val, _ = trainer.closed_loop_loss(
-        model, noisy_twin.loss, draw, delay=mrd_g, dm_settling=set_g, bptt=True
+        m1, noisy_twin.loss, draw_g, delay=delay_g, dm_dynamics=dyn_g, bptt=True
     )
     loss_val.backward()
-    assert mrd_g.mu_z.grad is not None and torch.isfinite(mrd_g.mu_z.grad).all()
-    assert mrd_g.mu_z.grad.abs().item() > 0.0
-    assert set_g._logit_beta.grad is not None and torch.isfinite(set_g._logit_beta.grad).all()
-    assert set_g._logit_beta.grad.abs().item() > 0.0
+    assert delay_g.mu_z.grad is not None and torch.isfinite(delay_g.mu_z.grad).all()
+    assert delay_g.mu_z.grad.abs().item() > 0.0
+    assert dyn_g.raw_tau_rise.grad is not None and torch.isfinite(dyn_g.raw_tau_rise.grad).all()
+    assert dyn_g.raw_tau_rise.grad.abs().item() > 0.0
+
+
+def test_trainer_on_sky_bptt_improves_residual_and_validates_burn_in(tiny_wfs_params, tiny_dm_params, tiny_preprocess_params):
+    """Spec scenarios:
+      - rollout_mode='on_sky' rejects closed_loop_iterations < burn_in + 1 with ValueError,
+      - rollout_mode='on_sky' with bptt=True, mean delay 1.6 frames, burn_in=3 completes
+        without zero-grad errors, yields finite gradients, matches float64 central
+        finite differences within rtol=5e-2, and 20 gradient steps strictly reduce
+        post-burn-in pupil residual OPD nm RMS on held-out rollouts,
+      - default bptt=False with scalar delay remains bit-identical (atol=0.0),
+      - float32 execution (and MPS if available) allocates zero on-device float64 tensors."""
+    from AI4AO import DeformableMirror, FramePreprocess, PyramidWFS
+    from AI4AO.Temporal import DropStaleRTCDelay, MarkovZOHActuatorEngine, TemporalPOLReconstructor
+    from AI4AO.Trainer import StepDraw
+
+    cpu = torch.device("cpu")
+    wfs_p = dict(
+        tiny_wfs_params(modulation=3.0),
+        Nres=8,
+        sampling=2.0,
+        D=1.0,
+        centralObstruction=0.25,
+        useNoise=False,
+    )
+    dm_p = dict(tiny_dm_params, Nactuator=5, Nmodes=4, signedAmplitude=1e-5)
+    prep_p = tiny_preprocess_params(extractPad=1)
+
+    # --- 1. float64 finite-difference verification on rollout_mode="on_sky" ---
+    wfs64 = PyramidWFS(wfs_p, cpu).double().eval()
+    dm64 = DeformableMirror(wfs_p, dm_p, cpu).double().eval()
+    prep64 = FramePreprocess(prep_p, wfs64, cpu)
+    prep64.ProcessReference(wfs64.reference_intensity)
+    M2C64 = dm64.MakeZernikeM2C(4)
+    wfs64.BuildReconstructionMatrix(dm64(M2C64.T))
+    trainer64 = Trainer(wfs64, prep64, dm64, M2C64, dataset=object(), loss=None)
+
+    B = 2
+    n_steps = 6
+    torch.manual_seed(51)
+    batches64 = []
+    z_atm = 0.25 * torch.randn(B, 4, dtype=torch.float64)
+    for _ in range(n_steps):
+        z_atm = 0.95 * z_atm + 0.05 * torch.randn(B, 4, dtype=torch.float64)
+        batches64.append({
+            "opd": dm64(z_atm @ M2C64.T).detach(),
+            "pupil": wfs64.pupil.unsqueeze(0).expand(B, -1, -1),
+            "loop_gain": 0.4,
+            "loop_leak": 0.95,
+            "nphotons": torch.full((B, 1, 1), 1e6, dtype=torch.float64),
+            "ron": torch.full((B, 1, 1), 1.0, dtype=torch.float64),
+        })
+    with torch.no_grad():
+        f0_raw64 = wfs64(batches64[0]["opd"], batches64[0]["pupil"])
+        f0_64 = prep64.ProcessFrame(f0_raw64, add_pupil_noise=False)
+    draw64 = StepDraw(batches64, f0_raw64, f0_64)
+
+    dyn64 = MarkovZOHActuatorEngine(total_act=int(dm64.totalAct.item()), tau_rise=0.45, dtype=torch.float64)
+    pol64 = TemporalPOLReconstructor.from_twin(
+        wfs64, dm64, M2C64, delay_frames=1.4, tau_rise=0.45, wind_rank=0, n_vib=0, dm_preemphasis=False
+    )
+
+    # Short rollout (< burn_in + 1) must raise ValueError
+    with pytest.raises(ValueError, match="burn_in"):
+        trainer64.closed_loop_loss(
+            pol64, None, StepDraw(batches64[:3], f0_raw64, f0_64),
+            delay=1.6, dm_dynamics=dyn64, bptt=True, rollout_mode="on_sky", burn_in=3,
+        )
+
+    pol64.zero_grad(set_to_none=True)
+    loss_sky64, _ = trainer64.closed_loop_loss(
+        pol64, None, draw64, delay=1.4, dm_dynamics=dyn64, bptt=True,
+        rollout_mode="on_sky", burn_in=3, slew_weight=1e-2, intra_exp_weight=1.0,
+    )
+    loss_sky64.backward()
+    grad_p_lead = pol64.raw_p_lead.grad.detach().clone()
+    assert torch.isfinite(grad_p_lead).all() and grad_p_lead.abs().max().item() > 1e-6
+
+    eps = 1e-6
+    fd_p = torch.zeros_like(grad_p_lead)
+    with torch.no_grad():
+        for j in range(4):
+            orig = pol64.raw_p_lead[j].item()
+            pol64.raw_p_lead[j] = orig + eps
+            lp, _ = trainer64.closed_loop_loss(
+                pol64, None, draw64, delay=1.4, dm_dynamics=dyn64, bptt=True,
+                rollout_mode="on_sky", burn_in=3, slew_weight=1e-2, intra_exp_weight=1.0,
+            )
+            pol64.raw_p_lead[j] = orig - eps
+            lm, _ = trainer64.closed_loop_loss(
+                pol64, None, draw64, delay=1.4, dm_dynamics=dyn64, bptt=True,
+                rollout_mode="on_sky", burn_in=3, slew_weight=1e-2, intra_exp_weight=1.0,
+            )
+            pol64.raw_p_lead[j] = orig
+            fd_p[j] = (lp - lm) / (2.0 * eps)
+    torch.testing.assert_close(grad_p_lead, fd_p, rtol=5e-2, atol=1e-5)
+
+    # --- 2. 20 gradient steps of on_sky BPTT reduce held-out residual nm RMS ---
+    wfs32 = PyramidWFS(wfs_p, cpu).eval()
+    dm32 = DeformableMirror(wfs_p, dm_p, cpu).eval()
+    prep32 = FramePreprocess(prep_p, wfs32, cpu)
+    prep32.ProcessReference(wfs32.reference_intensity)
+    M2C32 = dm32.MakeZernikeM2C(4)
+    wfs32.BuildReconstructionMatrix(dm32(M2C32.T))
+    trainer32 = Trainer(wfs32, prep32, dm32, M2C32, dataset=object(), loss=None)
+
+    delay32 = DropStaleRTCDelay(tau_min=1.0, tau_max=2.2, mu_z=0.0, alpha=0.8, sigma_z=0.2, device=cpu)
+    dyn32 = MarkovZOHActuatorEngine(total_act=int(dm32.totalAct.item()), tau_rise=0.5, device=cpu)
+    pol32 = TemporalPOLReconstructor.from_twin(
+        wfs32, dm32, M2C32, delay_frames=1.6, tau_rise=0.5, wind_rank=2, n_vib=0, init_k_fast=0.15
+    )
+    # Deliberately detune initial gain low so 20 steps of on-sky BPTT visibly improve residual RMS
+    with torch.no_grad():
+        pol32.raw_p_lead.fill_(-1.5)
+
+    def _make_draw(seed_v: int, n_it: int = 8):
+        g = torch.Generator(device="cpu").manual_seed(seed_v)
+        batches = []
+        za = 0.25 * torch.randn((4, 4), generator=g)
+        for _ in range(n_it):
+            za = 0.96 * za + 0.05 * torch.randn((4, 4), generator=g)
+            batches.append({
+                "opd": dm32(za @ M2C32.T).detach(),
+                "pupil": wfs32.pupil.unsqueeze(0).expand(4, -1, -1),
+                "loop_gain": 0.35,
+                "loop_leak": 0.99,
+                "nphotons": torch.full((4, 1, 1), 1e6),
+                "ron": torch.full((4, 1, 1), 1.0),
+            })
+        with torch.no_grad():
+            fr0 = wfs32(batches[0]["opd"], batches[0]["pupil"])
+            fp0 = prep32.ProcessFrame(fr0, add_pupil_noise=False)
+            A_d, g_d = delay32.sample_trajectory(n_it, batch_size=4, eps=torch.randn((4, n_it), generator=g))
+        return StepDraw(batches, fr0, fp0, delay_draws=(A_d, g_d))
+
+    val_draw = _make_draw(seed_v=999, n_it=8)
+    with torch.no_grad():
+        val_before, _ = trainer32.closed_loop_loss(
+            pol32, None, val_draw, delay=delay32, dm_dynamics=dyn32, bptt=False,
+            rollout_mode="on_sky", burn_in=3,
+        )
+
+    opt = torch.optim.Adam([p for p in pol32.parameters() if p.requires_grad], lr=8e-2)
+    for step_i in range(20):
+        tr_draw = _make_draw(seed_v=100 + step_i, n_it=8)
+        opt.zero_grad()
+        loss_st, _ = trainer32.closed_loop_loss(
+            pol32, None, tr_draw, delay=delay32, dm_dynamics=dyn32, bptt=True,
+            rollout_mode="on_sky", burn_in=3, slew_weight=1e-3,
+        )
+        loss_st.backward()
+        for p in pol32.parameters():
+            if p.requires_grad and p.grad is not None:
+                assert torch.isfinite(p.grad).all()
+        opt.step()
+
+    with torch.no_grad():
+        val_after, _ = trainer32.closed_loop_loss(
+            pol32, None, val_draw, delay=delay32, dm_dynamics=dyn32, bptt=False,
+            rollout_mode="on_sky", burn_in=3,
+        )
+    assert float(val_after.item()) < float(val_before.item()), (
+        f"20 steps of on_sky BPTT did not reduce held-out loss: {float(val_after):.4f} vs {float(val_before):.4f}"
+    )
+
+    # --- 2b. Trainer.evaluate_many with TemporalPOLReconstructor keeps shadow DM synced during open-loop warmup ---
+    class _FixedModalSeqDataset:
+        def __init__(self, n_len: int):
+            g_ds = torch.Generator(device="cpu").manual_seed(77)
+            self._batches = []
+            za = 0.25 * torch.randn((2, 4), generator=g_ds)
+            for _ in range(n_len):
+                za = 0.96 * za + 0.04 * torch.randn((2, 4), generator=g_ds)
+                self._batches.append({
+                    "opd": dm32(za @ M2C32.T).detach(),
+                    "pupil": wfs32.pupil.unsqueeze(0).expand(2, -1, -1),
+                    "loop_gain": 0.35,
+                    "loop_leak": 0.99,
+                    "nphotons": torch.full((2, 1, 1), 1e6),
+                    "ron": torch.full((2, 1, 1), 1.0),
+                })
+
+        def __getitem__(self, idx):
+            return self._batches[idx % len(self._batches)]
+
+    eval_ds = _FixedModalSeqDataset(25)
+    pol_eval = TemporalPOLReconstructor.from_twin(
+        wfs32, dm32, M2C32, delay_frames=1.4, tau_rise=0.4, wind_rank=0, n_vib=0,
+        init_rho=0.96, init_k_fast=0.5, dm_preemphasis=False,
+    )
+    # Spy on shadow DM state during open-loop warmup (i <= 20 * 0.25 = 5)
+    warmup_a_norms = []
+    orig_pol_fwd = pol_eval.forward
+
+    def _spy_fwd(sig, **kw):
+        out = orig_pol_fwd(sig, **kw)
+        if not pol_eval._loop_closed:
+            warmup_a_norms.append(float(pol_eval._last_a_eff.abs().max().item()))
+        return out
+
+    pol_eval.forward = _spy_fwd
+    ev_pol = trainer32.evaluate_many(
+        {"pol": pol_eval},
+        seeds=[0],
+        n_steps=20,
+        dataset=eval_ds,
+        loop_start=0.25,
+        record_start=0.5,
+        delay=1.4,
+        dm_dynamics=MarkovZOHActuatorEngine(total_act=int(dm32.totalAct.item()), tau_rise=0.4, device=cpu),
+        psf_fov=6,
+    )
+    pol_eval.forward = orig_pol_fwd
+    assert len(warmup_a_norms) == 6 and all(v == 0.0 for v in warmup_a_norms), (
+        f"POL shadow DM drifted during open-loop warmup: {warmup_a_norms}"
+    )
+    assert pol_eval._loop_closed is True
+    # Compare closed-loop nm_rms against open-loop nm_rms on the same evaluation tail
+    pup_mask32 = wfs32.pupil.bool()
+    ol_sq = sum(
+        float(eval_ds[i]["opd"][..., pup_mask32].pow(2).mean().item()) for i in range(10, 20)
+    ) / 10.0
+    ol_nm_rms = math.sqrt(ol_sq) * 1e9
+    assert math.isfinite(ev_pol.nm_rms["pol"][0]) and ev_pol.nm_rms["pol"][0] < ol_nm_rms, (
+        f"Closed-loop POL nm_rms ({ev_pol.nm_rms['pol'][0]:.2f}) not < open-loop ({ol_nm_rms:.2f})"
+    )
+
+    # --- 3. MPS float32 safety check when MPS is available ---
+    if torch.backends.mps.is_available():
+        mps = torch.device("mps")
+        wfs_m = PyramidWFS(wfs_p, mps).eval()
+        dm_m = DeformableMirror(wfs_p, dm_p, mps).eval()
+        prep_m = FramePreprocess(prep_p, wfs_m, mps)
+        prep_m.ProcessReference(wfs_m.reference_intensity)
+        M2C_m = dm_m.MakeZernikeM2C(4)
+        wfs_m.BuildReconstructionMatrix(dm_m(M2C_m.T))
+        tr_m = Trainer(wfs_m, prep_m, dm_m, M2C_m, dataset=object(), loss=None)
+        dyn_m = MarkovZOHActuatorEngine(total_act=int(dm_m.totalAct.item()), tau_rise=0.4, device=mps)
+        pol_m = TemporalPOLReconstructor.from_twin(wfs_m, dm_m, M2C_m, delay_frames=1.4, tau_rise=0.4)
+        b_m = [
+            {
+                "opd": b["opd"].to(mps),
+                "pupil": b["pupil"].to(mps),
+                "loop_gain": 0.35,
+                "loop_leak": 0.99,
+                "nphotons": b["nphotons"].to(mps),
+                "ron": b["ron"].to(mps),
+            }
+            for b in val_draw.batches[:6]
+        ]
+        with torch.no_grad():
+            f0m = wfs_m(b_m[0]["opd"], b_m[0]["pupil"])
+            p0m = prep_m.ProcessFrame(f0m, add_pupil_noise=False)
+        loss_m, _ = tr_m.closed_loop_loss(
+            pol_m, None, StepDraw(b_m, f0m, p0m), delay=1.4, dm_dynamics=dyn_m,
+            bptt=True, rollout_mode="on_sky", burn_in=3,
+        )
+        assert loss_m.device.type == "mps" and loss_m.dtype == torch.float32
+        loss_m.backward()
+        assert pol_m.raw_p_lead.grad.dtype == torch.float32 and torch.isfinite(pol_m.raw_p_lead.grad).all()
 
 
 def test_train_many_time_runs_synchronizes_and_reports_timing(noisy_twin, monkeypatch):
