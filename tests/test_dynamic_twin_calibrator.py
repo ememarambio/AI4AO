@@ -60,23 +60,24 @@ def test_variational_split_graph_cross_chunk_gradient_equivalence(
     )
     dm_params = dict(tiny_dm_params, Nactuator=5, Nmodes=6, signedAmplitude=1e-5)
 
-    wfs = PyramidWFS(wfs_params, device).double().eval()
-    dm = DeformableMirror(wfs_params, dm_params, device).double().eval()
+    f64_device = torch.device("cpu") if device.type == "mps" else device
+    wfs = PyramidWFS(wfs_params, f64_device).double().eval()
+    dm = DeformableMirror(wfs_params, dm_params, f64_device).double().eval()
     total_act = int(dm.totalAct.item())
     M2C = dm.MakeZernikeM2C(6)
 
     T = 48
     K = 2
     with torch.no_grad():
-        commands = (0.4 * torch.randn(T, 6, device=device, dtype=torch.float64)) @ M2C.T
+        commands = (0.4 * torch.randn(T, 6, device=f64_device, dtype=torch.float64)) @ M2C.T
         true_eng = MarkovZOHActuatorEngine(
-            total_act=total_act, tau_rise=0.6, device=device, dtype=torch.float64
+            total_act=total_act, tau_rise=0.6, device=f64_device, dtype=torch.float64
         )
         a_true = true_eng.unroll(commands.unsqueeze(0), delay=1.5).a_exp_mean.squeeze(0)
         frames = wfs(dm(a_true))
 
-    xi = torch.randn(T, device=device, dtype=torch.float64)
-    cal = DynamicTwinCalibrator(wfs, dm, device)
+    xi = torch.randn(T, device=f64_device, dtype=torch.float64)
+    cal = DynamicTwinCalibrator(wfs, dm, f64_device)
 
     def _run_step(chunk_size: int):
         schedule = DMEpochSchedule(
@@ -88,15 +89,15 @@ def test_variational_split_graph_cross_chunk_gradient_equivalence(
             mu_z=-0.2,
             alpha=0.8,
             sigma_z=0.3,
-            device=device,
+            device=f64_device,
             dtype=torch.float64,
         )
         engine = MarkovZOHActuatorEngine(
-            total_act=total_act, tau_rise=0.55, device=device, dtype=torch.float64
+            total_act=total_act, tau_rise=0.55, device=f64_device, dtype=torch.float64
         )
-        m = torch.full((T,), -0.2, device=device, dtype=torch.float64, requires_grad=True)
-        raw_s = torch.full((T,), -0.8, device=device, dtype=torch.float64, requires_grad=True)
-        raw_r = torch.full((T - 1,), 1.0, device=device, dtype=torch.float64, requires_grad=True)
+        m = torch.full((T,), -0.2, device=f64_device, dtype=torch.float64, requires_grad=True)
+        raw_s = torch.full((T,), -0.8, device=f64_device, dtype=torch.float64, requires_grad=True)
+        raw_r = torch.full((T - 1,), 1.0, device=f64_device, dtype=torch.float64, requires_grad=True)
 
         epoch_bounds = cal._epoch_bounds(T, K)
         chunk_slices = cal._chunk_slices(epoch_bounds, chunk_size)
@@ -379,9 +380,10 @@ def test_probe_expected_lag_kernel_double_precision_gradcheck(device, loop_step_
     """Double-precision gradcheck on 9-node Gauss-Hermite continuous ZOH
     expected_lag_kernel (global and rolling-shutter row_lags) and exact parity
     against MarkovZOHActuatorEngine impulse response."""
-    mu_z = torch.tensor(-0.35, device=device, dtype=torch.float64, requires_grad=True)
-    sigma_z = torch.tensor(0.28, device=device, dtype=torch.float64, requires_grad=True)
-    tau_rise = torch.tensor(0.55, device=device, dtype=torch.float64, requires_grad=True)
+    f64_device = torch.device("cpu") if device.type == "mps" else device
+    mu_z = torch.tensor(-0.35, device=f64_device, dtype=torch.float64, requires_grad=True)
+    sigma_z = torch.tensor(0.28, device=f64_device, dtype=torch.float64, requires_grad=True)
+    tau_rise = torch.tensor(0.55, device=f64_device, dtype=torch.float64, requires_grad=True)
 
     def fn_global(mz, sz, tr):
         return expected_lag_kernel(
@@ -390,7 +392,7 @@ def test_probe_expected_lag_kernel_double_precision_gradcheck(device, loop_step_
 
     assert torch.autograd.gradcheck(fn_global, (mu_z, sigma_z, tau_rise), eps=1e-6, atol=1e-5, rtol=1e-4)
 
-    row_lags = torch.linspace(0.0, 0.4, 6, device=device, dtype=torch.float64, requires_grad=True)
+    row_lags = torch.linspace(0.0, 0.4, 6, device=f64_device, dtype=torch.float64, requires_grad=True)
 
     def fn_rolling(mz, sz, tr, rl):
         return expected_lag_kernel(
@@ -424,17 +426,17 @@ def test_probe_expected_lag_kernel_double_precision_gradcheck(device, loop_step_
         tr_val = 0.65
         d_exp_val = 0.85
         p_val = (tau_val - 0.5) / (4.0 - 0.5)
-        mz_det = torch.tensor(math.log(p_val / (1.0 - p_val)), device=device, dtype=torch.float64)
-        sz_det = torch.tensor(0.0, device=device, dtype=torch.float64)
-        lags_t = torch.tensor([0.0, 0.25, 0.45], device=device, dtype=torch.float64)
+        mz_det = torch.tensor(math.log(p_val / (1.0 - p_val)), device=f64_device, dtype=torch.float64)
+        sz_det = torch.tensor(0.0, device=f64_device, dtype=torch.float64)
+        lags_t = torch.tensor([0.0, 0.25, 0.45], device=f64_device, dtype=torch.float64)
         k_analytic = expected_lag_kernel(
             mz_det, sz_det, tr_val, tau_min=0.5, tau_max=4.0, L_max=6, d_exp=d_exp_val, row_lags=lags_t
         ).squeeze(-1)  # (7, 3)
 
         eng = MarkovZOHActuatorEngine(
-            total_act=1, tau_rise=tr_val, d_exp=d_exp_val, device=device, dtype=torch.float64
+            total_act=1, tau_rise=tr_val, d_exp=d_exp_val, device=f64_device, dtype=torch.float64
         )
-        u_imp = torch.zeros((1, 7, 1), device=device, dtype=torch.float64)
+        u_imp = torch.zeros((1, 7, 1), device=f64_device, dtype=torch.float64)
         u_imp[0, 0, 0] = 1.0
         a_imp = eng.unroll(
             u_imp, delay=tau_val, lag_offsets=lags_t
@@ -466,7 +468,7 @@ def test_probe_expected_lag_kernel_double_precision_gradcheck(device, loop_step_
             creep_alphas=ca_val,
             creep_taus=ct_val,
             d_exp=d_exp_val,
-            device=device,
+            device=f64_device,
             dtype=torch.float64,
         )
         a_imp_2nd = eng_2nd.unroll(
@@ -474,10 +476,10 @@ def test_probe_expected_lag_kernel_double_precision_gradcheck(device, loop_step_
         ).a_exp_mean.squeeze(0).squeeze(-1)  # (7, 3)
         torch.testing.assert_close(k_2nd, a_imp_2nd, atol=1e-12, rtol=1e-12)
 
-        w0_t = torch.tensor(w0_val, device=device, dtype=torch.float64, requires_grad=True)
-        z_t = torch.tensor(z_val, device=device, dtype=torch.float64, requires_grad=True)
-        ca_t = torch.tensor(ca_val, device=device, dtype=torch.float64, requires_grad=True)
-        ct_t = torch.tensor(ct_val, device=device, dtype=torch.float64, requires_grad=True)
+        w0_t = torch.tensor(w0_val, device=f64_device, dtype=torch.float64, requires_grad=True)
+        z_t = torch.tensor(z_val, device=f64_device, dtype=torch.float64, requires_grad=True)
+        ca_t = torch.tensor(ca_val, device=f64_device, dtype=torch.float64, requires_grad=True)
+        ct_t = torch.tensor(ct_val, device=f64_device, dtype=torch.float64, requires_grad=True)
 
         def fn_2nd(mz, sz, w0, ze, ca, ct):
             return expected_lag_kernel(
@@ -510,12 +512,13 @@ def test_probe_rebuild_reconstruction_matrix_double_precision_gradcheck(
         useNoise=False,
     )
     dm_params = dict(tiny_dm_params, Nactuator=5, Nmodes=4)
-    wfs = PyramidWFS(wfs_params, device).double().eval()
-    dm = DeformableMirror(wfs_params, dm_params, device).double().eval()
+    f64_device = torch.device("cpu") if device.type == "mps" else device
+    wfs = PyramidWFS(wfs_params, f64_device).double().eval()
+    dm = DeformableMirror(wfs_params, dm_params, f64_device).double().eval()
     M2C = dm.MakeZernikeM2C(4)
-    cal = DynamicTwinCalibrator(wfs, dm, device)
+    cal = DynamicTwinCalibrator(wfs, dm, f64_device)
 
-    weights = torch.randn(wfs.Ndet * wfs.Ndet, 4, device=device, dtype=torch.float64)
+    weights = torch.randn(wfs.Ndet * wfs.Ndet, 4, device=f64_device, dtype=torch.float64)
     rot0 = dm._rotationAngle.detach().clone().requires_grad_(True)
     mech0 = dm._mechCoupling.detach().clone().requires_grad_(True)
 
@@ -699,13 +702,14 @@ def test_probe_lag_demodulation_svd_iv_under_turbulence_and_rolling_shutter(
         total_act=int(dm_phys.totalAct.item()), tau_rise=true_tau_rise, device=device
     )
 
+    g_cpu = torch.Generator(device="cpu").manual_seed(2026)
     with torch.no_grad():
-        atmos_z = 0.30 * torch.randn(B, n_modes, device=device)
+        atmos_z = (0.30 * torch.randn(B, n_modes, generator=g_cpu)).to(device)
         z_ctrl = torch.zeros(B, n_modes, device=device)
         opd_dm_nodes = torch.zeros(Q, B, wfs.Nres, wfs.Nres, device=device)
 
         for _ in range(T):
-            atmos_z = 0.96 * atmos_z + 0.08 * torch.randn(B, n_modes, device=device)
+            atmos_z = 0.96 * atmos_z + (0.08 * torch.randn(B, n_modes, generator=g_cpu)).to(device)
             opd_atmos = dm_twin_iv(atmos_z @ M2C.T)  # (B, Nres, Nres)
             residual_nodes = opd_atmos.unsqueeze(0) - opd_dm_nodes  # (Q, B, Nres, Nres)
 
@@ -713,7 +717,7 @@ def test_probe_lag_demodulation_svd_iv_under_turbulence_and_rolling_shutter(
             z_rec = wfs.GetReconstructedOPD(frames)
             z_ctrl = leak * z_ctrl + gain * z_rec
 
-            probe = probe_std * torch.randn(B, n_probes, device=device)
+            probe = (probe_std * torch.randn(B, n_probes, generator=g_cpu)).to(device)
             acc.update(frames, probe, modal_commands=z_ctrl)
 
             total_cmd = z_ctrl @ M2C.T + probe @ P_modes.T  # (B, totalAct)

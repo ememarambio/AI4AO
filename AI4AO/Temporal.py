@@ -1023,7 +1023,7 @@ class MarkovZOHActuatorEngine(nn.Module):
 
         state = state_init
         u_held = u_held_init
-        consumed = consumed_init.clone()
+        consumed = consumed_init.detach().cpu().clone() if consumed_init.device.type != "cpu" else consumed_init.clone()
         t_cur = torch.full((B, 1), float(t_init), device=device, dtype=dtype)
 
         # Helper: advance from current t_cur to target_scalar, optionally recording sub-segments
@@ -1040,11 +1040,16 @@ class MarkovZOHActuatorEngine(nn.Module):
                     col_consumed = consumed[:, j]
                     if bool(col_consumed.all()):
                         continue
-                    A_j = A_sorted[:, j : j + 1]
-                    fire = (~col_consumed) & (A_j.squeeze(-1) < target_scalar)
-                    if not bool(fire.any()):
+                    fire_cpu = (~col_consumed) & (A_sorted_cpu[:, j] < target_scalar)
+                    if not bool(fire_cpu.any()):
                         continue
-                    t_stop = torch.where(fire.unsqueeze(-1), torch.maximum(A_j, t_cur), t_cur)
+                    A_j = A_sorted[:, j : j + 1]
+                    all_fire = bool(fire_cpu.all())
+                    if all_fire:
+                        t_stop = torch.maximum(A_j, t_cur)
+                    else:
+                        fire_dev = fire_cpu.to(device=device).unsqueeze(-1)
+                        t_stop = torch.where(fire_dev, torch.maximum(A_j, t_cur), t_cur)
                     dt = (t_stop - t_cur).clamp_min(0.0)
                     next_state = self._advance_subseg(state, u_held, dt, is_inst, tr, w0, z, ct)
                     if record:
@@ -1052,10 +1057,10 @@ class MarkovZOHActuatorEngine(nn.Module):
                     g_j = g_sorted[:, j : j + 1]
                     u_j = u_sorted[:, j, :]
                     u_new = g_j * u_j + (1.0 - g_j) * u_held
-                    u_held = torch.where(fire.unsqueeze(-1), u_new, u_held)
+                    u_held = u_new if all_fire else torch.where(fire_dev, u_new, u_held)
                     state = next_state
                     t_cur = t_stop
-                    consumed[:, j] = col_consumed | fire
+                    consumed[:, j] = col_consumed | fire_cpu
 
             # Final segment to target
             dt_rem = (target - t_cur).clamp_min(0.0)
@@ -1374,7 +1379,7 @@ class MarkovZOHActuatorEngine(nn.Module):
 
         # Invariant: at integer boundary t_init, events with A < t_init are already reflected
         # in (state_at_t_init, u_held_at_t_init) and events with A >= t_init are not yet applied.
-        consumed = A_sorted < float(t_start)
+        consumed = A_sorted_cpu < float(t_start)
 
         means, vars_, nodes_list = [], [], []
         for step_idx in range(T):
@@ -1431,7 +1436,7 @@ class MarkovZOHActuatorEngine(nn.Module):
                                     f"Increase max_lag_horizon on MarkovZOHActuatorEngine."
                                 )
                             base_st, base_uh = self._history_snaps[base_t]
-                        base_cons = A_sorted < float(base_t)
+                        base_cons = A_sorted_cpu < float(base_t)
                         out_g, _, _, _ = self._integrate_window(
                             t_init=float(base_t),
                             state_init=base_st,
@@ -1684,7 +1689,7 @@ class MarkovZOHActuatorEngine(nn.Module):
             self._history_snaps[t_start] = (state, u_held)
 
         max_span = max(abs(edges[0]), 1.0)
-        consumed = A_sorted < float(t_start)
+        consumed = A_sorted_cpu < float(t_start)
         frame_bins = []
 
         for step_idx in range(T):
@@ -1719,12 +1724,12 @@ class MarkovZOHActuatorEngine(nn.Module):
                 cur_t = 0.0
                 cur_st = self._zero_state(B, device, dtype, eff_n_creep)
                 cur_uh = torch.zeros((B, self.total_act), device=device, dtype=dtype)
-                cur_cons = A_sorted < 0.0
+                cur_cons = A_sorted_cpu < 0.0
             else:
                 base_t = min(math.floor(w_first), t_k)
                 cur_st, cur_uh = self._history_snaps[base_t]
                 cur_t = float(base_t)
-                cur_cons = A_sorted < cur_t
+                cur_cons = A_sorted_cpu < cur_t
 
             for q_idx in range(Q):
                 b_start = float(t_end) + edges[q_idx]
@@ -2831,7 +2836,7 @@ class DMEpochSchedule(nn.Module):
                 if_k = self.build_epoch_if(k).detach()
             ifs_list.append(if_k)
 
-            base_overrides = {key: val.detach() for key, val in self._epoch_dm_overrides(k).items()}
+            base_overrides = {key: val.detach().clone() for key, val in self._epoch_dm_overrides(k).items()}
             saved_params = {key: dm._parameters[key] for key in base_overrides}
             saved_if = dm.IF
             saved_per_act = dm._per_actuator_calibration
@@ -2872,7 +2877,7 @@ class DMEpochSchedule(nn.Module):
                         jy = _jvp_for_dm_key("_grid_shift", t_y)
                         jacs_dict[name].append(torch.stack((jx, jy), dim=0))  # (2, C, H, W)
                     elif name in self._PER_ACT_PARAMS:
-                        t_pa = d_raw.expand(self.total_act) if d_raw.shape == (1,) else d_raw
+                        t_pa = (d_raw.expand(self.total_act) if d_raw.shape == (1,) else d_raw).clone()
                         # Each actuator's IF[c] depends only on its own entry, so a single JVP gives all c!
                         jacs_dict[name].append(_jvp_for_dm_key(f"_{name}", t_pa))
                     else:  # pragma: no cover

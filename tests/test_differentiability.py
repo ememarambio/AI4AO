@@ -290,8 +290,9 @@ def test_masked_annular_half_occluded_pupil_finite_gradients_and_gradcheck(
     wfs_params = dict(tiny_wfs_params(modulation=1.0), Nres=8, sampling=2.0, centralObstruction=0.3, useNoise=False)
     dm_params = dict(tiny_dm_params, Nactuator=5)
 
-    wfs = PyramidWFS(wfs_params, device).double().train()
-    dm = DeformableMirror(wfs_params, dm_params, device).double().train()
+    f64_device = torch.device("cpu") if device.type == "mps" else device
+    wfs = PyramidWFS(wfs_params, f64_device).double().train()
+    dm = DeformableMirror(wfs_params, dm_params, f64_device).double().train()
 
     # Annular + half-occluded pupil mask
     half_pupil = wfs.pupil.clone()
@@ -299,8 +300,8 @@ def test_masked_annular_half_occluded_pupil_finite_gradients_and_gradcheck(
     assert half_pupil.any() and not half_pupil.all()
 
     total_act = int(dm.totalAct.item())
-    coefs = (0.01 * torch.randn(1, total_act, device=device, dtype=torch.float64)).requires_grad_(True)
-    weights = torch.randn(1, wfs.Npix, wfs.Npix, device=device, dtype=torch.float64)
+    coefs = (0.01 * torch.randn(1, total_act, device=f64_device, dtype=torch.float64)).requires_grad_(True)
+    weights = torch.randn(1, wfs.Npix, wfs.Npix, device=f64_device, dtype=torch.float64)
 
     opd = dm(coefs)
     opd.retain_grad()
@@ -319,7 +320,7 @@ def test_masked_annular_half_occluded_pupil_finite_gradients_and_gradcheck(
     # Double-precision gradcheck through DM -> PyramidWFS on the masked pupil
     wfs.eval()
     dm.train()
-    c0 = (0.01 * torch.randn(1, total_act, device=device, dtype=torch.float64)).requires_grad_(True)
+    c0 = (0.01 * torch.randn(1, total_act, device=f64_device, dtype=torch.float64)).requires_grad_(True)
     rot0 = dm._rotationAngle.detach().clone().requires_grad_(True)
     mech0 = dm._mechCoupling.detach().clone().requires_grad_(True)
 

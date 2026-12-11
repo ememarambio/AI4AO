@@ -461,16 +461,17 @@ def test_double_precision_propagates_dtype_and_preserves_state_dict_keys(
     dm_f32_b = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).eval()
     assert torch.equal(dm_f32_b(coefs_f32), out_f32_ref)
 
-    dm_f64 = dm_f32.double()
+    dm_f64 = dm_f32.cpu().double() if device.type == "mps" else dm_f32.double()
     assert list(dm_f64.state_dict().keys()) == keys_before
     assert dm_f64.IF.dtype == torch.float64
     assert dm_f64.actuator_positions.dtype == torch.float64
     assert dm_f64.positions.dtype == torch.float64
 
-    coefs_f64 = coefs_f32.double()
+    coefs_f64 = coefs_f32.cpu().double() if device.type == "mps" else coefs_f32.double()
     out_f64 = dm_f64(coefs_f64)
     assert out_f64.dtype == torch.float64
-    assert torch.allclose(out_f64, out_f32_ref.double(), rtol=1e-5, atol=1e-11)
+    out_f32_cmp = out_f32_ref.cpu().double() if device.type == "mps" else out_f32_ref.double()
+    assert torch.allclose(out_f64, out_f32_cmp, rtol=1e-5, atol=1e-11)
 
     # Stay in float64 across setters, ApplyMisreg, train/eval, and MakeZernikeM2C
     dm_f64.ApplyMisreg({
@@ -494,15 +495,16 @@ def test_deformable_mirror_masked_pupil_finite_gradients(tiny_wfs_params, tiny_d
     + half-occluded pupil."""
     from AI4AO.Utils import MakePupil
 
-    dm = DeformableMirror(tiny_wfs_params(), tiny_dm_params, device).double().train()
-    annular = MakePupil(dm.Nres, device, central_obstruction=0.3)
+    f64_device = torch.device("cpu") if device.type == "mps" else device
+    dm = DeformableMirror(tiny_wfs_params(), tiny_dm_params, f64_device).double().train()
+    annular = MakePupil(dm.Nres, f64_device, central_obstruction=0.3)
     annular[:, dm.Nres // 2:] = False
     dm.pupil = annular
-    dm.radialScaling = torch.tensor([0.04], device=device, dtype=torch.float64)
+    dm.radialScaling = torch.tensor([0.04], device=f64_device, dtype=torch.float64)
     dm.MakeZonalModes()
 
     total_act = int(dm.totalAct.item())
-    coefs = torch.randn(2, total_act, device=device, dtype=torch.float64, requires_grad=True)
+    coefs = torch.randn(2, total_act, device=f64_device, dtype=torch.float64, requires_grad=True)
     surface = dm(coefs)
     loss = (surface ** 2).sum()
     loss.backward()
@@ -527,17 +529,18 @@ def test_deformable_mirror_double_precision_gradcheck(
         "tangentialScaling": -2.0,
         "anamorphosisAngle": 18.0,
     }
+    f64_device = torch.device("cpu") if device.type == "mps" else device
     dm = DeformableMirror(
         tiny_wfs_params(),
         tiny_dm_params,
-        device,
+        f64_device,
         misreg=misreg,
         per_actuator_calibration=per_actuator,
     ).double().train()
 
     total_act = int(dm.totalAct.item())
-    coefs = torch.randn(2, total_act, device=device, dtype=torch.float64, requires_grad=True)
-    weights = torch.randn(2, dm.Nres, dm.Nres, device=device, dtype=torch.float64)
+    coefs = torch.randn(2, total_act, device=f64_device, dtype=torch.float64, requires_grad=True)
+    weights = torch.randn(2, dm.Nres, dm.Nres, device=f64_device, dtype=torch.float64)
 
     # Scale up output by 1e5 so finite differences are O(1) instead of O(1e-5 m)
     def fn(c, rot, shift, rad, tan, anam, sign, moffat, mech):
