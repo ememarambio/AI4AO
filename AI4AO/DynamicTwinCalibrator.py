@@ -26,9 +26,8 @@ import torch.nn.functional as F  # type: ignore[import]
 
 from .Temporal import (
     DMEpochSchedule,
-    DMSettlingFilter,
-    DifferentiableDelayLine,
-    MeanRevertingDelay,
+    DropStaleRTCDelay,
+    MarkovZOHActuatorEngine,
     _inv_softplus,
     catmull_rom_weights,
 )
@@ -427,8 +426,8 @@ class VariationalFitResult:
 
     losses: list
     schedule: DMEpochSchedule
-    delay_model: MeanRevertingDelay
-    settling: DMSettlingFilter
+    delay_model: DropStaleRTCDelay
+    settling: MarkovZOHActuatorEngine
     m: torch.Tensor
     s: torch.Tensor
     tau_hat: torch.Tensor

@@ -1,17 +1,25 @@
 """Differentiable temporal primitives for adaptive optics digital twins.
 
-Provides :math:`C^1`-smooth fractional subsystem delay lines
-(:func:`catmull_rom_weights`, :func:`catmull_rom_interp`,
-:class:`DifferentiableDelayLine`), reparameterized mean-reverting stochastic
-latency processes (:class:`MeanRevertingDelay`), 1st-order deformable mirror
-actuator settling dynamics (:class:`DMSettlingFilter`), and epoch-scheduled
-time-varying DM physics (:class:`DMEpochSchedule`). All operations are
-out-of-place and preserve ``float64`` precision for ``torch.autograd.gradcheck``.
+Provides continuous-time event-driven Zero-Order-Hold (ZOH) deformable mirror
+dynamics (:class:`MarkovZOHActuatorEngine`, :class:`ZOHExposureOutput`),
+causal CACAO latest-frame-wins stochastic RTC latency with exact :math:`O(T)`
+tridiagonal Markov Gaussian KL divergence (:class:`DropStaleRTCDelay`),
+phantom-knot Catmull-Rom interpolation (:func:`catmull_rom_weights`,
+:func:`catmull_rom_interp`), and physical-time :math:`C^1` non-uniform cubic
+Hermite epoch schedules with 1st-order tangent influence-function interpolation
+(:class:`DMEpochSchedule`). All operations are out-of-place, avoid on-device
+``float64`` allocations when driven by ``float32`` inputs (Apple Silicon MPS
+safe), and preserve exact ``float64`` precision for ``torch.autograd.gradcheck``.
 """
 
-import math
+from __future__ import annotations
 
+import math
+from typing import NamedTuple
+
+import numpy as np
 import torch  # type: ignore[import]
+import torch.autograd.forward_ad as fwAD  # type: ignore[import]
 import torch.nn as nn  # type: ignore[import]
 import torch.nn.functional as F  # type: ignore[import]
 
@@ -23,6 +31,94 @@ def _inv_softplus(y: float) -> float:
     if y > 20.0:
         return y + math.log(-math.expm1(-y))
     return math.log(math.expm1(y))
+
+
+def _phi1(x: torch.Tensor) -> torch.Tensor:
+    """Smooth Taylor-safe ``(1 - exp(-x)) / x = -expm1(-x) / x`` for ``x >= 0``."""
+    small = x.abs() < 1e-2
+    x_s = torch.where(small, x, torch.zeros_like(x))
+    x_m = torch.where(small, torch.ones_like(x), x)
+    taylor = 1.0 - x_s * (
+        0.5
+        - x_s * (
+            1.0 / 6.0
+            - x_s * (
+                1.0 / 24.0
+                - x_s * (
+                    1.0 / 120.0
+                    - x_s * (1.0 / 720.0 - x_s / 5040.0)
+                )
+            )
+        )
+    )
+    exact = -torch.expm1(-x_m) / x_m
+    return torch.where(small, taylor, exact)
+
+
+def _exp_ce_2nd(t: torch.Tensor, sigma: torch.Tensor, q: torch.Tensor):
+    """Overflow-free, branch-smooth ``(exp(-sigma*t)*C(t; q), exp(-sigma*t)*E(t; q))``.
+
+    Evaluates the fundamental 2nd-order solutions uniformly across underdamped
+    (``q > 0``), near-critical (``|q * t^2| < 1e-2`` Taylor blend), and
+    overdamped (``q < 0``) regimes with ``< 1e-18`` error at branch boundaries.
+    """
+    w = q * (t * t)
+    near_crit = w.abs() < 1e-2
+    under = (~near_crit) & (w > 0.0)
+    over = (~near_crit) & (w < 0.0)
+
+    w_s = torch.where(near_crit, w, torch.zeros_like(w))
+    c_taylor = 1.0 - w_s * (
+        0.5
+        - w_s * (
+            1.0 / 24.0
+            - w_s * (1.0 / 720.0 - w_s * (1.0 / 40320.0 - w_s / 3628800.0))
+        )
+    )
+    e_taylor = t * (
+        1.0
+        - w_s * (
+            1.0 / 6.0
+            - w_s * (
+                1.0 / 120.0
+                - w_s * (1.0 / 5040.0 - w_s * (1.0 / 362880.0 - w_s / 39916800.0))
+            )
+        )
+    )
+    decay_t = torch.exp(-sigma * t)
+    ec_crit = decay_t * c_taylor
+    ee_crit = decay_t * e_taylor
+
+    q_pos = torch.where(under, q, torch.ones_like(q))
+    wd = torch.sqrt(q_pos)
+    wd_t = wd * t
+    ec_under = decay_t * torch.cos(wd_t)
+    ee_under = decay_t * torch.sin(wd_t) / wd
+
+    q_neg = torch.where(over, -q, torch.ones_like(q))
+    beta = torch.sqrt(q_neg)
+    s_minus_b = torch.where(over, sigma - beta, torch.ones_like(sigma))
+    s_plus_b = torch.where(over, sigma + beta, torch.ones_like(sigma))
+    e1 = torch.exp(-s_minus_b * t)
+    e2 = torch.exp(-s_plus_b * t)
+    ec_over = 0.5 * (e1 + e2)
+    ee_over = 0.5 * e1 * (-torch.expm1(-2.0 * beta * t)) / beta
+
+    ec = torch.where(near_crit, ec_crit, torch.where(under, ec_under, ec_over))
+    ee = torch.where(near_crit, ee_crit, torch.where(under, ee_under, ee_over))
+    return ec, ee
+
+
+def _gl_unit_nodes(n_nodes: int, *, device, dtype) -> torch.Tensor:
+    """Return ``n_nodes`` Gauss-Legendre quadrature nodes mapped onto ``[0, 1]``."""
+    nodes, _ = np.polynomial.legendre.leggauss(int(n_nodes))
+    fracs = 0.5 * (nodes + 1.0)
+    return torch.tensor(fracs, device=device, dtype=dtype)
+
+
+# ---------------------------------------------------------------------------
+# Catmull-Rom interpolation (with linear phantom boundary knots)
+# ---------------------------------------------------------------------------
 
 
 def catmull_rom_weights(u):
@@ -48,15 +144,6 @@ def catmull_rom_weights(u):
     -------
     torch.Tensor
         Weight tensor of shape ``(*S, 4)`` summing identically to ``1``.
-
-    Examples
-    --------
-    >>> import torch
-    >>> from AI4AO.Temporal import catmull_rom_weights
-    >>> catmull_rom_weights(torch.tensor(0.0)).tolist()
-    [0.0, 1.0, 0.0, 0.0]
-    >>> round(catmull_rom_weights(torch.tensor(0.35)).sum().item(), 6)
-    1.0
     """
     if not torch.is_tensor(u):
         u = torch.as_tensor(u, dtype=torch.get_default_dtype())
@@ -74,25 +161,18 @@ def catmull_rom_weights(u):
 def catmull_rom_interp(values, positions, dim=1):
     """Interpolate ``values`` along axis ``dim`` with the 4-tap Catmull-Rom kernel.
 
-    Uses clamped boundary tap indices
-    ``(max(k - 1, 0), k, min(k + 1, L - 1), min(k + 2, L - 1))`` where
-    ``k = clamp(floor(positions), 0, L - 2)`` and ``u = positions - k``.
-    Reproduces exact discrete lookup at integer knots and is :math:`C^1`-smooth
-    across interior integer boundaries.
+    Uses linear phantom boundary extrapolation
+    :math:`x_{-1} = 2 x_0 - x_1` and :math:`x_L = 2 x_{L-1} - x_{L-2}`,
+    reproducing linear ramps identically across the full domain ``[0, L - 1]``,
+    matching discrete knots exactly, and preserving :math:`C^1` smoothness across
+    interior integer knot boundaries.
 
     Parameters
     ----------
     values : torch.Tensor
         Source tensor of shape ``(*lead, L, *trail)`` with ``L = values.shape[dim]``.
     positions : float or torch.Tensor
-        Continuous index coordinate(s) in ``[0, L - 1]``. Supports:
-
-        - a scalar (``float`` or 0-D tensor) applied to all slices along ``dim``;
-        - when ``dim > 0``: a ``(*lead,)`` tensor (one coordinate per batch
-          element, e.g. ``(B,)`` for ``values`` of shape ``(B, D_max, *S)``) or
-          a length-1 1-D tensor broadcast across the batch;
-        - when ``dim == 0``: any ``(*Q,)`` tensor of query coordinates evaluated
-          against the shared knots ``(L, *trail)``, returning ``(*Q, *trail)``.
+        Continuous index coordinate(s) in ``[0, L - 1]``.
     dim : int, optional
         Axis of ``values`` to interpolate along (default ``1``).
 
@@ -101,14 +181,6 @@ def catmull_rom_interp(values, positions, dim=1):
     torch.Tensor
         Interpolated tensor with ``dim`` contracted out (or replaced by ``*Q``
         when ``dim == 0`` and ``positions`` is non-scalar).
-
-    Examples
-    --------
-    >>> import torch
-    >>> from AI4AO.Temporal import catmull_rom_interp
-    >>> knots = torch.tensor([0.0, 1.0, 2.0, 3.0], dtype=torch.float64)
-    >>> round(catmull_rom_interp(knots, 1.5, dim=0).item(), 6)
-    1.5
     """
     if not torch.is_tensor(values):
         raise TypeError(f"values must be a torch.Tensor, got {type(values).__name__}")
@@ -142,24 +214,30 @@ def catmull_rom_interp(values, positions, dim=1):
             f"Incompatible positions shape {tuple(pos.shape)} for values shape {tuple(values.shape)} at dim={d}."
         )
 
+    # Linear phantom boundary knots: x_{-1} = 2*x_0 - x_1, x_L = 2*x_{L-1} - x_{L-2}
+    v_left = (2.0 * values.select(d, 0) - values.select(d, 1)).unsqueeze(d)
+    v_right = (2.0 * values.select(d, L - 1) - values.select(d, L - 2)).unsqueeze(d)
+    padded = torch.cat((v_left, values, v_right), dim=d)  # length L + 2 along dim d
+
     k = torch.floor(pos.detach()).long().clamp(0, L - 2)
     u = pos - k.to(pos.dtype)
     w = catmull_rom_weights(u)  # (*pos_shape, 4)
 
-    i_m1 = (k - 1).clamp(min=0)
-    i_0 = k
-    i_1 = (k + 1).clamp(max=L - 1)
-    i_2 = (k + 2).clamp(max=L - 1)
+    # In padded coordinates, original knot m sits at index m + 1
+    i_m1 = k
+    i_0 = k + 1
+    i_1 = k + 2
+    i_2 = k + 3
 
     if pos.ndim == 0:
         idx = torch.stack((i_m1, i_0, i_1, i_2), dim=0)  # (4,)
-        taps = torch.index_select(values, d, idx)  # (*lead, 4, *trail)
+        taps = torch.index_select(padded, d, idx)  # (*lead, 4, *trail)
         w_view = w.view(*([1] * d), 4, *([1] * len(trail_shape)))
         return (taps * w_view).sum(dim=d)
 
     if d == 0:
         idx = torch.stack((i_m1, i_0, i_1, i_2), dim=-1)  # (*Q, 4)
-        taps = values[idx]  # (*Q, 4, *trail)
+        taps = padded[idx]  # (*Q, 4, *trail)
         w_view = w.view(*pos.shape, 4, *([1] * len(trail_shape)))
         return (taps * w_view).sum(dim=pos.ndim)
 
@@ -168,7 +246,7 @@ def catmull_rom_interp(values, positions, dim=1):
         idx_exp = idx.view(*lead_shape, 4, *([1] * len(trail_shape))).expand(
             *lead_shape, 4, *trail_shape
         )
-        taps = torch.gather(values, d, idx_exp)  # (*lead, 4, *trail)
+        taps = torch.gather(padded, d, idx_exp)  # (*lead, 4, *trail)
         w_view = w.view(*lead_shape, 4, *([1] * len(trail_shape)))
         return (taps * w_view).sum(dim=d)
 
@@ -177,391 +255,1549 @@ def catmull_rom_interp(values, positions, dim=1):
     )
 
 
-class DifferentiableDelayLine(nn.Module):
-    """Differentiable FIFO buffer with :math:`C^1` fractional lag readout.
+# ---------------------------------------------------------------------------
+# Continuous-time event-driven Markov ZOH deformable mirror dynamics
+# ---------------------------------------------------------------------------
 
-    Maintains an out-of-place tensor history buffer ``history`` of shape
-    ``(B, D_max, *S)`` with the newest sample at index ``0`` and unread slots
-    zero-initialized. Continuous fractional lags ``tau`` in frames
-    (``0 <= tau <= D_max - 2``) are evaluated with the 4-tap Keys Catmull-Rom
-    cubic kernel, reproducing :class:`AI4AO.Utils.DelayLine` exactly at integer
-    lags while providing continuous gradients with respect to both buffered
-    signals and ``tau``.
+
+class ZOHExposureOutput(NamedTuple):
+    """Triple output emitted by :class:`MarkovZOHActuatorEngine`.
+
+    Attributes
+    ----------
+    a_exp_mean : torch.Tensor
+        Exact analytical exposure-averaged effective actuator state
+        :math:`\\bar{a}_k = \\frac{1}{d_{\\text{exp}}} \\int_{\\mathcal{W}_k} a_{\\text{eff}}(t)\\,dt`.
+    a_exp_var : torch.Tensor
+        Exact analytical intra-exposure actuator variance
+        :math:`\\sigma_{\\text{intra}, k}^2 = \\frac{1}{d_{\\text{exp}}} \\int_{\\mathcal{W}_k} (a_{\\text{eff}}(t) - \\bar{a}_k)^2\\,dt`.
+    a_nodes : torch.Tensor or None
+        Exact instantaneous :math:`a_{\\text{eff}}(t_{k,q})` evaluated at ``Q``
+        sub-exposure quadrature timestamps when ``n_nodes`` or ``node_fracs`` is
+        requested; ``None`` otherwise.
+    """
+
+    a_exp_mean: torch.Tensor
+    a_exp_var: torch.Tensor
+    a_nodes: torch.Tensor | None = None
+
+
+class _ZOHState(NamedTuple):
+    """Internal continuous boundary state of :class:`MarkovZOHActuatorEngine`."""
+
+    a_fast: torch.Tensor
+    v_fast: torch.Tensor | None  # None when order == 1
+    creep: torch.Tensor | None   # (B, P, totalAct) or None when n_creep == 0
+
+
+class MarkovZOHActuatorEngine(nn.Module):
+    """Event-driven continuous-time Markov Zero-Order-Hold (ZOH) actuator ODE engine.
+
+    Advances continuous actuator states of shape ``(B, totalAct)`` across DAC
+    command arrival timestamps :math:`A_n` (in frames) in :math:`O(1)` recurrent
+    boundary state, supporting:
+
+    - **1st-order fast mode** (``order=1``, default):
+      :math:`\\tau_{\\text{rise}}\\dot{a}_{\\text{fast}} + a_{\\text{fast}} = u(t)`
+      with :math:`\\tau_{\\text{rise}} \\ge 0` (including the exact instantaneous
+      limit :math:`\\tau_{\\text{rise}} = 0`), globally tied or per-actuator.
+    - **2nd-order membrane resonance** (``order=2``):
+      :math:`\\ddot{a}_{\\text{fast}} + 2\\zeta\\omega_0\\dot{a}_{\\text{fast}} + \\omega_0^2 a_{\\text{fast}} = \\omega_0^2 u(t)`
+      with :math:`\\omega_0 > 0` (``rad/frame``) and :math:`\\zeta > 0`, evaluated
+      with exact closed-form state transitions and analytical 1st/2nd moment
+      integrals across underdamped, critically damped, and overdamped regimes.
+    - **Prony viscoelastic elastomer creep** (``n_creep = P >= 0``):
+      :math:`P` decoupled slow modes :math:`\\tau_p\\dot{c}_p + c_p = u(t)`
+      forming :math:`a_{\\text{eff}}(t) = a_{\\text{fast}}(t) + \\sum_{p=1}^P \\alpha_p c_p(t)`.
+
+    Events are applied in chronological order of ascending arrival timestamp
+    :math:`A_i` (breaking ties by dispatch index :math:`i`) using the smooth
+    CACAO preemption rule :math:`u_{\\text{held}} \\leftarrow g_i u_i + (1 - g_i) u_{\\text{held}}`.
+    Frame index ``t = 0, 1, ...`` integrates over exposure window
+    :math:`\\mathcal{W}_t(\\Delta\\tau) = [t + 1 - d_{\\text{exp}} - \\Delta\\tau,\\; t + 1 - \\Delta\\tau]`.
 
     Parameters
     ----------
-    D_max : int
-        Total number of stored history slots (must be ``>= 2``). Supports
-        continuous lags ``tau`` in ``[0, D_max - 2]`` frames.
-    tau : float or torch.Tensor, optional
-        Default lag in frames used when :meth:`read` / :meth:`step` /
-        :meth:`forward` is called without an explicit ``tau``.
-
-    Examples
-    --------
-    >>> import torch
-    >>> from AI4AO.Temporal import DifferentiableDelayLine
-    >>> dl = DifferentiableDelayLine(D_max=6)
-    >>> for k in range(4):
-    ...     _ = dl.push(torch.full((1, 2), float(k)))
-    >>> dl.read(0.0).tolist()
-    [[3.0, 3.0]]
-    >>> dl.read(2.0).tolist()
-    [[1.0, 1.0]]
+    total_act : int
+        Number of DM actuators (``totalAct``).
+    order : int, optional
+        Fast actuator ODE order: ``1`` (default) or ``2``.
+    tau_rise : float or torch.Tensor, optional
+        Initial 1st-order rise time in frames (``>= tau_rise_min``, default ``0.0``).
+        Ignored when ``order == 2``.
+    tau_rise_min : float, optional
+        Lower floor for learnable ``tau_rise`` when ``order == 1`` (default ``0.0``).
+    instantaneous : bool, optional
+        Force exact instantaneous fast mode (``a_fast(t) = u_held(t)``). Defaults
+        to ``True`` when ``order == 1``, ``tau_rise == 0.0``, and ``tau_rise_min == 0.0``.
+    per_actuator : bool, optional
+        Learn independent fast dynamic parameters per actuator ``(totalAct,)``
+        instead of a shared scalar ``(1,)`` (default ``False``).
+    omega_0 : float or torch.Tensor, optional
+        Initial 2nd-order natural frequency in ``rad/frame`` (``> 0``, default ``2.4``).
+    zeta : float or torch.Tensor, optional
+        Initial 2nd-order damping ratio (``> 0``, default ``0.7``).
+    n_creep : int, optional
+        Number of Prony creep terms ``P >= 0``. Inferred from ``creep_alphas``
+        when ``creep_alphas`` is provided and ``n_creep == 0``.
+    creep_alphas : sequence or torch.Tensor, optional
+        Initial Prony creep amplitudes :math:`\\alpha_p > 0` of length ``P``.
+    creep_taus : sequence or torch.Tensor, optional
+        Initial Prony creep time constants :math:`\\tau_p > 0` in frames of length ``P``.
+    d_exp : float, optional
+        Default exposure fraction in ``(0, 1]`` frames (default ``1.0``).
+    preempt_sharpness : float, optional
+        Optional default CACAO preemption sigmoid sharpness :math:`\\eta > 0`.
+        When set and ``preemption`` is not explicitly supplied to :meth:`unroll`
+        or :meth:`step`, updates smooth latest-frame-wins gates
+        :math:`g_m \\leftarrow g_m \\operatorname{sigmoid}(\\eta(A_n - A_m))`
+        live across in-flight pending commands and newly dispatched commands.
+    max_lag_horizon : int, optional
+        Number of past integer-frame boundary snapshots retained for streaming
+        or chunked ``lag_offsets > 0`` queries (default ``4``).
+    dm : DeformableMirror, optional
+        Optional DM reference for :meth:`surface_step` / :meth:`opd_from_exposure`
+        (not registered as a submodule).
+    device : str or torch.device, optional
+        Device for learnable parameters.
+    dtype : torch.dtype, optional
+        Floating-point dtype for learnable parameters.
     """
 
-    def __init__(self, D_max: int, tau=None):
+    _POS_EPS = 1e-6
+
+    def __init__(
+        self,
+        total_act: int,
+        *,
+        order: int = 1,
+        tau_rise=0.0,
+        tau_rise_min: float = 0.0,
+        instantaneous: bool | None = None,
+        per_actuator: bool = False,
+        omega_0=2.4,
+        zeta=0.7,
+        n_creep: int = 0,
+        creep_alphas=None,
+        creep_taus=None,
+        d_exp: float = 1.0,
+        preempt_sharpness: float | None = None,
+        max_lag_horizon: int = 4,
+        dm=None,
+        device=None,
+        dtype=None,
+    ):
         super().__init__()
-        if isinstance(D_max, bool) or int(D_max) != D_max or D_max < 2:
-            raise ValueError(f"D_max must be an integer >= 2, got {D_max!r}")
-        self.D_max = int(D_max)
-        self.max_delay = self.D_max - 2
-        self.tau = tau
-        self.history = None
+        total_act = int(total_act)
+        if total_act < 1:
+            raise ValueError(f"total_act must be >= 1, got {total_act}")
+        if order not in (1, 2):
+            raise ValueError(f"order must be 1 or 2, got {order!r}")
+        if not (0.0 < d_exp <= 1.0):
+            raise ValueError(f"d_exp must lie in (0, 1], got {d_exp}")
+        if tau_rise_min < 0.0:
+            raise ValueError(f"tau_rise_min must be >= 0, got {tau_rise_min}")
+        if preempt_sharpness is not None and preempt_sharpness <= 0.0:
+            raise ValueError(f"preempt_sharpness must be > 0, got {preempt_sharpness}")
+        if max_lag_horizon < 1:
+            raise ValueError(f"max_lag_horizon must be >= 1, got {max_lag_horizon}")
+
+        self.total_act = total_act
+        self.order = int(order)
+        self.per_actuator = bool(per_actuator)
+        self.tau_rise_min = float(tau_rise_min)
+        self.d_exp = float(d_exp)
+        self.preempt_sharpness = None if preempt_sharpness is None else float(preempt_sharpness)
+        self.max_lag_horizon = int(max_lag_horizon)
+        self._dm_holder = (dm,)
+
+        shape = (total_act,) if self.per_actuator else (1,)
+        target_dtype = dtype if dtype is not None else torch.get_default_dtype()
+
+        def _broadcast_param(val, name):
+            t = torch.as_tensor(val, device=device, dtype=target_dtype)
+            if t.ndim == 0 or t.numel() == 1:
+                return t.reshape(1).expand(shape).clone()
+            if t.shape == shape:
+                return t.clone()
+            raise ValueError(f"{name} shape {tuple(t.shape)} incompatible with expected shape {shape}")
+
+        if self.order == 1:
+            tr_t = _broadcast_param(tau_rise, "tau_rise")
+            if torch.any(tr_t < self.tau_rise_min):
+                raise ValueError(f"tau_rise must be >= tau_rise_min ({self.tau_rise_min}).")
+            all_zero = bool(torch.all(tr_t == 0.0).item()) and self.tau_rise_min == 0.0
+            self.instantaneous = all_zero if instantaneous is None else bool(instantaneous)
+            if self.instantaneous:
+                self.register_parameter("raw_tau_rise", None)
+            else:
+                diff = tr_t - self.tau_rise_min
+                if torch.any(diff <= 0.0):
+                    raise ValueError(
+                        "tau_rise must be strictly > tau_rise_min when instantaneous=False."
+                    )
+                raw_tr = torch.tensor(
+                    [_inv_softplus(float(v)) for v in diff.detach().cpu().reshape(-1)],
+                    device=device,
+                    dtype=target_dtype,
+                ).reshape(shape)
+                self.raw_tau_rise = nn.Parameter(raw_tr)
+            self.register_parameter("raw_omega_0", None)
+            self.register_parameter("raw_zeta", None)
+        else:
+            self.instantaneous = False
+            self.register_parameter("raw_tau_rise", None)
+            w0_t = _broadcast_param(omega_0, "omega_0")
+            z_t = _broadcast_param(zeta, "zeta")
+            if torch.any(w0_t <= self._POS_EPS):
+                raise ValueError(f"omega_0 must be > {self._POS_EPS}.")
+            if torch.any(z_t <= self._POS_EPS):
+                raise ValueError(f"zeta must be > {self._POS_EPS}.")
+            raw_w0 = torch.tensor(
+                [_inv_softplus(float(v) - self._POS_EPS) for v in w0_t.detach().cpu().reshape(-1)],
+                device=device,
+                dtype=target_dtype,
+            ).reshape(shape)
+            raw_z = torch.tensor(
+                [_inv_softplus(float(v) - self._POS_EPS) for v in z_t.detach().cpu().reshape(-1)],
+                device=device,
+                dtype=target_dtype,
+            ).reshape(shape)
+            self.raw_omega_0 = nn.Parameter(raw_w0)
+            self.raw_zeta = nn.Parameter(raw_z)
+
+        # Prony viscoelastic creep terms
+        if creep_alphas is not None or creep_taus is not None:
+            if creep_alphas is None or creep_taus is None:
+                raise ValueError("creep_alphas and creep_taus must either both be provided or both be None.")
+            ca = torch.as_tensor(creep_alphas, device=device, dtype=target_dtype).reshape(-1)
+            ct = torch.as_tensor(creep_taus, device=device, dtype=target_dtype).reshape(-1)
+            if ca.shape != ct.shape:
+                raise ValueError(
+                    f"creep_alphas and creep_taus must have the same length, got {ca.numel()} and {ct.numel()}"
+                )
+            if n_creep != 0 and n_creep != ca.numel():
+                raise ValueError(f"n_creep={n_creep} disagrees with len(creep_alphas)={ca.numel()}")
+            n_creep = int(ca.numel())
+        else:
+            n_creep = int(n_creep)
+            if n_creep < 0:
+                raise ValueError(f"n_creep must be >= 0, got {n_creep}")
+            if n_creep > 0:
+                ca = torch.full((n_creep,), 0.05, device=device, dtype=target_dtype)
+                ct = torch.tensor(
+                    [8.0 * (4.0**p) for p in range(n_creep)], device=device, dtype=target_dtype
+                )
+            else:
+                ca = ct = None
+
+        self.n_creep = n_creep
+        if self.n_creep > 0:
+            if torch.any(ca <= 0.0):
+                raise ValueError("creep_alphas must be strictly positive.")
+            if torch.any(ct <= self._POS_EPS):
+                raise ValueError(f"creep_taus must be > {self._POS_EPS}.")
+            raw_ca = torch.tensor(
+                [_inv_softplus(float(v)) for v in ca.detach().cpu().reshape(-1)],
+                device=device,
+                dtype=target_dtype,
+            )
+            raw_ct = torch.tensor(
+                [_inv_softplus(float(v) - self._POS_EPS) for v in ct.detach().cpu().reshape(-1)],
+                device=device,
+                dtype=target_dtype,
+            )
+            self.raw_creep_alphas = nn.Parameter(raw_ca)
+            self.raw_creep_taus = nn.Parameter(raw_ct)
+        else:
+            self.register_parameter("raw_creep_alphas", None)
+            self.register_parameter("raw_creep_taus", None)
+
+        # Recurrent streaming state
+        self._state: _ZOHState | None = None
+        self._u_held: torch.Tensor | None = None
+        self._t_frame: int = 0
+        self._pending: list[tuple[torch.Tensor, int, torch.Tensor, torch.Tensor]] = []
+        self._dispatch_counter: int = 0
+        self._history_snaps: dict[int, tuple[_ZOHState, torch.Tensor]] = {}
+
+    @property
+    def dm(self):
+        """Optional :class:`AI4AO.DeformableMirror` attached for OPD mapping."""
+        return self._dm_holder[0]
+
+    @dm.setter
+    def dm(self, value):
+        self._dm_holder = (value,)
 
     def _apply(self, fn):
         super()._apply(fn)
-        if self.history is not None and torch.is_tensor(self.history):
-            self.history = fn(self.history)
-        if (
-            self.tau is not None
-            and torch.is_tensor(self.tau)
-            and not isinstance(self.tau, nn.Parameter)
-        ):
-            self.tau = fn(self.tau)
+        if self._state is not None:
+            self._state = _ZOHState(
+                a_fast=fn(self._state.a_fast),
+                v_fast=None if self._state.v_fast is None else fn(self._state.v_fast),
+                creep=None if self._state.creep is None else fn(self._state.creep),
+            )
+        if self._u_held is not None:
+            self._u_held = fn(self._u_held)
+        if self._pending:
+            self._pending = [(fn(a), idx, fn(u), fn(g)) for (a, idx, u, g) in self._pending]
+        if self._history_snaps:
+            self._history_snaps = {
+                tf: (
+                    _ZOHState(
+                        fn(st.a_fast),
+                        None if st.v_fast is None else fn(st.v_fast),
+                        None if st.creep is None else fn(st.creep),
+                    ),
+                    fn(uh),
+                )
+                for tf, (st, uh) in self._history_snaps.items()
+            }
         return self
 
-    def reset(self, batch_size=None, sample_shape=None, *, device=None, dtype=None, history=None):
-        """Reset or initialize the delay history buffer.
+    def _ref_device_dtype(self, fallback_tensor=None):
+        for p in self.parameters():
+            return p.device, p.dtype
+        if fallback_tensor is not None:
+            return fallback_tensor.device, fallback_tensor.dtype
+        return torch.device("cpu"), torch.get_default_dtype()
 
-        Parameters
-        ----------
-        batch_size : int, optional
-            If provided together with ``sample_shape``, pre-allocates an
-            all-zero buffer of shape ``(batch_size, D_max, *sample_shape)``.
-        sample_shape : tuple of int, optional
-            Trailing per-sample shape ``*S``.
-        device : str or torch.device, optional
-            Device for pre-allocated zero buffer.
-        dtype : torch.dtype, optional
-            Dtype for pre-allocated zero buffer.
-        history : torch.Tensor, optional
-            Explicit initial buffer of shape ``(B, D_max, *S)``.
-        """
-        if history is not None:
-            if history.ndim < 2 or history.shape[1] != self.D_max:
-                raise ValueError(
-                    f"history must have shape (B, {self.D_max}, *S), got {tuple(history.shape)}"
-                )
-            self.history = history
-        elif batch_size is not None and sample_shape is not None:
-            self.history = torch.zeros(
-                (int(batch_size), self.D_max, *tuple(sample_shape)),
-                device=device,
-                dtype=dtype,
-            )
-        else:
-            self.history = None
+    @property
+    def tau_rise(self):
+        """1st-order rise time in frames (``None`` when ``order == 2``)."""
+        if self.order != 1:
+            return None
+        if self.instantaneous:
+            dev, dt = self._ref_device_dtype()
+            shape = (self.total_act,) if self.per_actuator else (1,)
+            return torch.zeros(shape, device=dev, dtype=dt)
+        return self.tau_rise_min + F.softplus(self.raw_tau_rise)
+
+    @property
+    def omega_0(self):
+        """2nd-order natural frequency in ``rad/frame`` (``None`` when ``order == 1``)."""
+        if self.order != 2:
+            return None
+        return F.softplus(self.raw_omega_0) + self._POS_EPS
+
+    @property
+    def zeta(self):
+        """2nd-order damping ratio (``None`` when ``order == 1``)."""
+        if self.order != 2:
+            return None
+        return F.softplus(self.raw_zeta) + self._POS_EPS
+
+    @property
+    def creep_alphas(self):
+        """Prony creep amplitudes ``(P,)`` (``None`` when ``n_creep == 0``)."""
+        if self.n_creep == 0:
+            return None
+        return F.softplus(self.raw_creep_alphas)
+
+    @property
+    def creep_taus(self):
+        """Prony creep time constants ``(P,)`` in frames (``None`` when ``n_creep == 0``)."""
+        if self.n_creep == 0:
+            return None
+        return F.softplus(self.raw_creep_taus) + self._POS_EPS
+
+    def reset(self):
+        """Reset continuous actuator boundary state, held command, and pending arrivals."""
+        self._state = None
+        self._u_held = None
+        self._t_frame = 0
+        self._pending = []
+        self._dispatch_counter = 0
+        self._history_snaps = {}
         return self
 
     def detach_state(self):
-        """Detach the stored history buffer from the current autograd graph."""
-        if self.history is not None:
-            self.history = self.history.detach()
+        """Detach recurrent continuous state and pending queue from the autograd graph."""
+        if self._state is not None:
+            self._state = _ZOHState(
+                a_fast=self._state.a_fast.detach(),
+                v_fast=None if self._state.v_fast is None else self._state.v_fast.detach(),
+                creep=None if self._state.creep is None else self._state.creep.detach(),
+            )
+        if self._u_held is not None:
+            self._u_held = self._u_held.detach()
+        if self._pending:
+            self._pending = [
+                (a.detach(), idx, u.detach(), g.detach()) for (a, idx, u, g) in self._pending
+            ]
+        if self._history_snaps:
+            self._history_snaps = {
+                tf: (
+                    _ZOHState(
+                        st.a_fast.detach(),
+                        None if st.v_fast is None else st.v_fast.detach(),
+                        None if st.creep is None else st.creep.detach(),
+                    ),
+                    uh.detach(),
+                )
+                for tf, (st, uh) in self._history_snaps.items()
+            }
         return self
 
-    def push(self, x):
-        """Insert a new sample ``x`` of shape ``(B, *S)`` at slot ``0`` out-of-place.
+    def _zero_state(self, batch_size: int, device, dtype, n_creep: int) -> _ZOHState:
+        a_fast = torch.zeros((batch_size, self.total_act), device=device, dtype=dtype)
+        v_fast = (
+            torch.zeros((batch_size, self.total_act), device=device, dtype=dtype)
+            if self.order == 2
+            else None
+        )
+        creep = (
+            torch.zeros((batch_size, n_creep, self.total_act), device=device, dtype=dtype)
+            if n_creep > 0
+            else None
+        )
+        return _ZOHState(a_fast=a_fast, v_fast=v_fast, creep=creep)
 
-        Parameters
-        ----------
-        x : torch.Tensor
-            Newest tensor sample of shape ``(B, *S)``.
-
-        Returns
-        -------
-        torch.Tensor
-            Updated history buffer of shape ``(B, D_max, *S)``.
-        """
-        if not torch.is_tensor(x) or x.ndim < 1:
-            raise ValueError(f"push() expects a tensor with shape (B, *S), got {type(x).__name__}")
-        if self.history is None:
-            zeros = torch.zeros(
-                (x.shape[0], self.D_max - 1, *x.shape[1:]),
-                device=x.device,
-                dtype=x.dtype,
-            )
-            self.history = torch.cat([x.unsqueeze(1), zeros], dim=1)
-        else:
-            if x.shape[0] != self.history.shape[0] or x.shape[1:] != self.history.shape[2:]:
-                raise ValueError(
-                    f"Sample shape {tuple(x.shape)} does not match buffer "
-                    f"(B={self.history.shape[0]}, *S={tuple(self.history.shape[2:])})."
+    def _resolve_dynamics(
+        self,
+        *,
+        device,
+        dtype,
+        tau_rise=None,
+        omega_0=None,
+        zeta=None,
+        creep_alphas=None,
+        creep_taus=None,
+    ):
+        """Resolve effective fast & creep dynamic parameters onto ``(device, dtype)``."""
+        if self.order == 1:
+            if tau_rise is not None:
+                tr = (
+                    tau_rise.to(device=device, dtype=dtype)
+                    if torch.is_tensor(tau_rise)
+                    else torch.tensor(tau_rise, device=device, dtype=dtype)
                 )
-            self.history = torch.cat([x.unsqueeze(1), self.history[:, :-1]], dim=1)
-        return self.history
-
-    def read(self, tau=None, *, history=None):
-        """Read delayed values at fractional lag ``tau`` in frames.
-
-        Parameters
-        ----------
-        tau : float or torch.Tensor, optional
-            Fractional lag in ``[0, D_max - 2]`` frames: Python float/int,
-            0-D tensor, ``(1,)``, ``(B,)``, or ``(B, 1)`` tensor. Defaults to
-            ``self.tau``.
-        history : torch.Tensor, optional
-            Explicit history tensor ``(B, D_max, *S)`` to read from instead of
-            ``self.history`` (useful for pure functional ``gradcheck``).
-
-        Returns
-        -------
-        torch.Tensor
-            Delayed tensor of shape ``(B, *S)``.
-        """
-        H = self.history if history is None else history
-        if H is None:
-            raise RuntimeError("DifferentiableDelayLine.read() before any push()")
-        if H.ndim < 2 or H.shape[1] != self.D_max:
-            raise ValueError(
-                f"history must have shape (B, {self.D_max}, *S), got {tuple(H.shape)}"
-            )
-
-        lag = self.tau if tau is None else tau
-        if lag is None:
-            raise ValueError("tau must be provided to read(tau) or at construction.")
-
-        if torch.is_tensor(lag):
-            lag_t = lag.to(device=H.device, dtype=H.dtype)
+                is_inst = (not torch.is_tensor(tau_rise) or not tau_rise.requires_grad) and bool(
+                    torch.all(tr == 0.0).item()
+                )
+            elif self.instantaneous:
+                tr = None
+                is_inst = True
+            else:
+                tr = self.tau_rise.to(device=device, dtype=dtype)
+                is_inst = False
+            w0 = z = None
         else:
-            lag_t = torch.as_tensor(lag, device=H.device, dtype=H.dtype)
-
-        if lag_t.ndim == 2 and lag_t.shape == (H.shape[0], 1):
-            lag_t = lag_t.squeeze(-1)
-
-        if torch.any(lag_t < 0) or torch.any(lag_t > self.max_delay):
-            raise ValueError(
-                f"tau must lie in [0, {self.max_delay}] frames (D_max={self.D_max}), "
-                f"got min={lag_t.detach().min().item():.6g}, max={lag_t.detach().max().item():.6g}."
+            tr = None
+            is_inst = False
+            w0 = (
+                omega_0.to(device=device, dtype=dtype)
+                if torch.is_tensor(omega_0)
+                else (
+                    torch.tensor(omega_0, device=device, dtype=dtype)
+                    if omega_0 is not None
+                    else self.omega_0.to(device=device, dtype=dtype)
+                )
+            )
+            z = (
+                zeta.to(device=device, dtype=dtype)
+                if torch.is_tensor(zeta)
+                else (
+                    torch.tensor(zeta, device=device, dtype=dtype)
+                    if zeta is not None
+                    else self.zeta.to(device=device, dtype=dtype)
+                )
             )
 
-        return catmull_rom_interp(H, lag_t, dim=1)
+        if (creep_alphas is None) != (creep_taus is None):
+            raise ValueError("creep_alphas and creep_taus must either both be provided or both be None.")
+        if creep_alphas is not None:
+            ca = (
+                creep_alphas.to(device=device, dtype=dtype).reshape(-1)
+                if torch.is_tensor(creep_alphas)
+                else torch.tensor(creep_alphas, device=device, dtype=dtype).reshape(-1)
+            )
+            ct = (
+                creep_taus.to(device=device, dtype=dtype).reshape(-1)
+                if torch.is_tensor(creep_taus)
+                else torch.tensor(creep_taus, device=device, dtype=dtype).reshape(-1)
+            )
+            if ca.shape != ct.shape:
+                raise ValueError(
+                    f"creep_alphas and creep_taus must have the same length, got {ca.numel()} and {ct.numel()}"
+                )
+            if ca.numel() == 0:
+                ca = ct = None
+        elif self.n_creep > 0:
+            ca = self.creep_alphas.to(device=device, dtype=dtype)
+            ct = self.creep_taus.to(device=device, dtype=dtype)
+        else:
+            ca = ct = None
 
-    def step(self, x, tau=None):
-        """Push ``x`` and immediately read out the delayed tensor at ``tau``."""
-        self.push(x)
-        return self.read(tau)
+        return is_inst, tr, w0, z, ca, ct
 
-    def forward(self, x, tau=None):
-        """Alias for :meth:`step` so the delay line can be invoked as an ``nn.Module``."""
-        return self.step(x, tau)
+    # --- Exact constant-command sub-segment ODE primitives ---
 
-    def unroll(self, seq, tau=None):
-        """Push and read a sequence ``seq`` of shape ``(B, T, *S)`` over ``T`` frames.
+    def _advance_subseg(
+        self,
+        state: _ZOHState,
+        u_held: torch.Tensor,
+        dt: torch.Tensor,
+        is_inst: bool,
+        tr: torch.Tensor | None,
+        w0: torch.Tensor | None,
+        z: torch.Tensor | None,
+        ct: torch.Tensor | None,
+    ) -> _ZOHState:
+        """Advance continuous state across constant-command sub-interval of length ``dt`` ``(B, 1)``."""
+        if self.order == 1:
+            if is_inst:
+                # On a zero-duration segment, preserve boundary state; on dt > 0, jumps to u_held
+                a_next = torch.where(dt > 0.0, u_held, state.a_fast)
+            else:
+                decay = torch.exp(-dt / tr)
+                a_next = u_held + (state.a_fast - u_held) * decay
+            v_next = None
+        else:
+            sigma = z * w0
+            q = (w0 * w0) * (1.0 - z * z)
+            ec, ee = _exp_ce_2nd(dt, sigma, q)
+            e0 = state.a_fast - u_held
+            v0 = state.v_fast
+            e_next = e0 * ec + (sigma * e0 + v0) * ee
+            v_next = v0 * ec - (sigma * v0 + (w0 * w0) * e0) * ee
+            a_next = u_held + e_next
+
+        if ct is not None:
+            # state.creep: (B, P, totalAct), u_held: (B, totalAct), dt: (B, 1), ct: (P,)
+            u_c = u_held.unsqueeze(1)
+            dt_c = dt.unsqueeze(-1)
+            ct_c = ct.view(1, -1, 1)
+            decay_c = torch.exp(-dt_c / ct_c)
+            c_next = u_c + (state.creep - u_c) * decay_c
+        else:
+            c_next = None
+
+        return _ZOHState(a_fast=a_next, v_fast=v_next, creep=c_next)
+
+    def _readout_instant(
+        self,
+        state: _ZOHState,
+        u_held: torch.Tensor,
+        is_inst: bool,
+        ca: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Compute instantaneous effective surface ``a_eff(t) = a_fast(t) + sum_p alpha_p c_p(t)``."""
+        a = u_held if (self.order == 1 and is_inst) else state.a_fast
+        if ca is not None:
+            a = a + (ca.view(1, -1, 1) * state.creep).sum(dim=1)
+        return a
+
+    def _subseg_first_moment(
+        self,
+        state0: _ZOHState,
+        state1: _ZOHState,
+        u_held: torch.Tensor,
+        dt: torch.Tensor,
+        is_inst: bool,
+        tr: torch.Tensor | None,
+        w0: torch.Tensor | None,
+        z: torch.Tensor | None,
+        ca: torch.Tensor | None,
+        ct: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Exact integral ``int_0^{dt} a_eff(t_a + tau) dtau`` of shape ``(B, totalAct)``."""
+        if self.order == 1:
+            if is_inst:
+                m1 = u_held * dt
+            else:
+                # u*dt + (a0 - u) * dt * phi1(dt / tr)
+                m1 = u_held * dt + (state0.a_fast - u_held) * (dt * _phi1(dt / tr))
+        else:
+            m1_e = self._subseg_2nd_m1(state0.a_fast - u_held, state0.v_fast, state1.a_fast - u_held, state1.v_fast, dt, w0, z)
+            m1 = u_held * dt + m1_e
+
+        if ca is not None:
+            u_c = u_held.unsqueeze(1)
+            dt_c = dt.unsqueeze(-1)
+            ct_c = ct.view(1, -1, 1)
+            ca_c = ca.view(1, -1, 1)
+            m1_c = u_c * dt_c + (state0.creep - u_c) * (dt_c * _phi1(dt_c / ct_c))
+            m1 = m1 + (ca_c * m1_c).sum(dim=1)
+
+        return m1
+
+    @staticmethod
+    def _subseg_2nd_m1(e0, v0, e1, v1, dt, w0, z):
+        """Exact ``int_0^{dt} e(tau) dtau`` for 2nd-order homogeneous error ``e(tau)``."""
+        sigma = z * w0
+        w0_sq = w0 * w0
+        small = (w0 * dt) < 1e-2
+
+        # Exact ODE identity: w0^2 * int e = 2*sigma*(e0 - e1) + (v0 - v1)
+        exact = (2.0 * sigma * (e0 - e1) + (v0 - v1)) / w0_sq
+
+        # 7-term Taylor for tiny w0*dt (< 1e-18 mismatch at boundary, zero float32 cancellation)
+        d0 = e0
+        d1 = v0
+        d2 = -w0_sq * d0 - 2.0 * sigma * d1
+        d3 = -w0_sq * d1 - 2.0 * sigma * d2
+        d4 = -w0_sq * d2 - 2.0 * sigma * d3
+        d5 = -w0_sq * d3 - 2.0 * sigma * d4
+        d6 = -w0_sq * d4 - 2.0 * sigma * d5
+        taylor = dt * (
+            d0
+            + dt * (
+                0.5 * d1
+                + dt * (
+                    d2 / 6.0
+                    + dt * (d3 / 24.0 + dt * (d4 / 120.0 + dt * (d5 / 720.0 + dt * d6 / 5040.0)))
+                )
+            )
+        )
+        return torch.where(small, taylor, exact)
+
+    @staticmethod
+    def _subseg_2nd_j2(e0, v0, e1, v1, dt, w0, z):
+        """Exact Lyapunov integral ``int_0^{dt} e(tau)^2 dtau`` across all damping regimes."""
+        sigma = z * w0
+        w0_sq = w0 * w0
+        small = (w0 * dt) < 1e-2
+
+        # V(e, v) = ((4*sigma^2 + w0^2)*e^2 + 4*sigma*e*v + v^2) / (4*sigma*w0^2)
+        c_ee = 4.0 * sigma * sigma + w0_sq
+        denom = 4.0 * sigma * w0_sq
+        v_start = (c_ee * e0 * e0 + 4.0 * sigma * e0 * v0 + v0 * v0) / denom
+        v_end = (c_ee * e1 * e1 + 4.0 * sigma * e1 * v1 + v1 * v1) / denom
+        exact = v_start - v_end
+
+        # Taylor series of e(tau)^2 integrated term-by-term for tiny w0*dt
+        d0 = e0
+        d1 = v0
+        d2 = -w0_sq * d0 - 2.0 * sigma * d1
+        d3 = -w0_sq * d1 - 2.0 * sigma * d2
+        d4 = -w0_sq * d2 - 2.0 * sigma * d3
+        d5 = -w0_sq * d3 - 2.0 * sigma * d4
+        d6 = -w0_sq * d4 - 2.0 * sigma * d5
+        p = (d0, d1, d2 / 2.0, d3 / 6.0, d4 / 24.0, d5 / 120.0, d6 / 720.0)
+        dt_pow = dt
+        taylor = torch.zeros_like(e0)
+        for m in range(7):
+            qm = sum(p[i] * p[m - i] for i in range(m + 1))
+            taylor = taylor + (qm / float(m + 1)) * dt_pow
+            dt_pow = dt_pow * dt
+        return torch.where(small, taylor, exact)
+
+    @staticmethod
+    def _subseg_2nd_cross_exp(e0, v0, e1, v1, dt, w0, z, lam):
+        """Exact ``int_0^{dt} e(tau) * exp(-lam * tau) dtau`` via ODE integration by parts."""
+        sigma = z * w0
+        w0_sq = w0 * w0
+        # All tensors broadcast against (B, P, totalAct)
+        small = ((w0 + lam) * dt) < 1e-2
+
+        denom = w0_sq + 2.0 * sigma * lam + lam * lam
+        two_s_plus_l = 2.0 * sigma + lam
+        exact = (
+            (v0 + two_s_plus_l * e0)
+            - (v1 + two_s_plus_l * e1) * torch.exp(-lam * dt)
+        ) / denom
+
+        # Taylor series for tiny (w0 + lam)*dt
+        d0 = e0
+        d1 = v0
+        d2 = -w0_sq * d0 - 2.0 * sigma * d1
+        d3 = -w0_sq * d1 - 2.0 * sigma * d2
+        d4 = -w0_sq * d2 - 2.0 * sigma * d3
+        d5 = -w0_sq * d3 - 2.0 * sigma * d4
+        d6 = -w0_sq * d4 - 2.0 * sigma * d5
+        p = (d0, d1, d2 / 2.0, d3 / 6.0, d4 / 24.0, d5 / 120.0, d6 / 720.0)
+        neg_l = -lam
+        r = [torch.ones_like(lam)]
+        for k in range(1, 7):
+            r.append(r[-1] * neg_l / float(k))
+        dt_pow = dt
+        taylor = torch.zeros_like(exact)
+        for m in range(7):
+            sm = sum(p[i] * r[m - i] for i in range(m + 1))
+            taylor = taylor + (sm / float(m + 1)) * dt_pow
+            dt_pow = dt_pow * dt
+        return torch.where(small, taylor, exact)
+
+    def _subseg_centered_second_moment(
+        self,
+        state0: _ZOHState,
+        state1: _ZOHState,
+        u_held: torch.Tensor,
+        dt: torch.Tensor,
+        center: torch.Tensor,
+        is_inst: bool,
+        tr: torch.Tensor | None,
+        w0: torch.Tensor | None,
+        z: torch.Tensor | None,
+        ca: torch.Tensor | None,
+        ct: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Exact centered quadratic integral ``int_0^{dt} (a_eff(t_a + tau) - center)^2 dtau``."""
+        w_tot = 1.0 + (ca.sum() if ca is not None else 0.0)
+        c0 = w_tot * u_held - center  # (B, totalAct)
+
+        # Collect exponential modes (coeff, rate) for unified cross-term summation
+        exp_coeffs: list[torch.Tensor] = []
+        exp_rates: list[torch.Tensor] = []
+
+        if self.order == 1:
+            if not is_inst:
+                exp_coeffs.append(state0.a_fast - u_held)
+                exp_rates.append(1.0 / tr)
+            acc = (c0 * c0) * dt
+        else:
+            e0 = state0.a_fast - u_held
+            v0 = state0.v_fast
+            e1 = state1.a_fast - u_held
+            v1 = state1.v_fast
+            m1_e = self._subseg_2nd_m1(e0, v0, e1, v1, dt, w0, z)
+            j2_e = self._subseg_2nd_j2(e0, v0, e1, v1, dt, w0, z)
+            acc = (c0 * c0) * dt + 2.0 * c0 * m1_e + j2_e
+
+        if ca is not None:
+            P = ca.shape[0]
+            for p_idx in range(P):
+                coeff_p = ca[p_idx] * (state0.creep[:, p_idx, :] - u_held)
+                rate_p = 1.0 / ct[p_idx]
+                exp_coeffs.append(coeff_p)
+                exp_rates.append(rate_p)
+                if self.order == 2:
+                    j_cross = self._subseg_2nd_cross_exp(
+                        e0, v0, e1, v1, dt, w0, z, rate_p
+                    )
+                    acc = acc + 2.0 * coeff_p * j_cross
+
+        n_exp = len(exp_coeffs)
+        for i in range(n_exp):
+            ci, li = exp_coeffs[i], exp_rates[i]
+            # 2 * c0 * ci * int exp(-li * tau)
+            acc = acc + 2.0 * c0 * ci * (dt * _phi1(li * dt))
+            # ci^2 * int exp(-2 * li * tau)
+            acc = acc + (ci * ci) * (dt * _phi1((2.0 * li) * dt))
+            for j in range(i + 1, n_exp):
+                cj, lj = exp_coeffs[j], exp_rates[j]
+                acc = acc + 2.0 * ci * cj * (dt * _phi1((li + lj) * dt))
+
+        return acc
+
+    # --- Event-driven window integration ---
+
+    def _integrate_window(
+        self,
+        t_init: float,
+        state_init: _ZOHState,
+        u_held_init: torch.Tensor,
+        consumed_init: torch.Tensor,
+        w_start: float,
+        w_end: float,
+        A_sorted: torch.Tensor,
+        A_sorted_cpu: torch.Tensor,
+        u_sorted: torch.Tensor,
+        g_sorted: torch.Tensor,
+        *,
+        node_fracs: torch.Tensor | None,
+        is_inst: bool,
+        tr: torch.Tensor | None,
+        w0: torch.Tensor | None,
+        z: torch.Tensor | None,
+        ca: torch.Tensor | None,
+        ct: torch.Tensor | None,
+    ):
+        """Advance from ``t_init`` to ``w_end`` and analytically integrate ``[w_start, w_end]``."""
+        B = u_held_init.shape[0]
+        device = u_held_init.device
+        dtype = u_held_init.dtype
+        M = A_sorted.shape[1]
+        d_exp = w_end - w_start
+
+        state = state_init
+        u_held = u_held_init
+        consumed = consumed_init.clone()
+        t_cur = torch.full((B, 1), float(t_init), device=device, dtype=dtype)
+
+        # Helper: advance from current t_cur to target_scalar, optionally recording sub-segments
+        def _advance_to(target_scalar: float, record: bool):
+            nonlocal state, u_held, t_cur
+            target = torch.full((B, 1), float(target_scalar), device=device, dtype=dtype)
+            segs = []
+            # Identify candidate events using CPU copy (zero device syncs per frame)
+            if M > 0:
+                a_min_col = A_sorted_cpu.min(dim=0).values
+                for j in range(M):
+                    if float(a_min_col[j]) >= target_scalar:
+                        break
+                    col_consumed = consumed[:, j]
+                    if bool(col_consumed.all()):
+                        continue
+                    A_j = A_sorted[:, j : j + 1]
+                    fire = (~col_consumed) & (A_j.squeeze(-1) < target_scalar)
+                    if not bool(fire.any()):
+                        continue
+                    t_stop = torch.where(fire.unsqueeze(-1), torch.maximum(A_j, t_cur), t_cur)
+                    dt = (t_stop - t_cur).clamp_min(0.0)
+                    next_state = self._advance_subseg(state, u_held, dt, is_inst, tr, w0, z, ct)
+                    if record:
+                        segs.append((t_cur, t_stop, state, next_state, u_held, dt))
+                    g_j = g_sorted[:, j : j + 1]
+                    u_j = u_sorted[:, j, :]
+                    u_new = g_j * u_j + (1.0 - g_j) * u_held
+                    u_held = torch.where(fire.unsqueeze(-1), u_new, u_held)
+                    state = next_state
+                    t_cur = t_stop
+                    consumed[:, j] = col_consumed | fire
+
+            # Final segment to target
+            dt_rem = (target - t_cur).clamp_min(0.0)
+            next_state = self._advance_subseg(state, u_held, dt_rem, is_inst, tr, w0, z, ct)
+            if record:
+                segs.append((t_cur, target, state, next_state, u_held, dt_rem))
+            state = next_state
+            t_cur = target
+            return segs
+
+        # 1. Advance across pre-exposure gap [t_init, w_start] if w_start > t_init
+        if w_start > t_init:
+            _advance_to(w_start, record=False)
+
+        # 2. If w_start < 0 (e.g. rolling shutter on frame 0), prepend zero-state segment [w_start, min(0, w_end)]
+        segments = []
+        if w_start < 0.0:
+            z_end = min(0.0, w_end)
+            zero_dt = torch.full((B, 1), float(z_end - w_start), device=device, dtype=dtype)
+            t0_z = torch.full((B, 1), float(w_start), device=device, dtype=dtype)
+            t1_z = torch.full((B, 1), float(z_end), device=device, dtype=dtype)
+            segments.append((t0_z, t1_z, state, state, u_held, zero_dt))
+            t_cur = t1_z
+
+        # 3. Integrate active exposure portion [max(w_start, 0), w_end]
+        if w_end > 0.0:
+            segments.extend(_advance_to(w_end, record=True))
+
+        # 4. Exact 1st moment -> exposure mean
+        m1_total = torch.zeros((B, self.total_act), device=device, dtype=dtype)
+        for _, _, st0, st1, uh, dt_s in segments:
+            m1_total = m1_total + self._subseg_first_moment(
+                st0, st1, uh, dt_s, is_inst, tr, w0, z, ca, ct
+            )
+        a_mean = m1_total / d_exp
+
+        # 5. Exact centered 2nd moment -> intra-exposure variance
+        m2_total = torch.zeros((B, self.total_act), device=device, dtype=dtype)
+        for _, _, st0, st1, uh, dt_s in segments:
+            m2_total = m2_total + self._subseg_centered_second_moment(
+                st0, st1, uh, dt_s, a_mean, is_inst, tr, w0, z, ca, ct
+            )
+        a_var = (m2_total / d_exp).clamp_min(0.0)
+
+        # 6. Optional exact instantaneous sub-exposure quadrature nodes
+        a_nodes = None
+        if node_fracs is not None:
+            Q = node_fracs.shape[0]
+            node_list = []
+            for q_idx in range(Q):
+                t_q = w_start + float(node_fracs[q_idx].item()) * d_exp
+                assigned = torch.zeros((B,), device=device, dtype=torch.bool)
+                node_val = torch.zeros((B, self.total_act), device=device, dtype=dtype)
+                for s_idx, (ts0, ts1, st0, _, uh, _) in enumerate(segments):
+                    is_last = s_idx == len(segments) - 1
+                    lo = ts0.squeeze(-1)
+                    hi = ts1.squeeze(-1)
+                    in_seg = (~assigned) & (t_q >= lo) & ((t_q <= hi) if is_last else (t_q < hi))
+                    if bool(in_seg.any()):
+                        delta_q = (t_q - ts0).clamp_min(0.0)
+                        st_q = self._advance_subseg(st0, uh, delta_q, is_inst, tr, w0, z, ct)
+                        val_q = self._readout_instant(st_q, uh, is_inst, ca)
+                        node_val = torch.where(in_seg.unsqueeze(-1), val_q, node_val)
+                        assigned = assigned | in_seg
+                node_list.append(node_val)
+            a_nodes = torch.stack(node_list, dim=1)  # (B, Q, totalAct)
+
+        return ZOHExposureOutput(a_mean, a_var, a_nodes), state, u_held, consumed
+
+    def _prepare_node_fracs(self, n_nodes, node_fracs, *, device, dtype):
+        if node_fracs is not None:
+            nf = (
+                node_fracs.to(device=device, dtype=dtype).reshape(-1)
+                if torch.is_tensor(node_fracs)
+                else torch.tensor(node_fracs, device=device, dtype=dtype).reshape(-1)
+            )
+            if nf.numel() < 1:
+                raise ValueError("node_fracs must be non-empty.")
+            return nf
+        if n_nodes is not None:
+            if isinstance(n_nodes, bool) or int(n_nodes) != n_nodes or n_nodes < 1:
+                raise ValueError(f"n_nodes must be an integer >= 1, got {n_nodes!r}")
+            return _gl_unit_nodes(int(n_nodes), device=device, dtype=dtype)
+        return None
+
+    def _normalize_batch_events(self, u_seq, arrivals, preemption, delay, t_start: int):
+        B, T, _ = u_seq.shape
+        device, dtype = u_seq.device, u_seq.dtype
+
+        if arrivals is None:
+            t_idx = torch.arange(t_start, t_start + T, device=device, dtype=dtype).unsqueeze(0)
+            if delay is None:
+                A = t_idx.expand(B, T)
+            else:
+                d_t = (
+                    delay.to(device=device, dtype=dtype)
+                    if torch.is_tensor(delay)
+                    else torch.tensor(delay, device=device, dtype=dtype)
+                )
+                if d_t.ndim == 0:
+                    A = t_idx + d_t
+                    A = A.expand(B, T)
+                elif d_t.ndim == 1:
+                    if d_t.shape[0] == T:
+                        A = t_idx + d_t.unsqueeze(0)
+                        A = A.expand(B, T)
+                    elif d_t.shape[0] == B:
+                        A = t_idx + d_t.unsqueeze(1)
+                    elif d_t.shape[0] == 1:
+                        A = (t_idx + d_t.reshape(1, 1)).expand(B, T)
+                    else:
+                        raise ValueError(f"1-D delay length {d_t.shape[0]} matches neither T={T} nor B={B}.")
+                elif d_t.ndim == 2:
+                    A = t_idx + torch.broadcast_to(d_t, (B, T))
+                else:
+                    raise ValueError(f"delay must be 0-D, 1-D, or 2-D, got {d_t.ndim}-D.")
+        else:
+            A_t = (
+                arrivals.to(device=device, dtype=dtype)
+                if torch.is_tensor(arrivals)
+                else torch.tensor(arrivals, device=device, dtype=dtype)
+            )
+            if A_t.ndim == 1 and A_t.shape[0] == T:
+                A = A_t.unsqueeze(0).expand(B, T)
+            elif A_t.ndim == 2:
+                A = torch.broadcast_to(A_t, (B, T))
+            else:
+                raise ValueError(f"arrivals must have shape (T,) or (B, T), got {tuple(A_t.shape)}")
+
+        if preemption is None:
+            g = torch.ones((B, T), device=device, dtype=dtype)
+        else:
+            g_t = (
+                preemption.to(device=device, dtype=dtype)
+                if torch.is_tensor(preemption)
+                else torch.tensor(preemption, device=device, dtype=dtype)
+            )
+            if g_t.ndim == 0:
+                g = g_t.expand(B, T)
+            elif g_t.ndim == 1 and g_t.shape[0] == T:
+                g = g_t.unsqueeze(0).expand(B, T)
+            elif g_t.ndim == 2:
+                g = torch.broadcast_to(g_t, (B, T))
+            else:
+                raise ValueError(
+                    f"preemption must have shape (T,) or (B, T), got {tuple(g_t.shape)}"
+                )
+
+        return A, g
+
+    def unroll(
+        self,
+        u_seq: torch.Tensor,
+        arrivals=None,
+        *,
+        preemption=None,
+        preempt_sharpness: float | None = None,
+        delay=None,
+        d_exp: float | None = None,
+        n_nodes: int | None = None,
+        node_fracs=None,
+        lag_offsets=None,
+        tau_rise=None,
+        omega_0=None,
+        zeta=None,
+        creep_alphas=None,
+        creep_taus=None,
+        reset_state: bool = True,
+    ) -> ZOHExposureOutput:
+        """Unroll continuous-time ZOH actuator dynamics over a command sequence ``(B, T, totalAct)``.
 
         Parameters
         ----------
-        seq : torch.Tensor
-            Input sequence of shape ``(B, T, *S)``.
-        tau : float or torch.Tensor, optional
-            Lag(s) in frames: scalar, ``(T,)`` per-step lag, ``(B, T)``
-            per-batch per-step lag, ``(B, 1)`` per-batch constant lag, or
-            ``(B,)`` when ``B != T``. Defaults to ``self.tau``.
+        u_seq : torch.Tensor
+            Actuator command sequence of shape ``(B, T, totalAct)``.
+        arrivals : torch.Tensor, optional
+            Arrival timestamps ``A_n`` in frames of shape ``(T,)`` or ``(B, T)``.
+            When omitted, derived as ``t_n + delay`` (default ``delay = 0.0``).
+        preemption : torch.Tensor, optional
+            CACAO preemption weights ``g_n`` in ``(0, 1]`` of shape ``(T,)`` or ``(B, T)``.
+        preempt_sharpness : float, optional
+            Optional CACAO preemption sigmoid sharpness :math:`\\eta > 0` applied when
+            ``preemption is None`` (defaults to ``self.preempt_sharpness``). Updates
+            both existing in-flight pending commands and newly dispatched commands
+            causally so streaming :meth:`step` and chunked ``unroll`` match full ``unroll``.
+        delay : float or torch.Tensor, optional
+            Relative command delay(s) in frames used when ``arrivals is None``.
+        d_exp : float, optional
+            Exposure fraction in ``(0, 1]`` frames (defaults to ``self.d_exp``).
+        n_nodes : int, optional
+            Number of Gauss-Legendre sub-exposure quadrature nodes ``Q`` to emit in ``a_nodes``.
+        node_fracs : sequence or torch.Tensor, optional
+            Explicit fractional node offsets in ``[0, 1]`` within each exposure window.
+        lag_offsets : sequence or torch.Tensor, optional
+            Optional non-negative row-skew lag offsets ``(G,)`` in frames; adds a
+            ``G`` axis after ``T`` in outputs.
+        tau_rise, omega_0, zeta, creep_alphas, creep_taus : optional
+            Optional differentiable dynamic overrides (e.g. from :class:`DMEpochSchedule`).
+        reset_state : bool, optional
+            If ``True`` (default), reset recurrent state before unrolling; set
+            ``False`` to continue seamlessly across chunks.
 
         Returns
         -------
-        torch.Tensor
-            Delayed sequence of shape ``(B, T, *S)``.
+        ZOHExposureOutput
+            ``(a_exp_mean, a_exp_var, a_nodes)`` over all ``T`` frames.
         """
-        if seq.ndim < 2:
-            raise ValueError(f"seq must have shape (B, T, *S), got {tuple(seq.shape)}")
-        B, T = seq.shape[0], seq.shape[1]
-        lag = self.tau if tau is None else tau
-        if lag is None:
-            raise ValueError("tau must be provided to unroll(seq, tau) or at construction.")
+        if not torch.is_tensor(u_seq) or u_seq.ndim != 3 or u_seq.shape[-1] != self.total_act:
+            raise ValueError(
+                f"u_seq must have shape (B, T, {self.total_act}), "
+                f"got {tuple(u_seq.shape) if torch.is_tensor(u_seq) else type(u_seq).__name__}"
+            )
+        if reset_state:
+            self.reset()
 
-        lag_t = (
-            lag.to(device=seq.device, dtype=seq.dtype)
-            if torch.is_tensor(lag)
-            else torch.as_tensor(lag, device=seq.device, dtype=seq.dtype)
+        B, T, _ = u_seq.shape
+        device, dtype = u_seq.device, u_seq.dtype
+        eff_d_exp = self.d_exp if d_exp is None else float(d_exp)
+        if not (0.0 < eff_d_exp <= 1.0):
+            raise ValueError(f"d_exp must lie in (0, 1], got {eff_d_exp}")
+        eff_sharp = self.preempt_sharpness if preempt_sharpness is None else float(preempt_sharpness)
+        if eff_sharp is not None and eff_sharp <= 0.0:
+            raise ValueError(f"preempt_sharpness must be > 0, got {eff_sharp}")
+
+        is_inst, tr, w0, z, ca, ct = self._resolve_dynamics(
+            device=device,
+            dtype=dtype,
+            tau_rise=tau_rise,
+            omega_0=omega_0,
+            zeta=zeta,
+            creep_alphas=creep_alphas,
+            creep_taus=creep_taus,
+        )
+        eff_n_creep = 0 if ca is None else int(ca.shape[0])
+        nf = self._prepare_node_fracs(n_nodes, node_fracs, device=device, dtype=dtype)
+
+        t_start = self._t_frame
+        A_new, g_new = self._normalize_batch_events(u_seq, arrivals, preemption, delay, t_start)
+
+        # Assign strictly increasing dispatch indices to newly arrived events
+        new_dispatch_ids = [self._dispatch_counter + i for i in range(T)]
+        self._dispatch_counter += T
+
+        # Live causal CACAO preemption when preemption is not explicitly supplied
+        if preemption is None and eff_sharp is not None:
+            # 1. Preempt older in-flight pending events m < n against all new arrivals n
+            if self._pending:
+                updated_pending = []
+                for A_m, idx_m, u_m, g_m in self._pending:
+                    # diff: (B, T) = A_new - A_m
+                    log_factor = F.logsigmoid(eff_sharp * (A_new - A_m.unsqueeze(1))).sum(dim=1)
+                    updated_pending.append((A_m, idx_m, u_m, g_m * torch.exp(log_factor)))
+                self._pending = updated_pending
+
+            # 2. Preempt within the new batch (m < n)
+            if T > 1:
+                log_g_new = torch.zeros_like(A_new)
+                for delta in range(1, T):
+                    diff = A_new[:, delta:] - A_new[:, :-delta]
+                    log_g_new = log_g_new + F.pad(F.logsigmoid(eff_sharp * diff), (0, delta), value=0.0)
+                g_new = torch.exp(log_g_new)
+
+        # Merge retained recent/in-flight events from earlier steps/chunks (preserve dispatch order for stable tie-breaks)
+        if self._pending:
+            p_A = torch.stack([item[0] for item in self._pending], dim=1)
+            p_ids = [item[1] for item in self._pending]
+            p_u = torch.stack([item[2] for item in self._pending], dim=1)
+            p_g = torch.stack([item[3] for item in self._pending], dim=1)
+            A_all = torch.cat((p_A, A_new), dim=1)
+            all_ids = p_ids + new_dispatch_ids
+            u_all = torch.cat((p_u, u_seq), dim=1)
+            g_all = torch.cat((p_g, g_new), dim=1)
+        else:
+            A_all, all_ids, u_all, g_all = A_new, new_dispatch_ids, u_seq, g_new
+
+        # Sort chronologically by ascending arrival time (stable tie-break by dispatch order)
+        # First order by dispatch id so torch.argsort(..., stable=True) breaks ties strictly by dispatch id
+        if len(all_ids) > 1 and any(all_ids[i] > all_ids[i + 1] for i in range(len(all_ids) - 1)):
+            disp_perm = sorted(range(len(all_ids)), key=lambda i: all_ids[i])
+            perm_t = torch.tensor(disp_perm, device=device, dtype=torch.long)
+            A_all = A_all.index_select(1, perm_t)
+            u_all = u_all.index_select(1, perm_t)
+            g_all = g_all.index_select(1, perm_t)
+            all_ids = [all_ids[i] for i in disp_perm]
+
+        sort_idx = torch.argsort(A_all, dim=1, stable=True)
+        A_sorted = torch.gather(A_all, 1, sort_idx)
+        g_sorted = torch.gather(g_all, 1, sort_idx)
+        u_sorted = torch.gather(u_all, 1, sort_idx.unsqueeze(-1).expand(-1, -1, self.total_act))
+        A_sorted_cpu = A_sorted.detach().cpu()
+
+        if self._state is None:
+            state = self._zero_state(B, device, dtype, eff_n_creep)
+            u_held = torch.zeros((B, self.total_act), device=device, dtype=dtype)
+        else:
+            state = self._state
+            u_held = self._u_held
+
+        # Persist integer-boundary snapshots across steps/chunks for lag_offsets > 0
+        if t_start not in self._history_snaps:
+            self._history_snaps[t_start] = (state, u_held)
+
+        # Optional lag_offsets (G,) for rolling-shutter queries
+        lags_list = None
+        max_lag_val = 0.0
+        if lag_offsets is not None:
+            lo_t = (
+                lag_offsets.detach().cpu().reshape(-1)
+                if torch.is_tensor(lag_offsets)
+                else torch.tensor(lag_offsets, dtype=torch.float64).reshape(-1)
+            )
+            if torch.any(lo_t < 0.0):
+                raise ValueError("lag_offsets must be non-negative.")
+            lags_list = [float(v) for v in lo_t]
+            max_lag_val = max(lags_list) if lags_list else 0.0
+
+        # Invariant: at integer boundary t_init, events with A < t_init are already reflected
+        # in (state_at_t_init, u_held_at_t_init) and events with A >= t_init are not yet applied.
+        consumed = A_sorted < float(t_start)
+
+        means, vars_, nodes_list = [], [], []
+        for step_idx in range(T):
+            t_k = t_start + step_idx
+            t_end = t_k + 1
+
+            # Primary frame advance [t_k, t_k + 1] (window [t_k + 1 - d_exp, t_k + 1])
+            out_main, next_state, next_u_held, next_consumed = self._integrate_window(
+                t_init=float(t_k),
+                state_init=state,
+                u_held_init=u_held,
+                consumed_init=consumed,
+                w_start=float(t_end) - eff_d_exp,
+                w_end=float(t_end),
+                A_sorted=A_sorted,
+                A_sorted_cpu=A_sorted_cpu,
+                u_sorted=u_sorted,
+                g_sorted=g_sorted,
+                node_fracs=nf,
+                is_inst=is_inst,
+                tr=tr,
+                w0=w0,
+                z=z,
+                ca=ca,
+                ct=ct,
+            )
+
+            if lags_list is None:
+                means.append(out_main.a_exp_mean)
+                vars_.append(out_main.a_exp_var)
+                if nf is not None:
+                    nodes_list.append(out_main.a_nodes)
+            else:
+                g_means, g_vars, g_nodes = [], [], []
+                for lag_val in lags_list:
+                    if lag_val == 0.0:
+                        g_means.append(out_main.a_exp_mean)
+                        g_vars.append(out_main.a_exp_var)
+                        if nf is not None:
+                            g_nodes.append(out_main.a_nodes)
+                    else:
+                        w_e = float(t_end) - lag_val
+                        w_s = w_e - eff_d_exp
+                        if w_s < 0.0:
+                            base_t = 0
+                            base_st = self._zero_state(B, device, dtype, eff_n_creep)
+                            base_uh = torch.zeros((B, self.total_act), device=device, dtype=dtype)
+                        else:
+                            base_t = min(math.floor(w_s), t_k)
+                            if base_t not in self._history_snaps:
+                                raise RuntimeError(
+                                    f"Requested lag_offset={lag_val} requires boundary snapshot at "
+                                    f"frame {base_t}, outside retained horizon {sorted(self._history_snaps.keys())}. "
+                                    f"Increase max_lag_horizon on MarkovZOHActuatorEngine."
+                                )
+                            base_st, base_uh = self._history_snaps[base_t]
+                        base_cons = A_sorted < float(base_t)
+                        out_g, _, _, _ = self._integrate_window(
+                            t_init=float(base_t),
+                            state_init=base_st,
+                            u_held_init=base_uh,
+                            consumed_init=base_cons,
+                            w_start=w_s,
+                            w_end=w_e,
+                            A_sorted=A_sorted,
+                            A_sorted_cpu=A_sorted_cpu,
+                            u_sorted=u_sorted,
+                            g_sorted=g_sorted,
+                            node_fracs=nf,
+                            is_inst=is_inst,
+                            tr=tr,
+                            w0=w0,
+                            z=z,
+                            ca=ca,
+                            ct=ct,
+                        )
+                        g_means.append(out_g.a_exp_mean)
+                        g_vars.append(out_g.a_exp_var)
+                        if nf is not None:
+                            g_nodes.append(out_g.a_nodes)
+                means.append(torch.stack(g_means, dim=1))
+                vars_.append(torch.stack(g_vars, dim=1))
+                if nf is not None:
+                    nodes_list.append(torch.stack(g_nodes, dim=1))
+
+            state, u_held, consumed = next_state, next_u_held, next_consumed
+            self._history_snaps[t_end] = (state, u_held)
+
+        # Persist boundary state, rolling boundary snapshots, and events within the retained horizon
+        t_final = t_start + T
+        self._state = state
+        self._u_held = u_held
+        self._t_frame = t_final
+
+        eff_horizon = max(self.max_lag_horizon, int(math.ceil(max_lag_val + eff_d_exp)) + 1)
+        keep_from = max(0, t_final - eff_horizon)
+        self._history_snaps = {k: v for k, v in self._history_snaps.items() if k >= keep_from}
+
+        # Retain events that may still arrive in future frames OR fall inside retained lag-offset windows
+        A_all_cpu = A_all.detach().cpu()
+        self._pending = []
+        for j in range(A_all.shape[1]):
+            if float(A_all_cpu[:, j].max().item()) >= float(keep_from):
+                self._pending.append((A_all[:, j], all_ids[j], u_all[:, j, :], g_all[:, j]))
+
+        a_mean_seq = torch.stack(means, dim=1)
+        a_var_seq = torch.stack(vars_, dim=1)
+        a_nodes_seq = torch.stack(nodes_list, dim=1) if nf is not None else None
+        return ZOHExposureOutput(a_mean_seq, a_var_seq, a_nodes_seq)
+
+    def step(
+        self,
+        u: torch.Tensor,
+        arrival=None,
+        *,
+        preemption=None,
+        preempt_sharpness: float | None = None,
+        delay=None,
+        d_exp: float | None = None,
+        n_nodes: int | None = None,
+        node_fracs=None,
+        lag_offsets=None,
+        tau_rise=None,
+        omega_0=None,
+        zeta=None,
+        creep_alphas=None,
+        creep_taus=None,
+    ) -> ZOHExposureOutput:
+        """Advance the ZOH engine by a single frame ``t -> t + 1`` for command ``u`` ``(B, totalAct)``."""
+        if not torch.is_tensor(u) or u.ndim != 2 or u.shape[-1] != self.total_act:
+            raise ValueError(
+                f"u must have shape (B, {self.total_act}), "
+                f"got {tuple(u.shape) if torch.is_tensor(u) else type(u).__name__}"
+            )
+        B = u.shape[0]
+        arr_seq = None
+        if arrival is not None:
+            a_t = (
+                arrival.to(device=u.device, dtype=u.dtype)
+                if torch.is_tensor(arrival)
+                else torch.tensor(arrival, device=u.device, dtype=u.dtype)
+            )
+            arr_seq = torch.broadcast_to(a_t.reshape(-1, 1) if a_t.ndim >= 1 else a_t.reshape(1, 1), (B, 1))
+        pre_seq = None
+        if preemption is not None:
+            p_t = (
+                preemption.to(device=u.device, dtype=u.dtype)
+                if torch.is_tensor(preemption)
+                else torch.tensor(preemption, device=u.device, dtype=u.dtype)
+            )
+            pre_seq = torch.broadcast_to(p_t.reshape(-1, 1) if p_t.ndim >= 1 else p_t.reshape(1, 1), (B, 1))
+
+        out = self.unroll(
+            u.unsqueeze(1),
+            arrivals=arr_seq,
+            preemption=pre_seq,
+            preempt_sharpness=preempt_sharpness,
+            delay=delay,
+            d_exp=d_exp,
+            n_nodes=n_nodes,
+            node_fracs=node_fracs,
+            lag_offsets=lag_offsets,
+            tau_rise=tau_rise,
+            omega_0=omega_0,
+            zeta=zeta,
+            creep_alphas=creep_alphas,
+            creep_taus=creep_taus,
+            reset_state=False,
+        )
+        return ZOHExposureOutput(
+            out.a_exp_mean.squeeze(1),
+            out.a_exp_var.squeeze(1),
+            None if out.a_nodes is None else out.a_nodes.squeeze(1),
         )
 
-        if lag_t.ndim == 0 or (lag_t.ndim == 1 and lag_t.shape[0] == 1):
-            step_lags = [lag_t] * T
-        elif lag_t.ndim == 1:
-            if lag_t.shape[0] == T:
-                step_lags = [lag_t[t] for t in range(T)]
-            elif lag_t.shape[0] == B:
-                step_lags = [lag_t] * T
-            else:
-                raise ValueError(
-                    f"1-D tau of length {lag_t.shape[0]} matches neither T={T} nor B={B}."
-                )
-        elif lag_t.ndim == 2:
-            if lag_t.shape == (B, T):
-                step_lags = [lag_t[:, t] for t in range(T)]
-            elif lag_t.shape == (1, T):
-                step_lags = [lag_t[0, t] for t in range(T)]
-            elif lag_t.shape == (B, 1):
-                step_lags = [lag_t[:, 0]] * T
-            else:
-                raise ValueError(
-                    f"2-D tau must have shape ({B}, {T}), (1, {T}), or ({B}, 1), got {tuple(lag_t.shape)}."
-                )
-        else:
-            raise ValueError(f"tau must be 0-D, 1-D, or 2-D, got {lag_t.ndim}-D.")
+    def opd_from_exposure(self, exposure: ZOHExposureOutput, dm=None):
+        """Map exposure-averaged actuator states to OPD surfaces ``(..., Nres, Nres)`` in meters."""
+        target_dm = self.dm if dm is None else dm
+        if target_dm is None:
+            raise ValueError("opd_from_exposure requires a DeformableMirror via dm= or construction.")
+        a_mean = exposure.a_exp_mean
+        lead = a_mean.shape[:-1]
+        opd = target_dm(a_mean.reshape(-1, self.total_act))
+        return opd.reshape(*lead, *opd.shape[1:])
 
-        outputs = [self.step(seq[:, t], step_lags[t]) for t in range(T)]
-        return torch.stack(outputs, dim=1)
+    def surface_step(self, u: torch.Tensor, arrival=None, *, dm=None, return_exposure: bool = False, **kwargs):
+        """Step by one frame and map ``a_exp_mean`` through ``dm`` to OPD ``(B, Nres, Nres)`` in meters."""
+        out = self.step(u, arrival=arrival, **kwargs)
+        opd = self.opd_from_exposure(out, dm=dm)
+        return (opd, out) if return_exposure else opd
+
+    def forward(self, u: torch.Tensor, arrivals=None, **kwargs) -> ZOHExposureOutput:
+        """Unroll 3-D ``(B, T, totalAct)`` or step 2-D ``(B, totalAct)`` commands."""
+        if u.ndim == 3:
+            return self.unroll(u, arrivals=arrivals, **kwargs)
+        return self.step(u, arrival=arrivals, **kwargs)
 
 
-class MeanRevertingDelay(nn.Module):
-    """Reparameterized stationary AR(1) / discrete Ornstein-Uhlenbeck delay model.
+# ---------------------------------------------------------------------------
+# Causal CACAO latest-frame-wins RTC latency & tridiagonal Markov Gaussian KL
+# ---------------------------------------------------------------------------
 
-    Models stochastic subsystem latency in unconstrained latent space ``z_t``:
+
+class DropStaleRTCDelay(nn.Module):
+    """Reparameterized stationary AR(1) RTC latency with hard dead-time floor and CACAO preemption.
+
+    Models stochastic processing latency :math:`d_t \\ge \\tau_{\\min} > 0` (frames)
+    via a stationary Gaussian AR(1) latent trajectory:
 
     .. math::
 
         z_0 &= \\mu_z + \\frac{\\sigma_z}{\\sqrt{1 - \\alpha^2}}\\,\\epsilon_0, \\\\
         z_t &= (1 - \\alpha)\\mu_z + \\alpha z_{t-1} + \\sigma_z \\epsilon_t \\quad (t \\ge 1),
 
-    with :math:`\\epsilon_t \\sim \\mathcal{N}(0, 1)`,
-    :math:`\\alpha = \\operatorname{sigmoid}(\\text{raw\\_alpha}) \\in (0, 1)`,
-    and :math:`\\sigma_z = \\operatorname{softplus}(\\text{raw\\_sigma}) + 10^{-6}`,
-    mapped smoothly into valid delay-line bounds via
-    :math:`\\tau_t = \\tau_{\\max}\\,\\operatorname{sigmoid}(z_t) \\in (0, \\tau_{\\max})`.
+    mapped above the hardware transport/readout dead-time floor
+    :math:`\\tau_{\\min} > 0`:
+
+    .. math::
+
+        d_t = \\tau_{\\min} + (\\tau_{\\max} - \\tau_{\\min})\\operatorname{sigmoid}(z_t) + j_t^{\\text{stall}},
+        \\qquad A_t = t + d_t.
+
+    Implements CACAO shared-memory latest-frame-wins preemption via smooth
+    superseding weights
+
+    .. math::
+
+        g_m = \\prod_{n = m + 1}^{\\min(m + W, T - 1)} \\operatorname{sigmoid}\\!\\big(\\eta\\,(A_n - A_m)\\big),
+
+    and evaluates the exact :math:`O(T)` tridiagonal Markov Gaussian variational
+    KL divergence :math:`\\operatorname{KL}(q_{\\text{Markov}} \\,\\|\\, p_{\\text{AR(1)}})`
+    without interior posterior variance collapse.
 
     Parameters
     ----------
-    tau_max : float
-        Upper delay bound in frames (must be ``> 0`` and ``<= D_max - 2`` when
-        paired with :class:`DifferentiableDelayLine`).
+    tau_min : float, optional
+        Hard hardware dead-time floor in frames (must be ``> 0``, default ``0.5``).
+    tau_max : float, optional
+        Nominal upper latency bound in frames (must be ``> tau_min``, default ``4.0``).
     mu_z : float, optional
-        Initial latent stationary mean (default ``0.0``).
+        Initial latent AR(1) stationary mean (default ``0.0``).
     alpha : float, optional
-        Initial AR(1) lag-1 autocorrelation in ``(0, 1)`` (default ``0.8``).
+        Initial AR(1) lag-1 persistence in ``(0, 1)`` (default ``0.8``).
     sigma_z : float, optional
-        Initial innovation standard deviation ``> 1e-6`` (default ``0.3``).
+        Initial AR(1) innovation standard deviation ``> 1e-6`` (default ``0.3``).
+    preempt_sharpness : float, optional
+        Sigmoid sharpness :math:`\\eta > 0` for CACAO preemption gating (default ``30.0``).
+    preempt_window : int, optional
+        Lookahead horizon ``W`` in frames for preemption checks. Defaults to
+        ``max(ceil(tau_max - tau_min) + 8, 12)``.
+    stall_prob : float, optional
+        Per-frame probability of injecting a positive OS/DMA stall spike (default ``0.0``).
+    stall_scale : float, optional
+        Exponential mean duration (in frames) of injected stall spikes (default ``0.0``).
     device : str or torch.device, optional
-        Device for parameters.
+        Device for learnable parameters.
     dtype : torch.dtype, optional
-        Floating-point dtype for parameters.
-
-    Examples
-    --------
-    >>> import torch
-    >>> from AI4AO.Temporal import MeanRevertingDelay
-    >>> mrd = MeanRevertingDelay(tau_max=4.0, mu_z=0.0, alpha=0.5, sigma_z=0.4)
-    >>> eps = torch.zeros(2, 5)
-    >>> tau = mrd.sample_trajectory(5, eps=eps)
-    >>> tau.shape
-    torch.Size([2, 5])
-    >>> round(tau[0, 0].item(), 6)
-    2.0
+        Floating-point dtype for learnable parameters.
     """
 
     _SIGMA_EPS = 1e-6
 
     def __init__(
         self,
-        tau_max: float,
+        tau_min: float = 0.5,
+        tau_max: float = 4.0,
         mu_z: float = 0.0,
         alpha: float = 0.8,
         sigma_z: float = 0.3,
         *,
+        preempt_sharpness: float = 30.0,
+        preempt_window: int | None = None,
+        stall_prob: float = 0.0,
+        stall_scale: float = 0.0,
         device=None,
         dtype=None,
     ):
         super().__init__()
-        if tau_max <= 0:
-            raise ValueError(f"tau_max must be > 0, got {tau_max}")
+        if tau_min <= 0.0:
+            raise ValueError(f"tau_min must be strictly > 0, got {tau_min}")
+        if tau_max <= tau_min:
+            raise ValueError(f"tau_max ({tau_max}) must be strictly > tau_min ({tau_min})")
         if not (0.0 < alpha < 1.0):
             raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha}")
         if sigma_z <= self._SIGMA_EPS:
             raise ValueError(f"sigma_z must be > {self._SIGMA_EPS}, got {sigma_z}")
+        if preempt_sharpness <= 0.0:
+            raise ValueError(f"preempt_sharpness must be > 0, got {preempt_sharpness}")
+        if not (0.0 <= stall_prob <= 1.0):
+            raise ValueError(f"stall_prob must lie in [0, 1], got {stall_prob}")
+        if stall_scale < 0.0:
+            raise ValueError(f"stall_scale must be >= 0, got {stall_scale}")
 
+        self.tau_min = float(tau_min)
         self.tau_max = float(tau_max)
+        self.preempt_sharpness = float(preempt_sharpness)
+        self.preempt_window = (
+            max(int(math.ceil(self.tau_max - self.tau_min)) + 8, 12)
+            if preempt_window is None
+            else int(preempt_window)
+        )
+        if self.preempt_window < 1:
+            raise ValueError(f"preempt_window must be >= 1, got {self.preempt_window}")
+        self.stall_prob = float(stall_prob)
+        self.stall_scale = float(stall_scale)
+
         raw_alpha_val = math.log(alpha / (1.0 - alpha))
         raw_sigma_val = _inv_softplus(sigma_z - self._SIGMA_EPS)
 
         self.mu_z = nn.Parameter(torch.tensor(float(mu_z), device=device, dtype=dtype))
         self.raw_alpha = nn.Parameter(torch.tensor(raw_alpha_val, device=device, dtype=dtype))
         self.raw_sigma = nn.Parameter(torch.tensor(raw_sigma_val, device=device, dtype=dtype))
-        self.z = None
+
+        self.z: torch.Tensor | None = None
+        self._step_index: int = 0
+        self._recent_arrivals: list[torch.Tensor] = []
 
     def _apply(self, fn):
         super()._apply(fn)
         if self.z is not None and torch.is_tensor(self.z):
             self.z = fn(self.z)
+        if self._recent_arrivals:
+            self._recent_arrivals = [fn(a) for a in self._recent_arrivals]
         return self
 
     @property
-    def alpha(self):
+    def alpha(self) -> torch.Tensor:
         """AR(1) persistence parameter in ``(0, 1)``."""
         return torch.sigmoid(self.raw_alpha)
 
     @property
-    def sigma_z(self):
+    def sigma_z(self) -> torch.Tensor:
         """Innovation standard deviation ``softplus(raw_sigma) + 1e-6``."""
         return F.softplus(self.raw_sigma) + self._SIGMA_EPS
 
     @property
-    def stationary_var(self):
+    def stationary_var(self) -> torch.Tensor:
         """Stationary latent variance :math:`v_0 = \\sigma_z^2 / (1 - \\alpha^2)`."""
         a = self.alpha
         return self.sigma_z.pow(2) / (1.0 - a.pow(2))
 
     @property
-    def stationary_std(self):
+    def stationary_std(self) -> torch.Tensor:
         """Stationary latent standard deviation :math:`\\sqrt{v_0}`."""
         a = self.alpha
         return self.sigma_z / torch.sqrt(1.0 - a.pow(2))
 
     @property
-    def mu_tau(self):
-        """Nominal delay :math:`\\tau_{\\max}\\,\\operatorname{sigmoid}(\\mu_z)` in frames."""
-        return self.z_to_tau(self.mu_z)
+    def mu_tau(self) -> torch.Tensor:
+        """Nominal delay :math:`\\tau_{\\min} + (\\tau_{\\max} - \\tau_{\\min})\\operatorname{sigmoid}(\\mu_z)` in frames."""
+        return self.z_to_delay(self.mu_z)
 
-    def z_to_tau(self, z):
-        """Map unconstrained latent delay ``z`` smoothly into ``(0, tau_max)`` frames."""
-        return self.tau_max * torch.sigmoid(z)
+    def z_to_delay(self, z: torch.Tensor, stall=None) -> torch.Tensor:
+        """Map unconstrained latent ``z`` smoothly into ``[tau_min, tau_max]`` frames (+ optional non-negative ``stall``)."""
+        d = self.tau_min + (self.tau_max - self.tau_min) * torch.sigmoid(z)
+        if stall is not None:
+            st = (
+                stall.to(device=d.device, dtype=d.dtype)
+                if torch.is_tensor(stall)
+                else torch.tensor(stall, device=d.device, dtype=d.dtype)
+            )
+            d = d + st.clamp_min(0.0)
+        return d
 
-    def tau_to_z(self, tau):
-        """Inverse map from ``tau`` in ``(0, tau_max)`` frames to latent ``z``."""
-        p = torch.as_tensor(tau, device=self.mu_z.device, dtype=self.mu_z.dtype) / self.tau_max
+    def delay_to_z(self, delay) -> torch.Tensor:
+        """Inverse map from ``delay`` in ``(tau_min, tau_max)`` frames to latent ``z``."""
+        d_t = (
+            delay.to(device=self.mu_z.device, dtype=self.mu_z.dtype)
+            if torch.is_tensor(delay)
+            else torch.tensor(delay, device=self.mu_z.device, dtype=self.mu_z.dtype)
+        )
+        p = (d_t - self.tau_min) / (self.tau_max - self.tau_min)
         return torch.logit(p.clamp(1e-6, 1.0 - 1e-6))
 
-    def reset(self, z0=None):
-        """Reset stateful latent variable ``z`` (``None`` starts from stationary draw)."""
+    # Convenience aliases
+    z_to_tau = z_to_delay
+    tau_to_z = delay_to_z
+
+    def preemption_weights(
+        self,
+        arrivals: torch.Tensor,
+        *,
+        sharpness: float | None = None,
+        window: int | None = None,
+    ) -> torch.Tensor:
+        """Compute CACAO latest-frame-wins smooth preemption weights ``g_m`` for arrivals ``(*B, T)``."""
+        eta = self.preempt_sharpness if sharpness is None else float(sharpness)
+        T = arrivals.shape[-1]
+        if T <= 1:
+            return torch.ones_like(arrivals)
+        W = self.preempt_window if window is None else int(window)
+        max_offset = min(T - 1, W)
+
+        log_g = torch.zeros_like(arrivals)
+        for delta in range(1, max_offset + 1):
+            diff = arrivals[..., delta:] - arrivals[..., :-delta]  # A_{m + delta} - A_m
+            term = F.logsigmoid(eta * diff)
+            log_g = log_g + F.pad(term, (0, delta), value=0.0)
+        return torch.exp(log_g)
+
+    def reset(self, z0=None, *, step_index: int = 0):
+        """Reset stateful latent variable ``z`` and frame counter."""
         self.z = z0
+        self._step_index = int(step_index)
+        self._recent_arrivals = []
         return self
 
     def detach_state(self):
         """Detach stateful latent variable ``z`` from the autograd graph."""
         if self.z is not None:
             self.z = self.z.detach()
+        if self._recent_arrivals:
+            self._recent_arrivals = [a.detach() for a in self._recent_arrivals]
         return self
 
-    def step(self, batch_size=1, eps=None, *, return_z=False):
-        """Advance the stateful AR(1) latent delay by one frame.
+    def _draw_stalls(self, shape, device, dtype):
+        if self.stall_prob <= 0.0 or self.stall_scale <= 0.0:
+            return None
+        mask = (torch.rand(shape, device=device, dtype=dtype) < self.stall_prob).to(dtype)
+        u = torch.rand(shape, device=device, dtype=dtype).clamp(1e-6, 1.0)
+        return mask * (-self.stall_scale * torch.log(u))
 
-        Parameters
-        ----------
-        batch_size : int, optional
-            Number of parallel delay trajectories when ``eps`` is ``None``
-            (default ``1``).
-        eps : torch.Tensor, optional
-            Standard normal innovation tensor of shape ``(batch_size,)`` (or
-            matching ``self.z``). Drawn from :math:`\\mathcal{N}(0, 1)` when
-            ``None``.
-        return_z : bool, optional
-            If ``True``, return ``(tau, z)``; otherwise return ``tau`` only.
-
-        Returns
-        -------
-        torch.Tensor or tuple of torch.Tensor
-            Bounded delay ``tau`` in frames (and latent ``z`` if ``return_z``).
-        """
+    def step(
+        self,
+        batch_size: int = 1,
+        eps=None,
+        *,
+        t_index: int | None = None,
+        stall=None,
+        return_z: bool = False,
+    ):
+        """Advance the stateful AR(1) delay by one frame, returning ``(A_t, d_t)`` (or ``(A_t, d_t, z_t)``)."""
         if eps is None:
             shape = self.z.shape if self.z is not None else (int(batch_size),)
             eps_t = torch.randn(shape, device=self.mu_z.device, dtype=self.mu_z.dtype)
@@ -569,7 +1805,7 @@ class MeanRevertingDelay(nn.Module):
             eps_t = (
                 eps.to(device=self.mu_z.device, dtype=self.mu_z.dtype)
                 if torch.is_tensor(eps)
-                else torch.as_tensor(eps, device=self.mu_z.device, dtype=self.mu_z.dtype)
+                else torch.tensor(eps, device=self.mu_z.device, dtype=self.mu_z.dtype)
             )
 
         if self.z is None:
@@ -579,46 +1815,46 @@ class MeanRevertingDelay(nn.Module):
             z_next = (1.0 - a) * self.mu_z + a * self.z + self.sigma_z * eps_t
 
         self.z = z_next
-        tau = self.z_to_tau(z_next)
-        return (tau, z_next) if return_z else tau
+        eff_stall = stall if stall is not None else self._draw_stalls(z_next.shape, z_next.device, z_next.dtype)
+        d_t = self.z_to_delay(z_next, stall=eff_stall)
 
-    def sample_trajectory(self, T: int, batch_size: int = 1, eps=None, *, return_z: bool = False):
-        """Sample a length-``T`` stationary AR(1) delay trajectory (stateless).
+        idx = self._step_index if t_index is None else int(t_index)
+        self._step_index = idx + 1
+        A_t = d_t + float(idx)
+        return (A_t, d_t, z_next) if return_z else (A_t, d_t)
+
+    def sample_trajectory(
+        self,
+        T: int,
+        batch_size: int = 1,
+        eps=None,
+        *,
+        t0: int = 0,
+        stall_spikes=None,
+        return_details: bool = False,
+    ):
+        """Sample a length-``T`` stationary AR(1) arrival and preemption trajectory (stateless).
 
         Does not mutate ``self.z``. Preserves full pathwise reparameterization
-        gradients with respect to ``(mu_z, raw_alpha, raw_sigma)`` and ``eps``.
-
-        Parameters
-        ----------
-        T : int
-            Trajectory length in frames (must be ``>= 1``).
-        batch_size : int, optional
-            Number of trajectories when ``eps`` is ``None`` (default ``1``).
-        eps : torch.Tensor, optional
-            Pre-sampled innovation noise of shape ``(*B, T)`` (e.g. ``(B, T)``
-            or ``(T,)``). Drawn from :math:`\\mathcal{N}(0, 1)` when ``None``.
-        return_z : bool, optional
-            If ``True``, return ``(tau, z)``; otherwise return ``tau`` only.
+        gradients wrt ``(mu_z, raw_alpha, raw_sigma)`` and ``eps``.
 
         Returns
         -------
-        torch.Tensor or tuple of torch.Tensor
-            Delay trajectory ``tau`` in frames of shape ``(batch_size, T)`` (or
-            ``eps.shape``), and optionally latent trajectory ``z``.
+        tuple of torch.Tensor
+            ``(arrivals, preemption_weights)`` of shape ``(*B, T)`` by default,
+            or ``(arrivals, preemption_weights, delays, z)`` when ``return_details=True``.
         """
         if isinstance(T, bool) or int(T) != T or T < 1:
             raise ValueError(f"T must be an integer >= 1, got {T!r}")
         T = int(T)
 
         if eps is None:
-            eps_t = torch.randn(
-                (int(batch_size), T), device=self.mu_z.device, dtype=self.mu_z.dtype
-            )
+            eps_t = torch.randn((int(batch_size), T), device=self.mu_z.device, dtype=self.mu_z.dtype)
         else:
             eps_t = (
                 eps.to(device=self.mu_z.device, dtype=self.mu_z.dtype)
                 if torch.is_tensor(eps)
-                else torch.as_tensor(eps, device=self.mu_z.device, dtype=self.mu_z.dtype)
+                else torch.tensor(eps, device=self.mu_z.device, dtype=self.mu_z.dtype)
             )
             if eps_t.ndim < 1 or eps_t.shape[-1] != T:
                 raise ValueError(
@@ -638,48 +1874,143 @@ class MeanRevertingDelay(nn.Module):
             zs.append(z_t)
 
         z = torch.stack(zs, dim=-1)
-        tau = self.z_to_tau(z)
-        return (tau, z) if return_z else tau
+        eff_stalls = (
+            stall_spikes
+            if stall_spikes is not None
+            else self._draw_stalls(z.shape, z.device, z.dtype)
+        )
+        d = self.z_to_delay(z, stall=eff_stalls)
+        t_idx = torch.arange(t0, t0 + T, device=d.device, dtype=d.dtype)
+        A = d + t_idx
+        g = self.preemption_weights(A)
+        if return_details:
+            return A, g, d, z
+        return A, g
 
-    def forward(self, T=None, batch_size=1, eps=None, *, return_z=False):
+    def forward(self, T=None, batch_size: int = 1, eps=None, **kwargs):
         """Step once when ``T is None``, or sample a length-``T`` trajectory otherwise."""
         if T is None:
-            return self.step(batch_size=batch_size, eps=eps, return_z=return_z)
-        return self.sample_trajectory(T, batch_size=batch_size, eps=eps, return_z=return_z)
+            return self.step(batch_size=batch_size, eps=eps, **kwargs)
+        return self.sample_trajectory(T, batch_size=batch_size, eps=eps, **kwargs)
 
-    def kl_divergence(self, m, s):
-        """Exact closed-form KL divergence :math:`\\operatorname{KL}(q \\,\\|\\, p)`.
+    @staticmethod
+    def _normalize_r(r, m: torch.Tensor) -> torch.Tensor:
+        T = m.shape[-1]
+        if T <= 1:
+            return torch.zeros((*m.shape[:-1], 0), device=m.device, dtype=m.dtype)
+        if r is None:
+            return torch.zeros((*m.shape[:-1], T - 1), device=m.device, dtype=m.dtype)
+        r_t = (
+            r.to(device=m.device, dtype=m.dtype)
+            if torch.is_tensor(r)
+            else torch.tensor(r, device=m.device, dtype=m.dtype)
+        )
+        if r_t.ndim == 0:
+            r_t = r_t.expand((*m.shape[:-1], T - 1))
+        elif r_t.shape == (*m.shape[:-1], T - 1):
+            pass
+        elif r_t.shape == m.shape:
+            r_t = r_t[..., 1:]
+        else:
+            raise ValueError(
+                f"r must have shape {(*m.shape[:-1], T - 1)}, {tuple(m.shape)}, or scalar, "
+                f"got {tuple(r_t.shape)}"
+            )
+        if torch.any(r_t.abs() >= 1.0):
+            raise ValueError("Markov lag-1 correlation parameters r must satisfy |r| < 1.")
+        return r_t
 
-        Computes the exact analytical KL divergence between a factorized
-        Gaussian variational posterior
-        :math:`q(z_{1:T}) = \\prod_{t=1}^T \\mathcal{N}(z_t;\\, m_t, s_t^2)`
-        and this stationary Gaussian AR(1) prior :math:`p(z_{1:T})`:
+    def posterior_marginal_variance(self, s: torch.Tensor, r=None) -> torch.Tensor:
+        """Compute marginal variances ``v_t^(q)`` of the tridiagonal Markov Gaussian posterior in :math:`O(T)`."""
+        T = s.shape[-1]
+        r_t = self._normalize_r(r, s)
+        s_sq = s.pow(2)
+        v_cur = s_sq[..., 0]
+        vs = [v_cur]
+        for t in range(1, T):
+            rt = r_t[..., t - 1]
+            v_cur = (rt * rt) * v_cur + s_sq[..., t]
+            vs.append(v_cur)
+        return torch.stack(vs, dim=-1)
+
+    def sample_posterior(
+        self,
+        m: torch.Tensor,
+        s: torch.Tensor,
+        r=None,
+        xi=None,
+        *,
+        t0: int = 0,
+        return_arrivals: bool = False,
+    ):
+        """Reparameterized sample from the tridiagonal Markov Gaussian variational posterior.
 
         .. math::
 
-            \\operatorname{KL}(q \\,\\|\\, p)
-            = \\frac{1}{2}\\left[\\log\\frac{v_0}{s_1^2}
-              + \\frac{s_1^2 + (m_1 - \\mu_z)^2}{v_0} - 1\\right]
-            + \\frac{1}{2}\\sum_{t=2}^T \\left[\\log\\frac{\\sigma_z^2}{s_t^2}
-              + \\frac{s_t^2 + \\alpha^2 s_{t-1}^2
-                + (m_t - \\mu_z - \\alpha(m_{t-1} - \\mu_z))^2}{\\sigma_z^2}
-              - 1\\right],
+            z_0 = m_0 + s_0 \\xi_0, \\qquad
+            z_t = m_t + r_t (z_{t-1} - m_{t-1}) + s_t \\xi_t \\quad (t \\ge 1).
+        """
+        if not torch.is_tensor(m) or not torch.is_tensor(s) or m.shape != s.shape:
+            raise ValueError("m and s must be tensors of identical shape (*B, T).")
+        T = m.shape[-1]
+        r_t = self._normalize_r(r, m)
+        if xi is None:
+            xi_t = torch.randn_like(m)
+        else:
+            xi_t = (
+                xi.to(device=m.device, dtype=m.dtype)
+                if torch.is_tensor(xi)
+                else torch.tensor(xi, device=m.device, dtype=m.dtype)
+            )
+            if xi_t.shape != m.shape:
+                raise ValueError(f"xi shape {tuple(xi_t.shape)} must match m shape {tuple(m.shape)}")
 
-        where :math:`v_0 = \\sigma_z^2 / (1 - \\alpha^2)`.
+        z_prev = m[..., 0] + s[..., 0] * xi_t[..., 0]
+        zs = [z_prev]
+        for t in range(1, T):
+            z_cur = m[..., t] + r_t[..., t - 1] * (z_prev - m[..., t - 1]) + s[..., t] * xi_t[..., t]
+            zs.append(z_cur)
+            z_prev = z_cur
+        z = torch.stack(zs, dim=-1)
+        if not return_arrivals:
+            return z
+        d = self.z_to_delay(z)
+        t_idx = torch.arange(t0, t0 + T, device=d.device, dtype=d.dtype)
+        A = d + t_idx
+        g = self.preemption_weights(A)
+        return z, A, g
+
+    def kl_divergence(self, m: torch.Tensor, s: torch.Tensor, r=None) -> torch.Tensor:
+        """Exact closed-form :math:`O(T)` KL divergence :math:`\\operatorname{KL}(q_{\\text{Markov}} \\,\\|\\, p_{\\text{AR(1)}})`.
+
+        Evaluates the chain-rule KL between the tridiagonal Markov Gaussian
+        variational posterior parameterized by ``(m, s, r)`` (defaulting to
+        mean-field ``r = 0`` when ``r is None``) and this stationary AR(1) prior:
+
+        .. math::
+
+            \\operatorname{KL}(q_{\\text{Markov}} \\,\\|\\, p_{\\text{AR(1)}})
+            = \\frac{1}{2}\\!\\left[\\log\\frac{v_0}{s_0^2}
+              + \\frac{s_0^2 + (m_0 - \\mu_z)^2}{v_0} - 1\\right]
+            + \\frac{1}{2}\\sum_{t=1}^{T-1}\\!\\left[\\log\\frac{\\sigma_z^2}{s_t^2}
+              + \\frac{s_t^2 + (r_t - \\alpha)^2 v_{t-1}^{(q)}
+                + (m_t - \\mu_z - \\alpha(m_{t-1} - \\mu_z))^2}{\\sigma_z^2} - 1\\right].
 
         Parameters
         ----------
         m : torch.Tensor
-            Variational mean trajectory of shape ``(T,)`` or ``(*B, T)``.
+            Marginal variational mean trajectory of shape ``(*B, T)``.
         s : torch.Tensor
-            Strictly positive variational std trajectory of the same shape as
-            ``m``.
+            Strictly positive conditional innovation std trajectory ``(*B, T)``.
+        r : torch.Tensor or float, optional
+            Lag-1 conditional regression weights ``|r_t| < 1`` of shape
+            ``(*B, T - 1)``, ``(*B, T)`` (uses ``r[..., 1:]``), or scalar.
+            Defaults to zeros (diagonal Gaussian) if ``None``.
 
         Returns
         -------
         torch.Tensor
-            Scalar KL for 1-D ``(T,)`` input, or shape ``(*B,)`` for batched
-            input.
+            Exact KL divergence of shape ``(*B,)`` (scalar for 1-D input).
         """
         if not torch.is_tensor(m) or not torch.is_tensor(s):
             raise TypeError("m and s must be torch.Tensors.")
@@ -691,21 +2022,25 @@ class MeanRevertingDelay(nn.Module):
         if torch.any(s <= 0):
             raise ValueError("Variational standard deviation s must be strictly positive.")
 
-        a = self.alpha
-        sigma2 = self.sigma_z.pow(2)
+        T = m.shape[-1]
+        r_t = self._normalize_r(r, m)
+        a = self.alpha.to(device=m.device, dtype=m.dtype)
+        mu = self.mu_z.to(device=m.device, dtype=m.dtype)
+        sigma2 = self.sigma_z.to(device=m.device, dtype=m.dtype).pow(2)
         v0 = sigma2 / (1.0 - a.pow(2))
 
-        m0 = m[..., 0]
         s0_sq = s[..., 0].pow(2)
-        kl = 0.5 * (torch.log(v0 / s0_sq) + (s0_sq + (m0 - self.mu_z).pow(2)) / v0 - 1.0)
+        kl = 0.5 * (torch.log(v0 / s0_sq) + (s0_sq + (m[..., 0] - mu).pow(2)) / v0 - 1.0)
 
-        if m.shape[-1] > 1:
-            s_prev_sq = s[..., :-1].pow(2)
+        if T > 1:
+            v_q = self.posterior_marginal_variance(s, r_t)  # (*B, T)
+            v_prev = v_q[..., :-1]
             s_curr_sq = s[..., 1:].pow(2)
-            diff = (m[..., 1:] - self.mu_z) - a * (m[..., :-1] - self.mu_z)
+            diff_m = (m[..., 1:] - mu) - a * (m[..., :-1] - mu)
+            diff_r = r_t - a
             kl_trans = 0.5 * (
                 torch.log(sigma2 / s_curr_sq)
-                + (s_curr_sq + a.pow(2) * s_prev_sq + diff.pow(2)) / sigma2
+                + (s_curr_sq + diff_r.pow(2) * v_prev + diff_m.pow(2)) / sigma2
                 - 1.0
             )
             kl = kl + kl_trans.sum(dim=-1)
@@ -713,292 +2048,95 @@ class MeanRevertingDelay(nn.Module):
         return kl
 
 
-class DMSettlingFilter(nn.Module):
-    """Stateful 1st-order exponential actuator settling filter.
+# ---------------------------------------------------------------------------
+# Physical-time C^1 Hermite epoch schedule & 1st-order tangent IF interpolation
+# ---------------------------------------------------------------------------
 
-    Advances the settled actuator state ``a_t`` of shape ``(B, totalAct)``
-    out-of-place via
+
+def _nonuniform_cubic_hermite_interp(times: torch.Tensor, values: torch.Tensor, t_query: torch.Tensor) -> torch.Tensor:
+    """Evaluate physical-time :math:`C^1` non-uniform cubic Hermite spline along dim 0.
+
+    Given strictly increasing knots ``times`` ``(K,)`` and knot values ``values``
+    ``(K, *S)``, computes physical-time tangents
 
     .. math::
 
-        a_t = (1 - \\beta)\\, a_{t-1} + \\beta\\, u_t,
+        m_j = \\frac{h_j \\Delta_{j-1} + h_{j-1} \\Delta_j}{h_{j-1} + h_j} \\quad (1 \\le j \\le K - 2),
+        \\qquad m_0 = \\Delta_0, \\quad m_{K-1} = \\Delta_{K-2},
 
-    starting from zero initial actuator state :math:`a_{-1} = 0`, with
-    learnable global (``per_actuator=False``) or per-actuator
-    (``per_actuator=True``) settling rate :math:`\\beta \\in (0, 1]`. When
-    ``instantaneous=True`` (the default when ``beta == 1.0``), ``step(u)``
-    follows the exact instantaneous limit :math:`a_t = u_t` so pairing with a
-    :class:`AI4AO.DeformableMirror` reproduces static ``dm(u_t)`` exactly.
-
-    Parameters
-    ----------
-    total_act : int
-        Number of DM actuators (trailing command dimension ``totalAct``).
-    beta : float or torch.Tensor, optional
-        Initial settling rate in ``(0, 1]`` (default ``1.0``). A scalar or a
-        length-``total_act`` sequence/tensor when ``per_actuator=True``.
-    per_actuator : bool, optional
-        If ``True``, learn an independent ``_logit_beta`` per actuator
-        ``(totalAct,)``; otherwise share a single scalar ``(1,)`` (default).
-    instantaneous : bool, optional
-        Force exact instantaneous mode (``a_t = u_t``). Defaults to ``True``
-        when every element of ``beta`` equals ``1.0`` and ``False`` otherwise.
-    dm : DeformableMirror, optional
-        Optional DM reference used by :meth:`surface_step` (not registered as a
-        child submodule so its parameters are not duplicated).
-    device : str or torch.device, optional
-        Parameter device.
-    dtype : torch.dtype, optional
-        Parameter dtype.
-
-    Examples
-    --------
-    >>> import torch
-    >>> from AI4AO.Temporal import DMSettlingFilter
-    >>> filt = DMSettlingFilter(total_act=4, beta=0.4)
-    >>> u = torch.ones(1, 4)
-    >>> round(filt.step(u)[0, 0].item(), 6)
-    0.4
-    >>> round(filt.step(u)[0, 0].item(), 6)
-    0.64
+    with :math:`h_j = t_{j+1} - t_j` and :math:`\\Delta_j = (\\theta_{j+1} - \\theta_j)/h_j`,
+    reproducing any linear drift identically across arbitrary non-uniform spacing
+    and guaranteeing continuous physical-time derivatives :math:`d\\theta/dt` at
+    every interior knot.
     """
+    K = times.shape[0]
+    trail_shape = values.shape[1:]
+    q_shape = t_query.shape
 
-    _INSTANT_LOGIT = 20.0
+    if K == 1:
+        if t_query.ndim == 0:
+            return values[0]
+        return values[0].unsqueeze(0).expand(*q_shape, *trail_shape)
 
-    def __init__(
-        self,
-        total_act: int,
-        beta=1.0,
-        *,
-        per_actuator: bool = False,
-        instantaneous=None,
-        dm=None,
-        device=None,
-        dtype=None,
-    ):
-        super().__init__()
-        total_act = int(total_act)
-        if total_act < 1:
-            raise ValueError(f"total_act must be >= 1, got {total_act}")
-        self.total_act = total_act
-        self.per_actuator = bool(per_actuator)
-        self._dm_holder = (dm,)
-        self.state = None
+    t_clamped = t_query.clamp(min=times[0], max=times[-1])
+    flat = t_clamped.reshape(-1)
+    j = (torch.searchsorted(times, flat, right=True) - 1).clamp(0, K - 2)
 
-        shape = (total_act,) if self.per_actuator else (1,)
-        target_dtype = dtype if dtype is not None else torch.get_default_dtype()
-        beta_t = torch.as_tensor(beta, device=device, dtype=target_dtype)
-        if beta_t.ndim == 0:
-            beta_t = beta_t.expand(shape).clone()
-        elif beta_t.shape == shape:
-            beta_t = beta_t.clone()
-        elif beta_t.numel() == 1:
-            beta_t = beta_t.reshape(1).expand(shape).clone()
-        else:
-            raise ValueError(
-                f"beta shape {tuple(beta_t.shape)} incompatible with expected shape {shape}"
-            )
+    h = times[1:] - times[:-1]  # (K - 1,)
+    h_view = h.view(K - 1, *([1] * len(trail_shape)))
+    delta = (values[1:] - values[:-1]) / h_view  # (K - 1, *S)
 
-        if torch.any(beta_t <= 0.0) or torch.any(beta_t > 1.0):
-            raise ValueError("beta must lie in (0, 1].")
+    if K == 2:
+        s = (flat - times[0]) / h[0]
+        s_v = s.view(-1, *([1] * len(trail_shape)))
+        out = values[0].unsqueeze(0) + s_v * (values[1] - values[0]).unsqueeze(0)
+        return out.reshape(*q_shape, *trail_shape)
 
-        all_one = bool(torch.all(beta_t == 1.0).item())
-        if instantaneous is None:
-            self.instantaneous = all_one
-        else:
-            self.instantaneous = bool(instantaneous)
+    # Interior tangents m_1 .. m_{K-2} and boundary tangents m_0 = Delta_0, m_{K-1} = Delta_{K-2}
+    h_prev = h_view[:-1]  # h_{j-1}
+    h_next = h_view[1:]   # h_j
+    m_mid = (h_next * delta[:-1] + h_prev * delta[1:]) / (h_prev + h_next)
+    m = torch.cat((delta[0:1], m_mid, delta[-1:]), dim=0)  # (K, *S)
 
-        if self.instantaneous:
-            raw = torch.full(shape, self._INSTANT_LOGIT, device=device, dtype=target_dtype)
-        else:
-            if torch.any(beta_t >= 1.0):
-                raise ValueError(
-                    "beta must be strictly in (0, 1) when instantaneous=False."
-                )
-            raw = torch.logit(beta_t)
+    t0 = times[j]
+    hj = h[j]
+    s = (flat - t0) / hj
+    s2 = s * s
+    s3 = s2 * s
 
-        self._logit_beta = nn.Parameter(raw)
+    h00 = (2.0 * s3 - 3.0 * s2 + 1.0).view(-1, *([1] * len(trail_shape)))
+    h10 = (s3 - 2.0 * s2 + s).view(-1, *([1] * len(trail_shape)))
+    h01 = (-2.0 * s3 + 3.0 * s2).view(-1, *([1] * len(trail_shape)))
+    h11 = (s3 - s2).view(-1, *([1] * len(trail_shape)))
+    hj_v = hj.view(-1, *([1] * len(trail_shape)))
 
-    @property
-    def dm(self):
-        """Optional :class:`AI4AO.DeformableMirror` attached for OPD mapping."""
-        return self._dm_holder[0]
+    y0 = values[j]
+    y1 = values[j + 1]
+    m0 = m[j]
+    m1 = m[j + 1]
 
-    @dm.setter
-    def dm(self, value):
-        self._dm_holder = (value,)
-
-    def _apply(self, fn):
-        super()._apply(fn)
-        if self.state is not None and torch.is_tensor(self.state):
-            self.state = fn(self.state)
-        return self
-
-    @property
-    def beta(self):
-        """Settling rate :math:`\\beta \\in (0, 1]` of shape ``(1,)`` or ``(totalAct,)``."""
-        if self.instantaneous:
-            return torch.ones_like(self._logit_beta)
-        return torch.sigmoid(self._logit_beta)
-
-    @beta.setter
-    def beta(self, value):
-        shape = self._logit_beta.shape
-        val = torch.as_tensor(
-            value, device=self._logit_beta.device, dtype=self._logit_beta.dtype
-        )
-        if val.ndim == 0 or val.numel() == 1:
-            val = val.reshape(1).expand(shape).clone()
-        elif val.shape != shape:
-            raise ValueError(
-                f"beta shape {tuple(val.shape)} incompatible with expected shape {shape}"
-            )
-        if torch.any(val <= 0.0) or torch.any(val > 1.0):
-            raise ValueError("beta must lie in (0, 1].")
-        if bool(torch.all(val == 1.0).item()):
-            self.instantaneous = True
-            with torch.no_grad():
-                self._logit_beta.fill_(self._INSTANT_LOGIT)
-        else:
-            if torch.any(val >= 1.0):
-                raise ValueError("Mixed beta == 1.0 and beta < 1.0 requires beta in (0, 1).")
-            self.instantaneous = False
-            with torch.no_grad():
-                self._logit_beta.copy_(torch.logit(val))
-
-    def reset(self, state=None):
-        """Reset settled actuator state (``None`` resets to zero initial state ``a_{-1} = 0``)."""
-        self.state = state
-        return self
-
-    def detach_state(self):
-        """Detach the current actuator state from the autograd graph."""
-        if self.state is not None:
-            self.state = self.state.detach()
-        return self
-
-    def step(self, u, *, beta=None):
-        """Advance actuator state by one frame out-of-place.
-
-        Parameters
-        ----------
-        u : torch.Tensor
-            Target zonal commands of shape ``(B, totalAct)``.
-        beta : float or torch.Tensor, optional
-            Optional settling-rate override for this frame (e.g. from
-            :class:`DMEpochSchedule`).
-
-        Returns
-        -------
-        torch.Tensor
-            Settled actuator state ``a_t`` of shape ``(B, totalAct)``.
-        """
-        if not torch.is_tensor(u) or u.ndim < 1 or u.shape[-1] != self.total_act:
-            raise ValueError(
-                f"u must be a tensor with trailing dim {self.total_act}, "
-                f"got {tuple(u.shape) if torch.is_tensor(u) else type(u).__name__}"
-            )
-
-        if beta is None and self.instantaneous:
-            a_next = u
-            self.state = a_next
-            return a_next
-
-        if beta is None:
-            b = self.beta.to(device=u.device, dtype=u.dtype)
-        else:
-            b = (
-                beta.to(device=u.device, dtype=u.dtype)
-                if torch.is_tensor(beta)
-                else torch.as_tensor(beta, device=u.device, dtype=u.dtype)
-            )
-
-        if self.state is None:
-            a_next = b * u
-        else:
-            a_next = (1.0 - b) * self.state + b * u
-
-        self.state = a_next
-        return a_next
-
-    def surface_step(self, u, dm=None, *, beta=None):
-        """Step the actuator state and map it through ``dm`` to OPD ``(B, Nres, Nres)`` in meters."""
-        target_dm = self.dm if dm is None else dm
-        if target_dm is None:
-            raise ValueError("surface_step requires a DeformableMirror via dm= or construction.")
-        a_t = self.step(u, beta=beta)
-        return target_dm(a_t)
-
-    def unroll(self, u_seq, dm=None, *, beta=None):
-        """Unroll the settling filter over a command sequence ``(B, T, totalAct)``.
-
-        Parameters
-        ----------
-        u_seq : torch.Tensor
-            Command sequence of shape ``(B, T, totalAct)``.
-        dm : DeformableMirror, optional
-            If provided (or attached at construction), maps settled actuator
-            states to OPD surfaces ``(B, T, Nres, Nres)`` in meters.
-        beta : float or torch.Tensor, optional
-            Optional constant or per-step ``(T,)`` / ``(T, totalAct)`` settling
-            rate override.
-
-        Returns
-        -------
-        torch.Tensor
-            Settled commands ``(B, T, totalAct)`` or OPD surfaces
-            ``(B, T, Nres, Nres)`` in meters when a DM is supplied.
-        """
-        if not torch.is_tensor(u_seq) or u_seq.ndim != 3 or u_seq.shape[-1] != self.total_act:
-            raise ValueError(
-                f"u_seq must have shape (B, T, {self.total_act}), "
-                f"got {tuple(u_seq.shape) if torch.is_tensor(u_seq) else type(u_seq).__name__}"
-            )
-        B, T, _ = u_seq.shape
-        if beta is not None and torch.is_tensor(beta) and beta.ndim >= 1 and beta.shape[0] == T and (
-            beta.ndim == 2 or (beta.ndim == 1 and T != self.total_act)
-        ):
-            step_betas = [beta[t] for t in range(T)]
-        else:
-            step_betas = [beta] * T
-
-        settled = torch.stack([self.step(u_seq[:, t], beta=step_betas[t]) for t in range(T)], dim=1)
-        target_dm = self.dm if dm is None else dm
-        if target_dm is None:
-            return settled
-        surfaces = target_dm(settled.reshape(B * T, self.total_act))
-        return surfaces.reshape(B, T, *surfaces.shape[1:])
-
-    def forward(self, u, dm=None, *, beta=None):
-        """Step ``(B, totalAct)`` or unroll ``(B, T, totalAct)`` commands.
-
-        Maps through ``dm`` (or ``self.dm``) to OPD surfaces in meters when a
-        DM is provided; otherwise returns settled actuator states.
-        """
-        if u.ndim == 3:
-            return self.unroll(u, dm=dm, beta=beta)
-        target_dm = self.dm if dm is None else dm
-        if target_dm is not None:
-            return self.surface_step(u, dm=target_dm, beta=beta)
-        return self.step(u, beta=beta)
+    out = h00 * y0 + h10 * (hj_v * m0) + h01 * y1 + h11 * (hj_v * m1)
+    return out.reshape(*q_shape, *trail_shape)
 
 
 class DMEpochSchedule(nn.Module):
     """Piecewise-constant epoch parameterization of time-varying DM physics.
 
-    Stores ``K`` epoch states for any selected subset of DM parameters in the
-    DM's native scaled parameter space (``rotationAngle``, ``grid_shift`` or
-    ``shiftX``/``shiftY``, ``radialScaling``, ``tangentialScaling``,
-    ``anamorphosisAngle``, ``sign``, ``moffatParameter``, ``mechCoupling``, and
-    settling ``beta``). Evaluating an epoch calls ``dm.MakeZonalModes()``
-    **once** to build ``IF_k`` ``(totalAct, Nres, Nres)`` in meters per unit
-    command on the active autograd graph without mutating ``dm``'s own
-    parameters, so all frames in epoch ``k`` share a single influence-function
-    build.
+    Stores ``K`` epoch states for any selected subset of DM spatial and dynamic
+    parameters (``rotationAngle``, ``grid_shift`` or ``shiftX``/``shiftY``,
+    ``radialScaling``, ``tangentialScaling``, ``anamorphosisAngle``, ``sign``,
+    ``moffatParameter``, ``mechCoupling``, ``tau_rise``, ``creep_alpha``, and
+    ``creep_tau``). Evaluating an epoch calls ``dm.MakeZonalModes()`` **once**
+    to build ``IF_k`` ``(totalAct, Nres, Nres)`` in meters per unit command on
+    the active autograd graph without mutating ``dm``'s own parameters.
 
-    Post-fit continuous evaluation via :meth:`at_time` applies
-    :func:`catmull_rom_interp` across ``epoch_times`` and maps back to physical
-    units (``deg``, ``m``, ``%``).
+    Post-fit continuous evaluation via :meth:`at_time` applies physical-time
+    :math:`C^1` non-uniform cubic Hermite interpolation directly in physical
+    units, guaranteeing exact linear-drift reproduction and continuous time
+    derivatives across arbitrary non-uniform ``epoch_times``. Intra-epoch
+    surfaces can also be evaluated without rebuilding ``MakeZonalModes()`` via
+    1st-order tangent IF interpolation (:meth:`cache_epoch_tangents`,
+    :meth:`build_if_tangent`, :meth:`forward_at_time`).
 
     Parameters
     ----------
@@ -1010,42 +2148,28 @@ class DMEpochSchedule(nn.Module):
     active_params : sequence of str, optional
         Subset of parameter names to optimize per epoch. Defaults to
         ``("rotationAngle", "shiftX", "shiftY", "radialScaling",
-        "tangentialScaling", "anamorphosisAngle", "mechCoupling", "beta")``.
+        "tangentialScaling", "anamorphosisAngle", "mechCoupling", "tau_rise")``.
     epoch_times : sequence or torch.Tensor, optional
         Strictly increasing epoch center timestamps of length ``K`` (in seconds
         or frames). Derived from ``epoch_edges`` if omitted, or defaults to
         ``0, 1, ..., K - 1``.
     epoch_edges : sequence or torch.Tensor, optional
-        Optional strictly increasing epoch boundary timestamps of length
-        ``K + 1``.
-    init_beta : float, optional
-        Initial settling rate in ``(0, 1)`` when ``"beta"`` is active
-        (default ``0.8``).
+        Optional strictly increasing epoch boundary timestamps of length ``K + 1``.
+    init_tau_rise : float, optional
+        Initial 1st-order rise time in frames when ``"tau_rise"`` is active
+        (default ``0.5``).
+    init_creep_alpha : float, optional
+        Initial Prony creep amplitude when ``"creep_alpha"`` is active (default ``0.05``).
+    init_creep_tau : float, optional
+        Initial Prony creep time constant in frames when ``"creep_tau"`` is active
+        (default ``10.0``).
     per_actuator : bool, optional
-        Whether ``sign`` / ``moffatParameter`` / ``mechCoupling`` are stored
-        per actuator ``(K, totalAct)`` or globally tied ``(K, 1)``. Defaults to
+        Whether ``sign`` / ``moffatParameter`` / ``mechCoupling`` are stored per
+        actuator ``(K, totalAct)`` or globally tied ``(K, 1)``. Defaults to
         ``dm.per_actuator_calibration``.
-    per_actuator_beta : bool, optional
-        Whether ``beta`` is stored per actuator ``(K, totalAct)`` or globally
-        ``(K, 1)`` (default ``False``).
-
-    Examples
-    --------
-    >>> import torch
-    >>> from mmengine import Config
-    >>> from AI4AO import DeformableMirror
-    >>> from AI4AO.Temporal import DMEpochSchedule
-    >>> p = Config.fromfile("Tutorials/basics/wfs_params_exp.py")
-    >>> dm = DeformableMirror(p.WFSParams, p.DMParams, "cpu").eval()
-    Total number of actuators: 101
-    Total number of actuators: 101
-    >>> sched = DMEpochSchedule(
-    ...     dm, num_epochs=4, active_params=("rotationAngle",),
-    ...     epoch_times=[5.0, 15.0, 25.0, 35.0],
-    ... )
-    >>> _ = sched.set_epoch_values("rotationAngle", [0.0, 1.0, 2.0, 3.0])
-    >>> round(sched.at_time(20.0)["rotationAngle"].item(), 6)
-    1.5
+    per_actuator_dynamics : bool, optional
+        Whether ``tau_rise`` is stored per actuator ``(K, totalAct)`` or
+        globally ``(K, 1)`` (default ``False``).
     """
 
     VALID_PARAMS = (
@@ -1059,7 +2183,9 @@ class DMEpochSchedule(nn.Module):
         "sign",
         "moffatParameter",
         "mechCoupling",
-        "beta",
+        "tau_rise",
+        "creep_alpha",
+        "creep_tau",
     )
     DEFAULT_ACTIVE_PARAMS = (
         "rotationAngle",
@@ -1069,9 +2195,10 @@ class DMEpochSchedule(nn.Module):
         "tangentialScaling",
         "anamorphosisAngle",
         "mechCoupling",
-        "beta",
+        "tau_rise",
     )
     _PER_ACT_PARAMS = ("sign", "moffatParameter", "mechCoupling")
+    _DYNAMIC_PARAMS = ("tau_rise", "creep_alpha", "creep_tau")
 
     def __init__(
         self,
@@ -1081,9 +2208,11 @@ class DMEpochSchedule(nn.Module):
         *,
         epoch_times=None,
         epoch_edges=None,
-        init_beta: float = 0.8,
+        init_tau_rise: float = 0.5,
+        init_creep_alpha: float = 0.05,
+        init_creep_tau: float = 10.0,
         per_actuator=None,
-        per_actuator_beta: bool = False,
+        per_actuator_dynamics: bool = False,
     ):
         super().__init__()
         if isinstance(num_epochs, bool) or int(num_epochs) != num_epochs or num_epochs < 1:
@@ -1095,7 +2224,7 @@ class DMEpochSchedule(nn.Module):
         self.per_actuator = (
             bool(dm.per_actuator_calibration) if per_actuator is None else bool(per_actuator)
         )
-        self.per_actuator_beta = bool(per_actuator_beta)
+        self.per_actuator_dynamics = bool(per_actuator_dynamics)
 
         active = tuple(self.DEFAULT_ACTIVE_PARAMS if active_params is None else active_params)
         unknown = [p for p in active if p not in self.VALID_PARAMS]
@@ -1103,7 +2232,6 @@ class DMEpochSchedule(nn.Module):
             raise ValueError(f"Unknown DM epoch parameter(s): {unknown}. Valid: {self.VALID_PARAMS}")
         if "grid_shift" in active and ("shiftX" in active or "shiftY" in active):
             raise ValueError("Specify either 'grid_shift' or 'shiftX'/'shiftY', not both.")
-        # Preserve caller order, deduplicated
         self.active_params = tuple(dict.fromkeys(active))
 
         dtype = dm._dtype
@@ -1131,8 +2259,12 @@ class DMEpochSchedule(nn.Module):
         else:
             self.epoch_times = torch.arange(K, device=device, dtype=dtype)
 
-        if not (0.0 < init_beta < 1.0):
-            raise ValueError(f"init_beta must lie strictly in (0, 1), got {init_beta}")
+        if init_tau_rise <= 0.0:
+            raise ValueError(f"init_tau_rise must be > 0, got {init_tau_rise}")
+        if init_creep_alpha <= 0.0:
+            raise ValueError(f"init_creep_alpha must be > 0, got {init_creep_alpha}")
+        if init_creep_tau <= 0.0:
+            raise ValueError(f"init_creep_tau must be > 0, got {init_creep_tau}")
 
         params = nn.ParameterDict()
         for name in self.active_params:
@@ -1156,10 +2288,13 @@ class DMEpochSchedule(nn.Module):
                     base = raw_dm.clone().reshape(self.total_act)
                 else:
                     base = raw_dm.mean().reshape(1).clone()
-            elif name == "beta":
-                logit_b = math.log(init_beta / (1.0 - init_beta))
-                b_shape = (self.total_act,) if self.per_actuator_beta else (1,)
-                base = torch.full(b_shape, logit_b, device=device, dtype=dtype)
+            elif name == "tau_rise":
+                d_shape = (self.total_act,) if self.per_actuator_dynamics else (1,)
+                base = torch.full(d_shape, _inv_softplus(float(init_tau_rise)), device=device, dtype=dtype)
+            elif name == "creep_alpha":
+                base = torch.full((1,), _inv_softplus(float(init_creep_alpha)), device=device, dtype=dtype)
+            elif name == "creep_tau":
+                base = torch.full((1,), _inv_softplus(float(init_creep_tau)), device=device, dtype=dtype)
             else:  # pragma: no cover - guarded by VALID_PARAMS check
                 raise ValueError(name)
 
@@ -1167,11 +2302,15 @@ class DMEpochSchedule(nn.Module):
             params[name] = nn.Parameter(stacked)
 
         self.epoch_params = params
+        self._tangent_cache = None
 
     @property
     def dm(self):
         """Underlying :class:`AI4AO.DeformableMirror` reference."""
         return self._dm_holder[0]
+
+    def _invalidate_tangent_cache(self):
+        self._tangent_cache = None
 
     def _apply(self, fn):
         super()._apply(fn)
@@ -1179,23 +2318,27 @@ class DMEpochSchedule(nn.Module):
             self.epoch_times = fn(self.epoch_times)
         if getattr(self, "epoch_edges", None) is not None and torch.is_tensor(self.epoch_edges):
             self.epoch_edges = fn(self.epoch_edges)
+        if getattr(self, "_tangent_cache", None) is not None:
+            cache = self._tangent_cache
+            self._tangent_cache = {
+                "ifs": fn(cache["ifs"]),
+                "phys": {k: fn(v) for k, v in cache["phys"].items()},
+                "jacs": {k: fn(v) for k, v in cache["jacs"].items()},
+            }
         return self
 
     def _to_raw(self, name: str, physical):
-        """Convert physical-unit tensor/values for ``name`` to DM native scaled space."""
+        """Convert physical-unit tensor/values for ``name`` to native scaled space."""
         dm = self.dm
         ref = self.epoch_params[name]
         val = torch.as_tensor(physical, device=ref.device, dtype=ref.dtype)
         if name in ("rotationAngle", "anamorphosisAngle"):
             return val / 180.0
         if name in ("radialScaling", "tangentialScaling"):
-            # physical is % of diameter; raw = (pct / 100) * 10 = pct / 10
             return val / 10.0
         if name in ("shiftX", "shiftY"):
-            # physical is meters; pixel shift = m * Nres / D; raw = px / 5.0
             return val * (dm.Nres / dm.D) / 5.0
         if name == "grid_shift":
-            # physical pixel shift (1, 2, 1, 1) -> raw = px / 5.0
             return val / 5.0
         if name == "sign":
             return val / 1e-6
@@ -1203,29 +2346,36 @@ class DMEpochSchedule(nn.Module):
             if torch.any(val <= 0):
                 raise ValueError("moffatParameter must be strictly positive.")
             return torch.log(val)
-        if name in ("mechCoupling", "beta"):
+        if name == "mechCoupling":
             if torch.any(val <= 0) or torch.any(val >= 1):
-                raise ValueError(f"{name} must lie strictly in (0, 1).")
+                raise ValueError("mechCoupling must lie strictly in (0, 1).")
             return torch.logit(val)
+        if name in self._DYNAMIC_PARAMS:
+            if torch.any(val <= 0):
+                raise ValueError(f"{name} must be strictly positive.")
+            flat = [_inv_softplus(float(v)) for v in val.detach().cpu().reshape(-1)]
+            return torch.tensor(flat, device=ref.device, dtype=ref.dtype).reshape(val.shape)
         raise ValueError(f"Unknown parameter name {name!r}")
 
     def _to_physical(self, name: str, raw):
-        """Convert DM native scaled tensor ``raw`` back to physical units."""
+        """Convert native scaled tensor ``raw`` back to physical units."""
         dm = self.dm
         if name in ("rotationAngle", "anamorphosisAngle"):
             return raw * 180.0
         if name in ("radialScaling", "tangentialScaling"):
-            return raw * 10.0  # % of diameter
+            return raw * 10.0
         if name in ("shiftX", "shiftY"):
-            return raw * (5.0 * dm.D / dm.Nres)  # meters
+            return raw * (5.0 * dm.D / dm.Nres)
         if name == "grid_shift":
-            return raw * 5.0  # pupil pixels
+            return raw * 5.0
         if name == "sign":
-            return raw * 1e-6  # meters
+            return raw * 1e-6
         if name == "moffatParameter":
             return torch.exp(raw)
-        if name in ("mechCoupling", "beta"):
+        if name == "mechCoupling":
             return torch.sigmoid(raw)
+        if name in self._DYNAMIC_PARAMS:
+            return F.softplus(raw)
         raise ValueError(f"Unknown parameter name {name!r}")
 
     def set_epoch_values(self, name: str, values):
@@ -1244,6 +2394,7 @@ class DMEpochSchedule(nn.Module):
             raw = torch.broadcast_to(raw, param.shape)
         with torch.no_grad():
             param.copy_(raw)
+        self._invalidate_tangent_cache()
         return self
 
     def get_epoch_values(self, name: str, k=None):
@@ -1256,11 +2407,19 @@ class DMEpochSchedule(nn.Module):
             phys = phys.squeeze(-1)
         return phys
 
-    def epoch_beta(self, k: int):
-        """Return epoch ``k``'s settling rate ``beta`` in ``(0, 1)``, or ``None`` if inactive."""
-        if "beta" not in self.epoch_params:
+    def epoch_tau_rise(self, k: int):
+        """Return epoch ``k``'s rise time ``tau_rise`` (frames), or ``None`` if inactive."""
+        if "tau_rise" not in self.epoch_params:
             return None
-        return torch.sigmoid(self.epoch_params["beta"][k])
+        return F.softplus(self.epoch_params["tau_rise"][k])
+
+    def epoch_dynamics(self, k: int) -> dict[str, torch.Tensor]:
+        """Return active dynamic parameters (``tau_rise``, ``creep_alpha``, ``creep_tau``) for epoch ``k``."""
+        out = {}
+        for name in self._DYNAMIC_PARAMS:
+            if name in self.epoch_params:
+                out[name] = F.softplus(self.epoch_params[name][k])
+        return out
 
     def _epoch_dm_overrides(self, k: int):
         """Map DM raw parameter names to epoch ``k``'s differentiable slices."""
@@ -1295,13 +2454,7 @@ class DMEpochSchedule(nn.Module):
         return overrides
 
     def build_epoch_if(self, k: int):
-        """Build epoch ``k``'s influence functions ``IF_k`` ``(totalAct, Nres, Nres)`` once.
-
-        Temporarily binds epoch ``k``'s raw parameter slices into ``self.dm``,
-        invokes ``self.dm.MakeZonalModes()`` once on the active autograd graph,
-        and restores ``self.dm`` without mutating its own parameters or cached
-        ``IF``.
-        """
+        """Build epoch ``k``'s influence functions ``IF_k`` ``(totalAct, Nres, Nres)`` once."""
         if not (0 <= k < self.num_epochs):
             raise IndexError(f"Epoch index {k} out of range for K={self.num_epochs}.")
         dm = self.dm
@@ -1323,7 +2476,7 @@ class DMEpochSchedule(nn.Module):
         return if_k
 
     def forward_epoch(self, k: int, a_epoch, *, IF_k=None):
-        """Map settled actuator commands ``(..., totalAct)`` in epoch ``k`` to OPD ``(..., Nres, Nres)`` in meters."""
+        """Map actuator commands ``(..., totalAct)`` in epoch ``k`` to OPD ``(..., Nres, Nres)`` in meters."""
         if IF_k is None:
             IF_k = self.build_epoch_if(k)
         return torch.einsum("...c,cwh->...wh", a_epoch, IF_k)
@@ -1333,7 +2486,7 @@ class DMEpochSchedule(nn.Module):
         return self.forward_epoch(k, a_epoch)
 
     def apply_to_dm(self, k: int):
-        """Copy epoch ``k``'s active parameters onto ``self.dm`` under ``no_grad`` and rebuild ``IF``."""
+        """Copy epoch ``k``'s active spatial parameters onto ``self.dm`` under ``no_grad`` and rebuild ``IF``."""
         if not (0 <= k < self.num_epochs):
             raise IndexError(f"Epoch index {k} out of range for K={self.num_epochs}.")
         dm = self.dm
@@ -1346,15 +2499,7 @@ class DMEpochSchedule(nn.Module):
         return dm
 
     def prior_loss(self, weights=None):
-        """Random-walk smoothness penalty across adjacent epochs in native scaled space.
-
-        .. math::
-
-            \\mathcal{R}_{\\mathrm{rw}}
-            = \\sum_{\\text{name}} w_{\\text{name}}
-              \\sum_{k=1}^{K-1} \\|\\tilde{\\theta}_{k,\\text{name}}
-              - \\tilde{\\theta}_{k-1,\\text{name}}\\|^2.
-        """
+        """Random-walk smoothness penalty across adjacent epochs in native scaled space."""
         ref = next(iter(self.epoch_params.values()), None)
         if ref is None:
             return torch.zeros((), device=self.epoch_times.device, dtype=self.epoch_times.dtype)
@@ -1370,24 +2515,23 @@ class DMEpochSchedule(nn.Module):
         return loss
 
     def at_time(self, t, params=None):
-        """Evaluate :math:`C^1` Catmull-Rom parameter trajectories at continuous time(s) ``t``.
+        """Evaluate physical-time :math:`C^1` non-uniform cubic Hermite trajectories at time(s) ``t``.
+
+        Interpolation is performed directly in physical units so linear ramps
+        reproduce identically across arbitrary non-uniform ``epoch_times`` even
+        for bounded parameters with nonlinear raw transforms.
 
         Parameters
         ----------
         t : float or torch.Tensor
             Scalar or tensor of timestamps in the same units as ``epoch_times``.
-            Timestamps outside ``[epoch_times[0], epoch_times[-1]]`` are clamped
-            to the boundary epochs.
         params : sequence of str, optional
-            Subset of active parameter names to evaluate (defaults to all
-            ``active_params``).
+            Subset of active parameter names to evaluate (defaults to all ``active_params``).
 
         Returns
         -------
         dict[str, torch.Tensor]
-            Mapping from parameter name to interpolated physical-unit tensor
-            (``deg`` for angles, ``m`` for shifts and ``sign``, ``%`` for
-            radial/tangential scalings, ``(0, 1)`` for ``mechCoupling``/``beta``).
+            Mapping from parameter name to interpolated physical-unit tensor.
         """
         times = self.epoch_times
         t_tensor = (
@@ -1397,25 +2541,14 @@ class DMEpochSchedule(nn.Module):
         )
         is_scalar = t_tensor.ndim == 0
 
-        if self.num_epochs == 1:
-            pos = torch.zeros_like(t_tensor)
-        else:
-            t_clamped = t_tensor.clamp(min=times[0], max=times[-1])
-            flat = t_clamped.reshape(-1)
-            j = (torch.searchsorted(times, flat, right=True) - 1).clamp(0, self.num_epochs - 2)
-            t0 = times[j]
-            t1 = times[j + 1]
-            pos = (j.to(times.dtype) + (flat - t0) / (t1 - t0)).reshape(t_tensor.shape)
-
         names = self.active_params if params is None else tuple(params)
         result = {}
         for name in names:
             if name not in self.epoch_params:
                 raise KeyError(f"Parameter {name!r} is not active in this DMEpochSchedule.")
-            raw_interp = catmull_rom_interp(self.epoch_params[name], pos, dim=0)
-            phys = self._to_physical(name, raw_interp)
+            phys_knots = self._to_physical(name, self.epoch_params[name])  # (K, *param_shape)
+            phys = _nonuniform_cubic_hermite_interp(times, phys_knots, t_tensor)
             if name == "grid_shift":
-                # (..., 1, 2, 1, 1) -> (..., 2) in pixels, plus shiftX/shiftY in meters
                 gs_px = phys.squeeze(-1).squeeze(-1).squeeze(-2)
                 result["grid_shift"] = gs_px
                 scale_m = self.dm.D / self.dm.Nres
@@ -1429,12 +2562,198 @@ class DMEpochSchedule(nn.Module):
                 result[name] = phys
         return result
 
+    def _d_raw_d_phys(self, name: str, phys_val: torch.Tensor) -> torch.Tensor:
+        """Derivative ``d(raw) / d(phys)`` evaluated at physical value ``phys_val``."""
+        dm = self.dm
+        if name in ("rotationAngle", "anamorphosisAngle"):
+            return torch.full_like(phys_val, 1.0 / 180.0)
+        if name in ("radialScaling", "tangentialScaling"):
+            return torch.full_like(phys_val, 1.0 / 10.0)
+        if name in ("shiftX", "shiftY"):
+            return torch.full_like(phys_val, (dm.Nres / dm.D) / 5.0)
+        if name == "grid_shift":
+            return torch.full_like(phys_val, 1.0 / 5.0)
+        if name == "sign":
+            return torch.full_like(phys_val, 1.0 / 1e-6)
+        if name == "moffatParameter":
+            return 1.0 / phys_val
+        if name == "mechCoupling":
+            return 1.0 / (phys_val * (1.0 - phys_val))
+        raise ValueError(f"Parameter {name!r} is not a spatial DM parameter.")
+
+    def cache_epoch_tangents(self):
+        """Precompute epoch influence functions ``IF_k`` and physical parameter Jacobians ``d(IF_k)/d(theta_p)``.
+
+        Uses forward-mode AD (``torch.autograd.forward_ad``) once per epoch per
+        active spatial parameter so subsequent :meth:`build_if_tangent` and
+        :meth:`forward_at_time` queries never invoke ``MakeZonalModes()``.
+        """
+        dm = self.dm
+        spatial_names = [n for n in self.active_params if n not in self._DYNAMIC_PARAMS]
+        ifs_list = []
+        phys_dict: dict[str, list[torch.Tensor]] = {n: [] for n in spatial_names}
+        jacs_dict: dict[str, list[torch.Tensor]] = {n: [] for n in spatial_names}
+
+        for k in range(self.num_epochs):
+            with torch.no_grad():
+                if_k = self.build_epoch_if(k).detach()
+            ifs_list.append(if_k)
+
+            base_overrides = {key: val.detach() for key, val in self._epoch_dm_overrides(k).items()}
+            saved_params = {key: dm._parameters[key] for key in base_overrides}
+            saved_if = dm.IF
+            saved_per_act = dm._per_actuator_calibration
+
+            try:
+                for name in spatial_names:
+                    phys_k = self._to_physical(name, self.epoch_params[name][k].detach())
+                    phys_dict[name].append(phys_k)
+                    d_raw = self._d_raw_d_phys(name, phys_k)
+
+                    def _jvp_for_dm_key(dm_key: str, tangent_raw: torch.Tensor):
+                        with fwAD.dual_level():
+                            for ov_k, ov_v in base_overrides.items():
+                                dm._parameters[ov_k] = ov_v
+                            dm._parameters[dm_key] = fwAD.make_dual(base_overrides[dm_key], tangent_raw)
+                            dm._per_actuator_calibration = self.per_actuator
+                            dm.MakeZonalModes()
+                            _, j_if = fwAD.unpack_dual(dm.IF)
+                        return torch.zeros_like(if_k) if j_if is None else j_if.detach()
+
+                    if name in ("rotationAngle", "anamorphosisAngle", "radialScaling", "tangentialScaling"):
+                        jac = _jvp_for_dm_key(f"_{name}", d_raw.reshape_as(base_overrides[f"_{name}"]))
+                        jacs_dict[name].append(jac)  # (C, H, W)
+                    elif name == "shiftX":
+                        t_gs = torch.zeros_like(base_overrides["_grid_shift"])
+                        t_gs[:, 0, 0, 0] = d_raw.reshape(-1)
+                        jacs_dict[name].append(_jvp_for_dm_key("_grid_shift", t_gs))
+                    elif name == "shiftY":
+                        t_gs = torch.zeros_like(base_overrides["_grid_shift"])
+                        t_gs[:, 1, 0, 0] = d_raw.reshape(-1)
+                        jacs_dict[name].append(_jvp_for_dm_key("_grid_shift", t_gs))
+                    elif name == "grid_shift":
+                        t_x = torch.zeros_like(base_overrides["_grid_shift"])
+                        t_x[:, 0, 0, 0] = d_raw[:, 0, 0, 0]
+                        t_y = torch.zeros_like(base_overrides["_grid_shift"])
+                        t_y[:, 1, 0, 0] = d_raw[:, 1, 0, 0]
+                        jx = _jvp_for_dm_key("_grid_shift", t_x)
+                        jy = _jvp_for_dm_key("_grid_shift", t_y)
+                        jacs_dict[name].append(torch.stack((jx, jy), dim=0))  # (2, C, H, W)
+                    elif name in self._PER_ACT_PARAMS:
+                        t_pa = d_raw.expand(self.total_act) if d_raw.shape == (1,) else d_raw
+                        # Each actuator's IF[c] depends only on its own entry, so a single JVP gives all c!
+                        jacs_dict[name].append(_jvp_for_dm_key(f"_{name}", t_pa))
+                    else:  # pragma: no cover
+                        raise ValueError(name)
+            finally:
+                for key, orig in saved_params.items():
+                    dm._parameters[key] = orig
+                dm._per_actuator_calibration = saved_per_act
+                dm.IF = saved_if
+
+        self._tangent_cache = {
+            "ifs": torch.stack(ifs_list, dim=0),  # (K, C, H, W)
+            "phys": {n: torch.stack(v, dim=0) for n, v in phys_dict.items()},
+            "jacs": {n: torch.stack(v, dim=0) for n, v in jacs_dict.items()},
+        }
+        return self
+
+    def build_if_tangent(self, t):
+        """Evaluate smooth 1st-order tangent-interpolated ``IF(t)`` without calling ``MakeZonalModes()``.
+
+        Uses a :math:`C^1` Hermite-blended two-endpoint Taylor expansion across
+        each epoch interval :math:`[t_j, t_{j+1}]`:
+
+        .. math::
+
+            \\text{IF}_{\\text{tan}}(t) = (1 - w(s))\\,T_j(t) + w(s)\\,T_{j+1}(t),
+            \\qquad w(s) = 3s^2 - 2s^3,
+
+        where :math:`T_k(t) = \\text{IF}_k + \\sum_p (\\theta_p(t) - \\theta_{k,p}) J_{k,p}`.
+        """
+        if self._tangent_cache is None:
+            self.cache_epoch_tangents()
+        cache = self._tangent_cache
+        ifs = cache["ifs"]       # (K, C, H, W)
+        phys_k = cache["phys"]   # name -> (K, *p_shape)
+        jacs = cache["jacs"]     # name -> (K, [2,] C, H, W)
+
+        times = self.epoch_times
+        t_tensor = (
+            t.to(device=times.device, dtype=times.dtype)
+            if torch.is_tensor(t)
+            else torch.as_tensor(t, device=times.device, dtype=times.dtype)
+        )
+        is_scalar = t_tensor.ndim == 0
+        flat_t = t_tensor.reshape(-1)  # (N,)
+        N = flat_t.shape[0]
+        K = self.num_epochs
+
+        spatial_names = list(phys_k.keys())
+        theta_t = self.at_time(flat_t, params=spatial_names) if spatial_names else {}
+
+        def _taylor_at(epoch_idx: torch.Tensor) -> torch.Tensor:
+            # epoch_idx: (N,) -> returns (N, C, H, W)
+            out = ifs[epoch_idx]
+            for name in spatial_names:
+                if name == "grid_shift":
+                    # theta_t["grid_shift"]: (N, 2); phys_k["grid_shift"]: (K, 1, 2, 1, 1)
+                    pk = phys_k[name][epoch_idx].squeeze(-1).squeeze(-1).squeeze(-2)  # (N, 2)
+                    dt_val = theta_t[name] - pk  # (N, 2)
+                    jk = jacs[name][epoch_idx]   # (N, 2, C, H, W)
+                    out = out + dt_val[:, 0].view(N, 1, 1, 1) * jk[:, 0] + dt_val[:, 1].view(N, 1, 1, 1) * jk[:, 1]
+                elif name in self._PER_ACT_PARAMS and self.per_actuator:
+                    # theta_t[name]: (N, C), phys_k[name]: (K, C), jacs[name]: (K, C, H, W)
+                    dt_val = theta_t[name] - phys_k[name][epoch_idx]  # (N, C)
+                    out = out + dt_val.view(N, self.total_act, 1, 1) * jacs[name][epoch_idx]
+                else:
+                    # scalar per epoch: theta_t[name]: (N,), phys_k[name]: (K, 1)
+                    pk = phys_k[name][epoch_idx].reshape(N)
+                    dt_val = theta_t[name].reshape(N) - pk
+                    out = out + dt_val.view(N, 1, 1, 1) * jacs[name][epoch_idx]
+            return out
+
+        if K == 1:
+            idx0 = torch.zeros((N,), device=times.device, dtype=torch.long)
+            if_flat = _taylor_at(idx0)
+        else:
+            t_clamped = flat_t.clamp(min=times[0], max=times[-1])
+            j = (torch.searchsorted(times, t_clamped, right=True) - 1).clamp(0, K - 2)
+            s = (t_clamped - times[j]) / (times[j + 1] - times[j])
+            w = (3.0 * s * s - 2.0 * s * s * s).view(N, 1, 1, 1)
+            t_left = _taylor_at(j)
+            t_right = _taylor_at(j + 1)
+            if_flat = (1.0 - w) * t_left + w * t_right
+
+        if is_scalar:
+            return if_flat.squeeze(0)  # (C, H, W)
+        return if_flat.reshape(*t_tensor.shape, *ifs.shape[1:])
+
+    def forward_at_time(self, t, a: torch.Tensor) -> torch.Tensor:
+        """Map actuator commands ``a`` to OPD in meters at timestamp(s) ``t`` using tangent IF interpolation.
+
+        Supports:
+        - scalar ``t`` with ``a`` of shape ``(*B, totalAct)`` -> ``(*B, Nres, Nres)``,
+        - 1-D ``t`` of shape ``(B,)`` with ``a`` of shape ``(B, totalAct)`` -> ``(B, Nres, Nres)``,
+        - 1-D ``t`` of shape ``(T,)`` with ``a`` of shape ``(B, T, totalAct)`` -> ``(B, T, Nres, Nres)``.
+        """
+        if_t = self.build_if_tangent(t)
+        if if_t.ndim == 3:
+            return torch.einsum("...c,cwh->...wh", a, if_t)
+        if if_t.ndim == 4 and a.ndim == 2 and a.shape[0] == if_t.shape[0]:
+            return torch.einsum("bc,bcwh->bwh", a, if_t)
+        if if_t.ndim == 4 and a.ndim == 3 and a.shape[1] == if_t.shape[0]:
+            return torch.einsum("btc,tcwh->btwh", a, if_t)
+        raise ValueError(
+            f"Incompatible shapes for forward_at_time: IF(t)={tuple(if_t.shape)}, a={tuple(a.shape)}"
+        )
+
 
 __all__ = [
     "catmull_rom_weights",
     "catmull_rom_interp",
-    "DifferentiableDelayLine",
-    "MeanRevertingDelay",
-    "DMSettlingFilter",
+    "ZOHExposureOutput",
+    "MarkovZOHActuatorEngine",
+    "DropStaleRTCDelay",
     "DMEpochSchedule",
 ]

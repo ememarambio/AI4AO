@@ -35,7 +35,7 @@ from tqdm import tqdm
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from .FocalPlaneWFS import FocalPlaneWFS
-from .Temporal import DifferentiableDelayLine, MeanRevertingDelay
+from .Temporal import DropStaleRTCDelay, MarkovZOHActuatorEngine
 from .paths import ensure_parent
 from .Utils import DelayLine, fused_optimizer_supported, seed_everything
 
