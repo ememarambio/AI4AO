@@ -1,35 +1,39 @@
-"""Dynamic digital-twin calibration under fractional/stochastic delays and DM drift.
+"""Dynamic digital-twin calibration under continuous-time ZOH dynamics,
+CACAO preemption delays, rolling-shutter readout, and DM drift.
 
 Provides two complementary calibration engines inside
 :class:`DynamicTwinCalibrator`:
 
-- **Path A** (:meth:`DynamicTwinCalibrator.fit_stream_variational`): chunked
-  variational ELBO smoothing on unsettled, turbulence-free command/frame
-  streams, jointly recovering per-frame fractional delays, stationary AR(1)
-  delay law ``(mu_tau, alpha, sigma_tau)``, actuator settling ``beta``, and
-  epoch-scheduled DM parameters without posterior variance collapse.
-- **Path B** (:class:`ProbeLagAccumulator`,
+- **Path A** (:meth:`DynamicTwinCalibrator.fit_stream_variational`):
+  split-graph adjoint chunked variational ELBO smoothing on unsettled,
+  turbulence-free command/frame streams using :class:`MarkovZOHActuatorEngine`
+  and :class:`DropStaleRTCDelay` tridiagonal Markov Gaussian posteriors
+  ``(m, s, r)`` under calibrated Poisson + read-out noise variance.
+- **Path B** (:class:`ProbeLagAccumulator`, :func:`cancel_probe_pol`,
+  :func:`expected_lag_kernel`,
   :meth:`DynamicTwinCalibrator.fit_lag_demodulated`,
   :meth:`DynamicTwinCalibrator.step_online`): constant-memory streaming
-  lag-resolved probe cross-correlation under closed-loop atmospheric turbulence,
-  9-node Gauss-Hermite expected lag kernel fitting (:func:`expected_lag_kernel`),
-  and online linear reconstructor refresh
-  (:meth:`DynamicTwinCalibrator.rebuild_reconstruction_matrix`).
+  lag-resolved probe cross-correlation ``H(ell)`` and modal command-probe
+  covariance ``G_z(d)`` under closed-loop atmospheric turbulence, SVD-reduced
+  instrumental-variables (IV) forward matching with row-resolved rolling-shutter
+  expected lag kernels, active RTC POL probe cancellation, and online
+  reconstructor refresh (:meth:`DynamicTwinCalibrator.rebuild_reconstruction_matrix`).
 """
 
 from dataclasses import dataclass
 import math
+from typing import Sequence
 
 import torch  # type: ignore[import]
 import torch.nn as nn  # type: ignore[import]
 import torch.nn.functional as F  # type: ignore[import]
 
+from .PSD import _s1_primitive, _s2_primitive
 from .Temporal import (
     DMEpochSchedule,
     DropStaleRTCDelay,
     MarkovZOHActuatorEngine,
     _inv_softplus,
-    catmull_rom_weights,
 )
 
 # Exact 9-node Gauss-Hermite quadrature nodes xi_q and normalized weights W_q / sqrt(pi)
@@ -61,12 +65,37 @@ _GH9_WEIGHTS = (
 def _gh9_nodes_weights(device, dtype):
     nodes = torch.tensor(_GH9_NODES, device=device, dtype=dtype)
     weights = torch.tensor(_GH9_WEIGHTS, device=device, dtype=dtype)
+    weights = weights / weights.sum()
     return nodes, weights
 
 
-def delay_moments_from_latent(mu_z, sigma_z, tau_max: float):
-    """Expected delay ``(mu_tau, sigma_tau)`` in frames for ``tau = tau_max * sigmoid(z)``,
-    ``z ~ N(mu_z, sigma_z**2)``, via 9-node Gauss-Hermite quadrature.
+def _infer_working_dtype_device(*items):
+    """Infer floating-point dtype and device from tensor arguments without forcing float64."""
+    dtype = None
+    device = None
+    for item in items:
+        if torch.is_tensor(item) and item.is_floating_point():
+            if device is None:
+                device = item.device
+            if dtype is None or (item.dtype == torch.float64 and dtype != torch.float64):
+                dtype = item.dtype
+    if dtype is None:
+        dtype = torch.get_default_dtype()
+    if device is None:
+        device = torch.device("cpu")
+    return device, dtype
+
+
+def _to_scalar_tensor(val, *, device, dtype) -> torch.Tensor:
+    if torch.is_tensor(val):
+        return val.to(device=device, dtype=dtype).reshape(())
+    return torch.tensor(float(val), device=device, dtype=dtype)
+
+
+def delay_moments_from_latent(mu_z, sigma_z, tau_max: float, *, tau_min: float = 0.0):
+    """Expected delay ``(mu_tau, sigma_tau)`` in frames for
+    ``tau = tau_min + (tau_max - tau_min) * sigmoid(z)``, ``z ~ N(mu_z, sigma_z**2)``,
+    via 9-node Gauss-Hermite quadrature.
 
     Parameters
     ----------
@@ -75,7 +104,9 @@ def delay_moments_from_latent(mu_z, sigma_z, tau_max: float):
     sigma_z : float or torch.Tensor
         Latent Gaussian standard deviation (``>= 0``).
     tau_max : float
-        Upper delay bound in frames.
+        Upper delay bound in frames (must be ``> tau_min``).
+    tau_min : float, optional
+        Hard dead-time lower bound in frames (default ``0.0``).
 
     Returns
     -------
@@ -83,15 +114,15 @@ def delay_moments_from_latent(mu_z, sigma_z, tau_max: float):
         ``(mu_tau, sigma_tau)`` in frames, differentiable with respect to
         ``(mu_z, sigma_z)``.
     """
-    mu_t = mu_z if torch.is_tensor(mu_z) else torch.as_tensor(mu_z, dtype=torch.get_default_dtype())
-    sig_t = (
-        sigma_z.to(device=mu_t.device, dtype=mu_t.dtype)
-        if torch.is_tensor(sigma_z)
-        else torch.as_tensor(sigma_z, device=mu_t.device, dtype=mu_t.dtype)
-    )
-    nodes, weights = _gh9_nodes_weights(mu_t.device, mu_t.dtype)
+    if tau_min < 0.0 or tau_max <= tau_min:
+        raise ValueError(f"Expected 0 <= tau_min < tau_max, got tau_min={tau_min}, tau_max={tau_max}")
+    device, dtype = _infer_working_dtype_device(mu_z, sigma_z)
+    mu_t = _to_scalar_tensor(mu_z, device=device, dtype=dtype)
+    sig_t = _to_scalar_tensor(sigma_z, device=device, dtype=dtype)
+
+    nodes, weights = _gh9_nodes_weights(device, dtype)
     z_q = mu_t + math.sqrt(2.0) * sig_t * nodes
-    tau_q = float(tau_max) * torch.sigmoid(z_q)
+    tau_q = float(tau_min) + (float(tau_max) - float(tau_min)) * torch.sigmoid(z_q)
     mean_tau = (weights * tau_q).sum()
     var_tau = (weights * (tau_q - mean_tau).pow(2)).sum()
     std_tau = torch.sqrt(var_tau.clamp_min(1e-18))
@@ -101,57 +132,78 @@ def delay_moments_from_latent(mu_z, sigma_z, tau_max: float):
 def expected_lag_kernel(
     mu_z,
     sigma_z,
-    beta,
-    tau_max: float,
-    L_max: int,
+    tau_rise=0.0,
     *,
+    tau_min: float = 0.0,
+    tau_max: float = 4.0,
+    L_max: int = 4,
+    d_exp: float = 1.0,
     loop_step_offset: int = 0,
-):
-    """Deterministic 9-node Gauss-Hermite expected temporal lag kernel.
+    row_lags: torch.Tensor | None = None,
+    omega_0=None,
+    zeta=None,
+    creep_alphas=None,
+    creep_taus=None,
+) -> torch.Tensor:
+    """Deterministic 9-node Gauss-Hermite expected continuous-time ZOH lag kernel.
 
-    Convolves the 4-tap Catmull-Rom delay weights :math:`w(\\tau(z))` with the
-    causal 1st-order DM settling impulse response
-    :math:`\\psi_\\beta(r) = \\beta (1 - \\beta)^r` (:math:`r = 0, \\dots, L_{\\max}`)
-    and integrates over :math:`z \\sim \\mathcal{N}(\\mu_z, \\sigma_z^2)` using
-    9-node Gauss-Hermite quadrature:
+    Evaluates the exact analytical exposure-averaged impulse response of
+    :class:`MarkovZOHActuatorEngine` to a unit ZOH command pulse held on
+    :math:`[\\tau(z),\\, \\tau(z) + 1)` over detector exposure window
+    :math:`[t_{\\text{hi}}(\\ell, y) - d_{\\text{exp}},\\, t_{\\text{hi}}(\\ell, y)]`,
+    with :math:`t_{\\text{hi}}(\\ell, y) = \\ell + 1 - \\text{loop\\_step\\_offset} - \\Delta\\tau_{\\text{row}}(y)`,
+    and integrates over :math:`z \\sim \\mathcal{N}(\\mu_z, \\sigma_{z,\\text{marginal}}^2)`
+    using 9-node Gauss-Hermite quadrature with
+    :math:`\\tau(z) = \\tau_{\\min} + (\\tau_{\\max} - \\tau_{\\min})\\operatorname{sigmoid}(z)`.
 
-    .. math::
-
-        \\bar{h}(\\ell) = \\sum_{q=1}^9 \\omega_q \\sum_{r=0}^{\\ell}
-        \\psi_\\beta(r)\\, w_{\\text{tap}}(\\ell - r;\\, \\tau(\\mu_z + \\sqrt{2}\\sigma_z \\xi_q)).
-
-    When ``loop_step_offset > 0`` (e.g. ``1`` for standard AO closed loops where
-    a command computed after frame ``t`` first acts on frame ``t + 1``), the
-    kernel is shifted right by ``loop_step_offset`` zero-padded frames and
-    truncated to length ``L_max + 1``.
+    Supports instantaneous (``tau_rise = 0``), 1st-order (``tau_rise > 0``),
+    2nd-order membrane resonance (``omega_0``, ``zeta``), and additive Prony
+    viscoelastic creep (``creep_alphas``, ``creep_taus``), as well as global or
+    row-resolved sCMOS rolling-shutter readout skews ``row_lags``.
 
     Parameters
     ----------
     mu_z : float or torch.Tensor
         Latent delay mean.
     sigma_z : float or torch.Tensor
-        Latent delay marginal standard deviation (``>= 0``).
-    beta : float or torch.Tensor or None
-        1st-order settling rate in ``(0, 1]``. ``None`` uses the instantaneous
-        limit ``beta = 1.0``.
-    tau_max : float
-        Upper delay bound in frames (``> 0``).
-    L_max : int
+        Marginal latent delay standard deviation (``>= 0``).
+    tau_rise : float or torch.Tensor, optional
+        1st-order actuator rise time in frames (``>= 0``, default ``0.0``).
+        Ignored when ``omega_0`` and ``zeta`` are both supplied.
+    tau_min : float, optional
+        Hard dead-time lower bound in frames (default ``0.0``).
+    tau_max : float, optional
+        Upper delay bound in frames (default ``4.0``).
+    L_max : int, optional
         Maximum lag index (output has length ``L_max + 1`` for lags ``0..L_max``).
+    d_exp : float, optional
+        Exposure integration fraction in ``(0, 1]`` frames (default ``1.0``).
     loop_step_offset : int, optional
-        Integer frame offset between command issuance and first observable
-        detector frame (default ``0``).
+        Integer frame offset between command dispatch and first observable
+        detector frame (default ``0``; use ``1`` when WFS readout precedes
+        command dispatch inside the loop tick).
+    row_lags : torch.Tensor, optional
+        Optional 1-D detector-row backward rolling-shutter lag offsets
+        :math:`\\Delta\\tau_{\\text{row}}(y) \\ge 0` of shape ``(H_det,)`` in frames
+        (as returned by :meth:`AI4AO.TorchPropagator.WFS.row_skew_lags`).
+        When provided, output has shape ``(L_max + 1, H_det, 1)``; when ``None``,
+        output has shape ``(L_max + 1,)``.
+    omega_0, zeta : float or torch.Tensor, optional
+        Optional 2nd-order resonance frequency (rad/frame) and damping ratio.
+    creep_alphas, creep_taus : sequence or torch.Tensor, optional
+        Optional Prony creep amplitudes and time constants (frames).
 
     Returns
     -------
     torch.Tensor
-        Expected impulse-response weights of shape ``(L_max + 1,)``.
+        Expected impulse-response kernel of shape ``(L_max + 1,)`` (global
+        shutter) or ``(L_max + 1, H_det, 1)`` (row-resolved rolling shutter).
 
     Examples
     --------
     >>> import torch
     >>> from AI4AO.DynamicTwinCalibrator import expected_lag_kernel
-    >>> h = expected_lag_kernel(0.0, 1e-4, 1.0, tau_max=4.0, L_max=4)
+    >>> h = expected_lag_kernel(0.0, 0.0, 0.0, tau_min=0.0, tau_max=4.0, L_max=4)
     >>> [round(v, 4) + 0.0 for v in h.tolist()]
     [0.0, 0.0, 1.0, 0.0, 0.0]
     """
@@ -159,344 +211,566 @@ def expected_lag_kernel(
         raise ValueError(f"L_max must be >= 0, got {L_max}")
     if loop_step_offset < 0:
         raise ValueError(f"loop_step_offset must be >= 0, got {loop_step_offset}")
-    if tau_max <= 0:
-        raise ValueError(f"tau_max must be > 0, got {tau_max}")
+    if tau_min < 0.0 or tau_max <= tau_min:
+        raise ValueError(f"Expected 0 <= tau_min < tau_max, got tau_min={tau_min}, tau_max={tau_max}")
+    if not (0.0 < float(d_exp) <= 1.0):
+        raise ValueError(f"d_exp must lie in (0, 1], got {d_exp}")
+    if (omega_0 is None) != (zeta is None):
+        raise ValueError("omega_0 and zeta must either both be provided or both be None.")
+    if (creep_alphas is None) != (creep_taus is None):
+        raise ValueError("creep_alphas and creep_taus must either both be provided or both be None.")
 
-    mu_t = mu_z if torch.is_tensor(mu_z) else torch.as_tensor(mu_z, dtype=torch.get_default_dtype())
-    device, dtype = mu_t.device, mu_t.dtype
-    sig_t = (
-        sigma_z.to(device=device, dtype=dtype)
-        if torch.is_tensor(sigma_z)
-        else torch.as_tensor(sigma_z, device=device, dtype=dtype)
+    device, dtype = _infer_working_dtype_device(
+        mu_z, sigma_z, tau_rise, row_lags, omega_0, zeta, creep_alphas, creep_taus
     )
+    mu_t = _to_scalar_tensor(mu_z, device=device, dtype=dtype)
+    sig_t = _to_scalar_tensor(sigma_z, device=device, dtype=dtype)
+    d_exp_f = float(d_exp)
 
-    L_bins = int(L_max) + 1
     nodes, omega = _gh9_nodes_weights(device, dtype)
     z_q = mu_t + math.sqrt(2.0) * sig_t * nodes  # (9,)
-    tau_q = float(tau_max) * torch.sigmoid(z_q)  # (9,)
+    tau_q = float(tau_min) + (float(tau_max) - float(tau_min)) * torch.sigmoid(z_q)  # (9,)
 
-    # Buffer size large enough to hold all 4 Catmull-Rom taps for any tau < tau_max
-    D_buf = max(L_bins, int(math.ceil(float(tau_max))) + 2)
-    k = torch.floor(tau_q.detach()).long().clamp(0, D_buf - 2)
-    u = tau_q - k.to(dtype)
-    w4 = catmull_rom_weights(u)  # (9, 4)
+    lags = torch.arange(int(L_max) + 1, device=device, dtype=dtype)
+    base_hi = lags + (1.0 - float(loop_step_offset))
 
-    idx = torch.stack(
-        (
-            (k - 1).clamp(min=0),
-            k,
-            (k + 1).clamp(max=D_buf - 1),
-            (k + 2).clamp(max=D_buf - 1),
-        ),
-        dim=-1,
-    )  # (9, 4)
-
-    W_q = torch.zeros((nodes.shape[0], D_buf), device=device, dtype=dtype).scatter_add(
-        dim=1, index=idx, src=w4
-    )
-    w_avg = (omega.unsqueeze(-1) * W_q[:, :L_bins]).sum(dim=0)  # (L_bins,)
-
-    # Causal settling impulse response psi(r) = beta * (1 - beta)^r
-    if beta is None:
-        h_conv = w_avg
+    if row_lags is None:
+        t_hi = base_hi.unsqueeze(-1)  # (L+1, 1)
+        tau_b = tau_q.unsqueeze(0)  # (1, 9)
     else:
-        b = (
-            beta.to(device=device, dtype=dtype).reshape(())
-            if torch.is_tensor(beta)
-            else torch.as_tensor(beta, device=device, dtype=dtype).reshape(())
+        rl = (
+            row_lags.to(device=device, dtype=dtype).reshape(-1)
+            if torch.is_tensor(row_lags)
+            else torch.tensor(row_lags, device=device, dtype=dtype).reshape(-1)
         )
-        one_minus_b = 1.0 - b
-        powers = [torch.ones((), device=device, dtype=dtype)]
-        for _ in range(1, L_bins):
-            powers.append(powers[-1] * one_minus_b)
-        psi = b * torch.stack(powers, dim=0)  # (L_bins,)
+        t_hi = base_hi[:, None, None] - rl[None, :, None]  # (L+1, H_det, 1)
+        tau_b = tau_q[None, None, :]  # (1, 1, 9)
 
-        # Exact causal discrete convolution h_conv[ell] = sum_{r=0}^ell psi[r] * w_avg[ell - r]
-        conv_terms = []
-        for ell in range(L_bins):
-            w_rev = torch.flip(w_avg[: ell + 1], dims=(0,))
-            conv_terms.append((psi[: ell + 1] * w_rev).sum())
-        h_conv = torch.stack(conv_terms, dim=0)
+    t_lo = t_hi - d_exp_f
 
-    if loop_step_offset == 0:
-        return h_conv
-    if loop_step_offset >= L_bins:
-        return torch.zeros(L_bins, device=device, dtype=dtype)
-    pad = torch.zeros(loop_step_offset, device=device, dtype=dtype)
-    return torch.cat((pad, h_conv[: L_bins - loop_step_offset]), dim=0)
+    # 4 corners of ZOH pulse [tau, tau + 1) integrated over [t_lo, t_hi]
+    a_hi = t_hi - tau_b
+    a_lo = t_lo - tau_b
+    b_hi = a_hi - 1.0
+    b_lo = a_lo - 1.0
+
+    def _boxcar_1st(tau_m_t: torch.Tensor) -> torch.Tensor:
+        return (
+            _s1_primitive(a_hi, tau_m_t)
+            - _s1_primitive(a_lo, tau_m_t)
+            - _s1_primitive(b_hi, tau_m_t)
+            + _s1_primitive(b_lo, tau_m_t)
+        ) / d_exp_f
+
+    if omega_0 is None:
+        tr_t = _to_scalar_tensor(0.0 if tau_rise is None else tau_rise, device=device, dtype=dtype)
+        k_q = _boxcar_1st(tr_t)
+    else:
+        w0_t = _to_scalar_tensor(omega_0, device=device, dtype=dtype)
+        ze_t = _to_scalar_tensor(zeta, device=device, dtype=dtype)
+        sig_2 = ze_t * w0_t
+        q_2 = (w0_t * w0_t) * (1.0 - ze_t * ze_t)
+        k_q = (
+            _s2_primitive(a_hi, w0_t, ze_t, sig_2, q_2)
+            - _s2_primitive(a_lo, w0_t, ze_t, sig_2, q_2)
+            - _s2_primitive(b_hi, w0_t, ze_t, sig_2, q_2)
+            + _s2_primitive(b_lo, w0_t, ze_t, sig_2, q_2)
+        ) / d_exp_f
+
+    if creep_alphas is not None:
+        ca = (
+            creep_alphas.to(device=device, dtype=dtype).reshape(-1)
+            if torch.is_tensor(creep_alphas)
+            else torch.tensor(creep_alphas, device=device, dtype=dtype).reshape(-1)
+        )
+        ct = (
+            creep_taus.to(device=device, dtype=dtype).reshape(-1)
+            if torch.is_tensor(creep_taus)
+            else torch.tensor(creep_taus, device=device, dtype=dtype).reshape(-1)
+        )
+        if ca.shape != ct.shape:
+            raise ValueError(f"creep_alphas {tuple(ca.shape)} and creep_taus {tuple(ct.shape)} must match.")
+        for p_idx in range(ca.shape[0]):
+            k_q = k_q + ca[p_idx] * _boxcar_1st(ct[p_idx])
+
+    k_avg = (k_q * omega).sum(dim=-1)
+    if row_lags is not None:
+        return k_avg.unsqueeze(-1)  # (L_max + 1, H_det, 1)
+    return k_avg  # (L_max + 1,)
+
+
+def cancel_probe_pol(
+    frames_or_signals: torch.Tensor,
+    a_probe_eff: torch.Tensor,
+    D_probe: torch.Tensor,
+    *,
+    command_sign: float = -1.0,
+) -> torch.Tensor:
+    """Subtract the twin-predicted probe WFS signature before closed-loop reconstruction.
+
+    Removes the known calibration probe's linear optical response from WFS
+    detector frames or preprocessed signals prior to closed-loop control so
+    the AO integrator does not fight the dither probe, preserving on-sky
+    Strehl and suppressing probe-induced closed-loop rebound.
+
+    Parameters
+    ----------
+    frames_or_signals : torch.Tensor
+        Measured WFS detector frames of shape ``(..., H_det, W_det)`` or
+        preprocessed WFS signals of shape ``(..., N_signals)``.
+    a_probe_eff : torch.Tensor
+        Effective delayed/settled probe amplitudes of shape ``(..., n_probes)``
+        (global shutter) or ``(..., H_det, n_probes)`` (row-resolved rolling
+        shutter with 2-D frames).
+    D_probe : torch.Tensor
+        Twin probe interaction matrix of shape ``(n_probes, H_det, W_det)`` for
+        2-D frames or ``(n_probes, N_signals)`` for flattened 1-D signals.
+    command_sign : float, optional
+        Sign with which DM OPD enters the WFS residual (``-1.0`` for standard
+        negative feedback ``residual = opd_atmos - opd_dm``, ``+1.0`` for
+        ``opd_atmos + opd_dm``; default ``-1.0``).
+
+    Returns
+    -------
+    torch.Tensor
+        Probe-cancelled frames or signals matching ``frames_or_signals.shape``.
+    """
+    if not torch.is_tensor(frames_or_signals):
+        raise TypeError("frames_or_signals must be a torch.Tensor.")
+    dtype = frames_or_signals.dtype
+    device = frames_or_signals.device
+    a_t = a_probe_eff.to(device=device, dtype=dtype)
+    D_t = D_probe.to(device=device, dtype=dtype)
+
+    if D_t.ndim == 3:
+        # 2-D detector frames: D_t is (n_probes, H_det, W_det)
+        n_p, H_det, W_det = D_t.shape
+        if frames_or_signals.ndim < 2 or frames_or_signals.shape[-2:] != (H_det, W_det):
+            raise ValueError(
+                f"frames_or_signals trailing shape {tuple(frames_or_signals.shape[-2:])} "
+                f"does not match D_probe spatial shape {(H_det, W_det)}."
+            )
+        if a_t.ndim == frames_or_signals.ndim - 1 and a_t.shape[-1] == n_p:
+            # Global shutter: a_t (..., n_p)
+            probe_sig = torch.einsum("...p,phw->...hw", a_t, D_t)
+        elif a_t.ndim == frames_or_signals.ndim and a_t.shape[-2:] == (H_det, n_p):
+            # Row-resolved rolling shutter: a_t (..., H_det, n_p)
+            probe_sig = torch.einsum("...hp,phw->...hw", a_t, D_t)
+        else:
+            raise ValueError(
+                f"a_probe_eff shape {tuple(a_t.shape)} incompatible with frames "
+                f"{tuple(frames_or_signals.shape)} and D_probe {tuple(D_t.shape)}."
+            )
+    elif D_t.ndim == 2:
+        # Flattened WFS signals: D_t is (n_probes, N_signals)
+        n_p, n_sig = D_t.shape
+        if frames_or_signals.shape[-1] != n_sig or a_t.shape[-1] != n_p:
+            raise ValueError(
+                f"Expected signals (..., {n_sig}) and a_probe_eff (..., {n_p}) "
+                f"for D_probe {tuple(D_t.shape)}, got {tuple(frames_or_signals.shape)} "
+                f"and {tuple(a_t.shape)}."
+            )
+        probe_sig = torch.einsum("...p,ps->...s", a_t, D_t)
+    else:
+        raise ValueError(f"D_probe must be 2-D or 3-D, got {D_t.ndim}-D.")
+
+    return frames_or_signals - float(command_sign) * probe_sig
 
 
 class ProbeLagAccumulator:
-    """Constant-memory streaming lag-resolved probe cross-correlation accumulator.
+    """Constant-memory streaming lag cross-correlation and modal command-probe
+    covariance estimator for closed-loop probe demodulation (Path B).
 
-    Accumulates empirical lagged WFS responses to zero-mean white dither probes
-    :math:`p_t` in :math:`O(L_{\\max} \\cdot N_p \\cdot N_{\\text{det}}^2)`
-    memory without storing past detector frames:
+    Maintains a length-``(L_max + 1)`` FIFO ring buffer of past white probes
+    :math:`p_{t-\\ell}` and running sufficient statistics (with optional
+    exponential forgetting ``forget in (0, 1]``) to estimate:
 
-    .. math::
+    1. Detector-space lag cross-correlation tensor
+       :math:`H(\\ell) \\in \\mathbb{R}^{N_p \\times H_{\\text{det}} \\times W_{\\text{det}}}`:
 
-        H(\\ell) = \\text{command\\_sign} \\cdot \\frac{1}{W_\\ell}
-        \\sum_t w_t (I_t - \\bar{I}_\\ell)\\, p_{t - \\ell}^\\top \\Sigma_p^{-1},
-        \\qquad \\ell = 0, \\dots, L_{\\max},
+       .. math::
 
-    returning a tensor of shape ``(L_max + 1, nProbes, Ndet, Ndet)``. The
-    default ``command_sign = -1.0`` matches closed-loop AO residual subtraction
-    (``residual_opd = opd_atmos - opd_dm``) so positive probes yield positive
-    ``H(ell)`` aligned with ``wfs.BuildInteractionMatrix(dm(P.T))``.
+           H(\\ell) = \\frac{\\text{sign}}{W_\\ell}
+           \\sum_t w_t\\,(I_t - \\bar{I}_\\ell)\\,p_{t-\\ell}^\\top \\Sigma_p^{-1},
+
+    2. Optional full-modal closed-loop command-probe covariance tensor
+       :math:`G_z(d) \\in \\mathbb{R}^{N_{\\text{modes}} \\times N_p}` (when
+       ``modal_commands`` are passed to :meth:`update`):
+
+       .. math::
+
+           G_z(d) = \\frac{1}{W_{z,d}}
+           \\sum_t w_t\\,(z_{\\text{ctrl}, t} - \\bar{z}_d)\\,p_{t-d}^\\top \\Sigma_p^{-1}.
 
     Parameters
     ----------
     L_max : int
-        Maximum lag index in frames (accumulates lags ``0..L_max``).
+        Maximum lag index (accumulates lags ``0, 1, ..., L_max``).
     n_probes : int
-        Number of probe modes ``N_p``.
+        Number of orthogonal/independent probe channels ``N_p``.
     frame_shape : tuple[int, int]
-        Detector frame shape ``(Ndet, Ndet)``.
+        Detector frame dimensions ``(H_det, W_det)``.
+    n_modes : int, optional
+        Number of controlled modal channels for ``G_z(d)`` accumulation. If
+        omitted, inferred automatically on the first :meth:`update` call that
+        supplies ``modal_commands``.
     probe_std : float or torch.Tensor, optional
-        Probe standard deviation(s) (scalar or ``(n_probes,)``, default ``1.0``).
-    forgetting : float, optional
-        Exponential forgetting factor ``gamma`` in ``(0, 1]`` (``1.0`` for
-        exact unweighted average over all updates, default ``1.0``).
+        Known probe standard deviation (scalar or length ``n_probes``). Used
+        for exact :math:`\\Sigma_p^{-1}` normalization; if both ``probe_std``
+        and ``probe_cov_inv`` are ``None``, empirical probe covariance is used.
+    probe_cov_inv : torch.Tensor, optional
+        Known inverse probe covariance matrix ``(n_probes, n_probes)``.
     command_sign : float, optional
-        Sign relating probe addition to WFS residual OPD (``-1.0`` for closed
-        loop ``atmos - dm``, ``+1.0`` for open-loop ``+dm``, default ``-1.0``).
-    device : str or torch.device, optional
-        Tensor device (defaults to ``"cpu"``).
+        Sign with which DM OPD enters WFS residual (``-1.0`` for standard
+        negative feedback ``residual = opd_atmos - opd_dm``, ``+1.0`` for
+        ``opd_atmos + opd_dm``; default ``-1.0``).
+    forget : float, optional
+        Exponential forgetting factor in ``(0, 1]`` applied per :meth:`update`
+        call (``1.0`` = exact unweighted average, default ``1.0``).
+    device : torch.device or str, optional
+        Accumulator tensor device.
     dtype : torch.dtype, optional
-        Accumulation dtype (defaults to ``torch.get_default_dtype()``).
-
-    Examples
-    --------
-    >>> import torch
-    >>> from AI4AO.DynamicTwinCalibrator import ProbeLagAccumulator
-    >>> acc = ProbeLagAccumulator(L_max=3, n_probes=2, frame_shape=(4, 4), command_sign=1.0)
-    >>> acc.update(torch.zeros(1, 4, 4), torch.ones(1, 2))
-    >>> acc.estimate().shape
-    torch.Size([4, 2, 4, 4])
+        Accumulator tensor dtype (default ``torch.float32``).
     """
 
     def __init__(
         self,
         L_max: int,
         n_probes: int,
-        frame_shape,
+        frame_shape: tuple[int, int],
         *,
-        probe_std=1.0,
-        forgetting: float = 1.0,
+        n_modes: int | None = None,
+        probe_std=None,
+        probe_cov_inv=None,
         command_sign: float = -1.0,
+        forget: float = 1.0,
         device=None,
-        dtype=None,
+        dtype=torch.float32,
     ):
         if L_max < 0:
             raise ValueError(f"L_max must be >= 0, got {L_max}")
         if n_probes < 1:
             raise ValueError(f"n_probes must be >= 1, got {n_probes}")
-        if not (0.0 < forgetting <= 1.0):
-            raise ValueError(f"forgetting must lie in (0, 1], got {forgetting}")
+        if n_modes is not None and n_modes < 1:
+            raise ValueError(f"n_modes must be >= 1, got {n_modes}")
+        if not (0.0 < forget <= 1.0):
+            raise ValueError(f"forget must lie in (0, 1], got {forget}")
+        if len(frame_shape) != 2:
+            raise ValueError(f"frame_shape must be (H, W), got {frame_shape}")
 
         self.L_max = int(L_max)
         self.n_probes = int(n_probes)
+        self.n_modes = None if n_modes is None else int(n_modes)
         self.frame_shape = (int(frame_shape[0]), int(frame_shape[1]))
-        self.forgetting = float(forgetting)
         self.command_sign = float(command_sign)
-        self.device = torch.device("cpu" if device is None else device)
-        self.dtype = torch.get_default_dtype() if dtype is None else dtype
+        self.forget = float(forget)
+        self.device = torch.device("cpu") if device is None else torch.device(device)
+        self.dtype = dtype
 
-        std_t = torch.as_tensor(probe_std, device=self.device, dtype=self.dtype)
-        if std_t.ndim == 0:
-            std_t = std_t.expand(self.n_probes).clone()
-        elif std_t.shape != (self.n_probes,):
-            raise ValueError(
-                f"probe_std must be scalar or shape ({self.n_probes},), got {tuple(std_t.shape)}"
-            )
-        if torch.any(std_t <= 0):
-            raise ValueError("probe_std must be strictly positive.")
-        self.inv_var = 1.0 / std_t.pow(2)  # (n_probes,)
+        if probe_cov_inv is not None:
+            inv_t = torch.as_tensor(probe_cov_inv, device=self.device, dtype=self.dtype)
+            if inv_t.shape != (self.n_probes, self.n_probes):
+                raise ValueError(
+                    f"probe_cov_inv must have shape {(self.n_probes, self.n_probes)}, "
+                    f"got {tuple(inv_t.shape)}"
+                )
+            self._probe_cov_inv = inv_t
+            self._probe_var = None
+        elif probe_std is not None:
+            std_t = torch.as_tensor(probe_std, device=self.device, dtype=self.dtype)
+            if std_t.ndim == 0:
+                std_t = std_t.expand(self.n_probes)
+            elif std_t.shape != (self.n_probes,):
+                raise ValueError(f"probe_std must be scalar or ({self.n_probes},), got {tuple(std_t.shape)}")
+            if torch.any(std_t <= 0):
+                raise ValueError("probe_std must be strictly positive.")
+            self._probe_cov_inv = None
+            self._probe_var = std_t.pow(2)
+        else:
+            self._probe_cov_inv = None
+            self._probe_var = None
 
         self.reset()
 
-    def reset(self):
-        """Clear all accumulated cross-correlation statistics and probe history."""
+    def _init_modal_buffers(self, n_modes: int):
         L_bins = self.L_max + 1
-        H_det, W_det = self.frame_shape
-        self.cross_sum = torch.zeros(
-            (L_bins, self.n_probes, H_det, W_det), device=self.device, dtype=self.dtype
+        self.n_modes = int(n_modes)
+        self._W_z = torch.zeros(L_bins, device=self.device, dtype=self.dtype)
+        self._mean_z = torch.zeros((L_bins, self.n_modes), device=self.device, dtype=self.dtype)
+        self._S_zp = torch.zeros(
+            (L_bins, self.n_modes, self.n_probes), device=self.device, dtype=self.dtype
         )
-        self.frame_sum = torch.zeros(
-            (L_bins, H_det, W_det), device=self.device, dtype=self.dtype
-        )
-        self.probe_sum = torch.zeros(
-            (L_bins, self.n_probes), device=self.device, dtype=self.dtype
-        )
-        self.lag_weight = torch.zeros((L_bins,), device=self.device, dtype=self.dtype)
-        self._probe_fifo = None  # lazily sized (L_bins, B, n_probes)
-        self._steps_seen = 0
+
+    def reset(self):
+        """Clear accumulated sufficient statistics and probe history ring buffer."""
+        L_bins = self.L_max + 1
+        H, W = self.frame_shape
+        self._W = torch.zeros(L_bins, device=self.device, dtype=self.dtype)
+        self._mean_I = torch.zeros((L_bins, H, W), device=self.device, dtype=self.dtype)
+        self._S_fp = torch.zeros((L_bins, self.n_probes, H, W), device=self.device, dtype=self.dtype)
+        self._S_pp = torch.zeros((L_bins, self.n_probes, self.n_probes), device=self.device, dtype=self.dtype)
+        self._probe_ring: list[torch.Tensor] = []
+        self._steps = 0
+        if self.n_modes is not None:
+            self._init_modal_buffers(self.n_modes)
+        else:
+            self._W_z = None
+            self._mean_z = None
+            self._S_zp = None
+        return self
+
+    @property
+    def num_steps(self) -> int:
+        """Number of :meth:`update` ticks ingested since construction or :meth:`reset`."""
+        return self._steps
+
+    @property
+    def has_modal_covariance(self) -> bool:
+        """Whether modal closed-loop commands have been accumulated into ``G_z``."""
+        return self._W_z is not None and bool(torch.any(self._W_z > 0))
+
+    @torch.no_grad()
+    def update(
+        self,
+        frames: torch.Tensor,
+        probes: torch.Tensor,
+        *,
+        modal_commands: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+    ):
+        """Ingest one frame tick ``frames`` ``(B, H, W)`` (or ``(H, W)``),
+        white dither ``probes`` ``(B, N_p)`` (or ``(N_p,)``), and optional
+        closed-loop controller ``modal_commands`` ``(B, N_modes)`` (or ``(N_modes,)``).
+        """
+        f_t = frames.detach().to(device=self.device, dtype=self.dtype)
+        p_t = probes.detach().to(device=self.device, dtype=self.dtype)
+        if f_t.ndim == 2:
+            f_t = f_t.unsqueeze(0)
+        if p_t.ndim == 1:
+            p_t = p_t.unsqueeze(0)
+        if f_t.shape[1:] != self.frame_shape:
+            raise ValueError(f"Expected frame shape (*, {self.frame_shape}), got {tuple(f_t.shape)}")
+        if p_t.shape != (f_t.shape[0], self.n_probes):
+            raise ValueError(f"Expected probes shape {(f_t.shape[0], self.n_probes)}, got {tuple(p_t.shape)}")
+
+        B = f_t.shape[0]
+        if weights is None:
+            w_t = torch.ones(B, device=self.device, dtype=self.dtype)
+        else:
+            w_t = weights.detach().to(device=self.device, dtype=self.dtype).reshape(-1)
+            if w_t.shape != (B,):
+                raise ValueError(f"Expected weights shape ({B},), got {tuple(w_t.shape)}")
+
+        z_t = None
+        if modal_commands is not None:
+            z_t = modal_commands.detach().to(device=self.device, dtype=self.dtype)
+            if z_t.ndim == 1:
+                z_t = z_t.unsqueeze(0)
+            if z_t.ndim != 2 or z_t.shape[0] != B:
+                raise ValueError(
+                    f"Expected modal_commands shape ({B}, n_modes), got {tuple(z_t.shape)}"
+                )
+            if self._S_zp is None:
+                self._init_modal_buffers(z_t.shape[1])
+            elif z_t.shape[1] != self.n_modes:
+                raise ValueError(
+                    f"modal_commands width {z_t.shape[1]} does not match n_modes={self.n_modes}."
+                )
+
+        # Push current probe onto ring buffer (index 0 = lag 0, index ell = lag ell)
+        self._probe_ring.insert(0, p_t)
+        if len(self._probe_ring) > self.L_max + 1:
+            self._probe_ring.pop()
+
+        w_sum = w_t.sum()
+        if float(w_sum) <= 0.0:
+            self._steps += 1
+            return self
+
+        w_norm = w_t / w_sum
+        f_batch_mean = (f_t * w_norm[:, None, None]).sum(dim=0)  # (H, W)
+        z_batch_mean = (z_t * w_norm[:, None]).sum(dim=0) if z_t is not None else None
+        alpha_f = self.forget
+
+        for ell, p_lag in enumerate(self._probe_ring):
+            if p_lag.shape[0] != B:
+                raise ValueError(
+                    f"Batch size changed from {p_lag.shape[0]} to {B} without reset()."
+                )
+            w_old = alpha_f * self._W[ell]
+            w_new = w_old + w_sum
+            # Running weighted frame mean for variance reduction on H_obs
+            mean_prev = self._mean_I[ell]
+            mean_next = (w_old * mean_prev + w_sum * f_batch_mean) / w_new
+            self._mean_I[ell] = mean_next
+            self._W[ell] = w_new
+
+            f_centered = f_t - mean_next.unsqueeze(0)  # (B, H, W)
+            self._S_fp[ell] = alpha_f * self._S_fp[ell] + torch.einsum(
+                "b,bp,bhw->phw", w_t, p_lag, f_centered
+            )
+            self._S_pp[ell] = alpha_f * self._S_pp[ell] + torch.einsum(
+                "b,bp,bq->pq", w_t, p_lag, p_lag
+            )
+
+            if z_t is not None:
+                wz_old = alpha_f * self._W_z[ell]
+                wz_new = wz_old + w_sum
+                mz_next = (wz_old * self._mean_z[ell] + w_sum * z_batch_mean) / wz_new
+                self._mean_z[ell] = mz_next
+                self._W_z[ell] = wz_new
+
+                z_centered = z_t - mz_next.unsqueeze(0)  # (B, n_modes)
+                self._S_zp[ell] = alpha_f * self._S_zp[ell] + torch.einsum(
+                    "b,bm,bp->mp", w_t, z_centered, p_lag
+                )
+
+        self._steps += 1
         return self
 
     @torch.no_grad()
-    def update(self, frames, probes):
-        """Stream one frame (or batch of frames) and current probe vector(s).
-
-        Parameters
-        ----------
-        frames : torch.Tensor
-            Detector frame(s) of shape ``(Ndet, Ndet)`` or ``(B, Ndet, Ndet)``.
-        probes : torch.Tensor
-            Current probe vector(s) of shape ``(n_probes,)`` or ``(B, n_probes)``.
-        """
-        f = frames.detach().to(device=self.device, dtype=self.dtype)
-        p = probes.detach().to(device=self.device, dtype=self.dtype)
-        if f.ndim == 2:
-            f = f.unsqueeze(0)
-        if p.ndim == 1:
-            p = p.unsqueeze(0)
-        if f.ndim != 3 or f.shape[1:] != self.frame_shape:
+    def update_sequence(
+        self,
+        frames_seq: torch.Tensor,
+        probes_seq: torch.Tensor,
+        *,
+        modal_commands_seq: torch.Tensor | None = None,
+        weights_seq: torch.Tensor | None = None,
+    ):
+        """Ingest a full time-major sequence ``(T, [B,] H, W)``, ``(T, [B,] N_p)``,
+        and optional ``modal_commands_seq`` ``(T, [B,] N_modes)``."""
+        T = frames_seq.shape[0]
+        if probes_seq.shape[0] != T:
+            raise ValueError(f"Sequence length mismatch: frames T={T} vs probes T={probes_seq.shape[0]}")
+        if modal_commands_seq is not None and modal_commands_seq.shape[0] != T:
             raise ValueError(
-                f"frames must have shape (B, {self.frame_shape[0]}, {self.frame_shape[1]}), "
-                f"got {tuple(f.shape)}"
+                f"Sequence length mismatch: frames T={T} vs modal_commands T={modal_commands_seq.shape[0]}"
             )
-        if p.ndim != 2 or p.shape != (f.shape[0], self.n_probes):
-            raise ValueError(
-                f"probes must have shape ({f.shape[0]}, {self.n_probes}), got {tuple(p.shape)}"
-            )
-
-        B = f.shape[0]
-        L_bins = self.L_max + 1
-        if self._probe_fifo is None:
-            self._probe_fifo = torch.zeros(
-                (L_bins, B, self.n_probes), device=self.device, dtype=self.dtype
-            )
-        elif self._probe_fifo.shape[1] != B:
-            raise ValueError(
-                f"Batch size changed from {self._probe_fifo.shape[1]} to {B}; call reset() first."
-            )
-
-        # Shift FIFO: index 0 holds p_t, index ell holds p_{t - ell}
-        if L_bins > 1:
-            self._probe_fifo[1:] = self._probe_fifo[:-1].clone()
-        self._probe_fifo[0] = p
-        self._steps_seen += 1
-
-        max_valid = min(self._steps_seen, L_bins)
-        gamma = self.forgetting
-        f_sum = f.sum(dim=0)  # (H, W)
-
-        for ell in range(max_valid):
-            p_lag = self._probe_fifo[ell]  # (B, n_probes)
-            if gamma < 1.0:
-                self.cross_sum[ell].mul_(gamma)
-                self.frame_sum[ell].mul_(gamma)
-                self.probe_sum[ell].mul_(gamma)
-                self.lag_weight[ell].mul_(gamma)
-            self.cross_sum[ell].add_(torch.einsum("bhw,bp->phw", f, p_lag))
-            self.frame_sum[ell].add_(f_sum)
-            self.probe_sum[ell].add_(p_lag.sum(dim=0))
-            self.lag_weight[ell].add_(float(B))
-
-    @torch.no_grad()
-    def update_sequence(self, frames_seq, probes_seq):
-        """Convenience wrapper streaming ``(T, H, W)`` / ``(B, T, H, W)`` sequences."""
-        if frames_seq.ndim == 3:
-            frames_seq = frames_seq.unsqueeze(0)
-        if probes_seq.ndim == 2:
-            probes_seq = probes_seq.unsqueeze(0)
-        T = frames_seq.shape[1]
         for t in range(T):
-            self.update(frames_seq[:, t], probes_seq[:, t])
+            w_t = None if weights_seq is None else weights_seq[t]
+            z_t = None if modal_commands_seq is None else modal_commands_seq[t]
+            self.update(frames_seq[t], probes_seq[t], modal_commands=z_t, weights=w_t)
+        return self
+
+    def _normalize_by_probe_cov(self, raw_mat: torch.Tensor, ell: int) -> torch.Tensor:
+        """Apply ``Sigma_p^{-1}`` along the leading ``n_probes`` axis of ``raw_mat`` ``(n_probes, K)``."""
+        if self._probe_cov_inv is not None:
+            return self._probe_cov_inv @ raw_mat
+        if self._probe_var is not None:
+            return raw_mat / self._probe_var.unsqueeze(-1)
+        cov_p = self._S_pp[ell] / self._W[ell]
+        # Solve on CPU if needed for MPS safety (tiny n_probes x n_probes matrix)
+        cov_cpu = cov_p.detach().cpu() + 1e-12 * torch.eye(self.n_probes, dtype=self.dtype)
+        rhs_cpu = raw_mat.detach().cpu()
+        return torch.linalg.solve(cov_cpu, rhs_cpu).to(device=self.device, dtype=self.dtype)
 
     @torch.no_grad()
-    def estimate(self):
-        """Return empirical lagged response ``H`` of shape ``(L_max + 1, n_probes, Ndet, Ndet)``."""
+    def estimate_modal_covariance(self) -> torch.Tensor | None:
+        """Return estimated closed-loop modal command-probe covariance ``G_z``
+        of shape ``(L_max + 1, n_modes, n_probes)``, or ``None`` if no
+        ``modal_commands`` were passed to :meth:`update`."""
+        if not self.has_modal_covariance:
+            return None
         L_bins = self.L_max + 1
-        H = torch.zeros_like(self.cross_sum)
-        scale = self.command_sign * self.inv_var.view(self.n_probes, 1, 1)
+        G_z = torch.zeros(
+            (L_bins, self.n_modes, self.n_probes), device=self.device, dtype=self.dtype
+        )
         for ell in range(L_bins):
-            w = self.lag_weight[ell]
-            if w > 0:
-                mean_f = self.frame_sum[ell] / w  # (H, W)
-                mean_p = self.probe_sum[ell] / w  # (n_probes,)
-                cov = self.cross_sum[ell] / w - mean_p.view(self.n_probes, 1, 1) * mean_f.unsqueeze(0)
-                H[ell] = cov * scale
-        return H
+            w_z = float(self._W_z[ell].item())
+            if w_z <= 0.0:
+                continue
+            # S_zp[ell] is (n_modes, n_probes); transpose to (n_probes, n_modes) to left-apply Sigma_p^{-1}
+            raw_pm = (self._S_zp[ell] / self._W_z[ell]).T  # (n_probes, n_modes)
+            G_z[ell] = self._normalize_by_probe_cov(raw_pm, ell).T
+        return G_z
+
+    @torch.no_grad()
+    def estimate(self, *, return_G_z: bool = False):
+        """Return estimated lag cross-correlation ``H_obs`` of shape
+        ``(L_max + 1, n_probes, H_det, W_det)`` (or ``(H_obs, G_z)`` when
+        ``return_G_z=True``)."""
+        L_bins = self.L_max + 1
+        H, W = self.frame_shape
+        H_est = torch.zeros((L_bins, self.n_probes, H, W), device=self.device, dtype=self.dtype)
+        for ell in range(L_bins):
+            w_ell = float(self._W[ell].item())
+            if w_ell <= 0.0:
+                continue
+            raw_flat = (self.command_sign / self._W[ell]) * self._S_fp[ell].reshape(self.n_probes, H * W)
+            H_est[ell] = self._normalize_by_probe_cov(raw_flat, ell).reshape(self.n_probes, H, W)
+        if return_G_z:
+            return H_est, self.estimate_modal_covariance()
+        return H_est
 
 
 @dataclass
 class VariationalFitResult:
-    """Result returned by :meth:`DynamicTwinCalibrator.fit_stream_variational`."""
+    """Structured result returned by :meth:`DynamicTwinCalibrator.fit_stream_variational`."""
 
-    losses: list
+    losses: list[float]
+    data_losses: list[float]
+    kl_losses: list[float]
     schedule: DMEpochSchedule
     delay_model: DropStaleRTCDelay
-    settling: MarkovZOHActuatorEngine
+    engine: MarkovZOHActuatorEngine
     m: torch.Tensor
     s: torch.Tensor
+    r: torch.Tensor
     tau_hat: torch.Tensor
     mu_tau: float
-    alpha: float
     sigma_tau: float
-    beta: torch.Tensor
+    alpha: float
+    tau_rise: torch.Tensor
 
 
 @dataclass
 class LagDemodFitResult:
-    """Result returned by :meth:`DynamicTwinCalibrator.fit_lag_demodulated` and ``step_online``."""
+    """Structured result returned by :meth:`DynamicTwinCalibrator.fit_lag_demodulated`
+    and :meth:`DynamicTwinCalibrator.step_online`."""
 
-    losses: list
+    losses: list[float]
     schedule: DMEpochSchedule
     mu_z: float
+    sigma_z_marginal: float
+    sigma_z_innov: float
     sigma_z: float
+    assumed_alpha: float
     mu_tau: float
     sigma_tau: float
-    beta: float
+    tau_rise: float
     optical_gains: torch.Tensor
     kernel: torch.Tensor
-    reconstruction_matrix: object = None
+    reconstruction_matrix: torch.Tensor | None = None
 
 
 class DynamicTwinCalibrator:
-    """Dynamic twin calibrator for time-varying DM physics and stochastic delays.
-
-    Wraps an existing ``(wfs, dm)`` optical digital twin (keeping ``wfs`` optics
-    static in v1) and supports:
-
-    - :meth:`fit_stream_variational` (Path A): chunked Gaussian variational ELBO
-      smoothing on unsettled, turbulence-free streams ``(commands, frames)``.
-    - :meth:`fit_lag_demodulated` & :meth:`step_online` (Path B): fast
-      closed-loop calibration against lag-resolved probe cross-correlations
-      ``H(ell)`` accumulated by :class:`ProbeLagAccumulator`, plus online
-      reconstruction-matrix hot-swapping via
-      :meth:`rebuild_reconstruction_matrix`.
+    """Dynamic digital-twin calibrator combining variational stream smoothing
+    (Path A) and closed-loop SVD instrumental-variables lag demodulation (Path B).
 
     Parameters
     ----------
-    wfs : WFS
-        Wavefront sensor model (e.g. :class:`AI4AO.PyramidWFS`).
-    dm : DeformableMirror
-        Deformable mirror model.
-    device : str or torch.device
+    wfs : AI4AO.TorchPropagator.WFS
+        Differentiable wavefront sensor twin (e.g. :class:`PyramidWFS`,
+        :class:`ZernikeWFS`, :class:`FocalPlaneWFS`).
+    dm : AI4AO.DeformableMirror
+        Differentiable deformable mirror twin.
+    device : torch.device or str
         Compute device.
     ref_opd : float or torch.Tensor, optional
-        Static reference OPD offset in meters added before propagation (default ``0``).
+        Optional static reference OPD offset passed into WFS forward/iMat calls.
     ref_pupil : torch.Tensor, optional
-        Optional static reference pupil amplitude mask ``(Nres, Nres)``.
-
-    Examples
-    --------
-    >>> import torch
-    >>> from mmengine import Config
-    >>> from AI4AO import PyramidWFS, DeformableMirror, DynamicTwinCalibrator
-    >>> p = Config.fromfile("Tutorials/basics/wfs_params_exp.py")
-    >>> wfs_p = dict(p.WFSParams, Nres=12, sampling=3.0, useNoise=False, Modulation=2.0)
-    >>> dm_p = dict(p.DMParams, Nactuator=5, Nmodes=4)
-    >>> wfs = PyramidWFS(wfs_p, "cpu").eval()
-    >>> dm = DeformableMirror(wfs_p, dm_p, "cpu").eval()
-    Total number of actuators: 21
-    Total number of actuators: 21
-    >>> cal = DynamicTwinCalibrator(wfs, dm, "cpu")
-    >>> R = cal.rebuild_reconstruction_matrix(dm.MakeZernikeM2C(4))
-    >>> R.shape
-    torch.Size([1296, 4])
+        Optional pupil mask overriding ``wfs.pupil``.
     """
+
+    DEFAULT_ACTIVE_PARAMS = (
+        "rotationAngle",
+        "shiftX",
+        "shiftY",
+        "radialScaling",
+        "tangentialScaling",
+        "anamorphosisAngle",
+        "mechCoupling",
+    )
 
     def __init__(self, wfs, dm, device, *, ref_opd=0.0, ref_pupil=None):
         self.wfs = wfs
@@ -509,7 +783,10 @@ class DynamicTwinCalibrator:
     def _ref_pupil_batched(self, batch_size, dtype):
         if self.ref_pupil is None:
             return None
-        p = self.ref_pupil.to(device=self.device, dtype=dtype if self.ref_pupil.is_floating_point() else None)
+        p = self.ref_pupil.to(
+            device=self.device,
+            dtype=dtype if self.ref_pupil.is_floating_point() else None,
+        )
         if p.ndim == 2:
             return p.unsqueeze(0)
         return p
@@ -519,275 +796,569 @@ class DynamicTwinCalibrator:
             return self.ref_opd.to(device=self.device, dtype=dtype)
         return self.ref_opd
 
+    def _wfs_rolling_active(self) -> bool:
+        mode = getattr(self.wfs, "shutter_mode", "global")
+        skew = getattr(self.wfs, "rolling_shutter_skew", 0.0)
+        skew_val = float(skew.detach().abs().max().item()) if torch.is_tensor(skew) else abs(float(skew))
+        return mode != "global" and skew_val > 0.0
+
+    def _wfs_subexposure_active(self) -> bool:
+        return self._wfs_rolling_active() or int(getattr(self.wfs, "subexposure_nodes", 1)) > 1
+
+    @staticmethod
+    def _epoch_bounds(T: int, K: int) -> list[tuple[int, int]]:
+        bounds = []
+        for k in range(K):
+            start = (k * T) // K
+            end = ((k + 1) * T) // K
+            bounds.append((start, end))
+        return bounds
+
+    @staticmethod
+    def _chunk_slices(epoch_bounds: list[tuple[int, int]], chunk_size: int) -> list[tuple[int, int, int]]:
+        slices: list[tuple[int, int, int]] = []
+        for k, (e_start, e_end) in enumerate(epoch_bounds):
+            for c_start in range(e_start, e_end, chunk_size):
+                c_end = min(c_start + chunk_size, e_end)
+                if c_end > c_start:
+                    slices.append((k, c_start, c_end))
+        return slices
+
+    def _unroll_actuator_stream(
+        self,
+        engine: MarkovZOHActuatorEngine,
+        commands: torch.Tensor,
+        A: torch.Tensor,
+        g: torch.Tensor,
+        schedule: DMEpochSchedule,
+        epoch_bounds: list[tuple[int, int]],
+        *,
+        eff_d_exp: float,
+        use_subexp: bool,
+        bin_edges: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Unroll MarkovZOHActuatorEngine continuously across all T frames without detaching state."""
+        has_epoch_tau = "tau_rise" in schedule.epoch_params
+        if not has_epoch_tau:
+            if use_subexp:
+                a_sub = engine.subexposure_bin_means(
+                    commands.unsqueeze(0),
+                    arrivals=A.unsqueeze(0),
+                    preemption=g.unsqueeze(0),
+                    bin_edges=bin_edges,
+                    reset_state=True,
+                )
+                return a_sub.squeeze(0)  # (T, Q, totalAct)
+            out = engine.unroll(
+                commands.unsqueeze(0),
+                arrivals=A.unsqueeze(0),
+                preemption=g.unsqueeze(0),
+                d_exp=eff_d_exp,
+                reset_state=True,
+            )
+            return out.a_exp_mean.squeeze(0)  # (T, totalAct)
+
+        # Epoch-varying dynamic slots: stream seamlessly across epoch boundaries
+        parts = []
+        for k, (e_start, e_end) in enumerate(epoch_bounds):
+            if e_end <= e_start:
+                continue
+            dyn = schedule.epoch_dynamics(k)
+            tr_k = dyn.get("tau_rise", None)
+            ca_k = dyn.get("creep_alpha", None)
+            ct_k = dyn.get("creep_tau", None)
+            if use_subexp:
+                a_sub_k = engine.subexposure_bin_means(
+                    commands[e_start:e_end].unsqueeze(0),
+                    arrivals=A[e_start:e_end].unsqueeze(0),
+                    preemption=g[e_start:e_end].unsqueeze(0),
+                    bin_edges=bin_edges,
+                    tau_rise=tr_k,
+                    creep_alphas=ca_k,
+                    creep_taus=ct_k,
+                    reset_state=(k == 0),
+                )
+                parts.append(a_sub_k.squeeze(0))
+            else:
+                out_k = engine.unroll(
+                    commands[e_start:e_end].unsqueeze(0),
+                    arrivals=A[e_start:e_end].unsqueeze(0),
+                    preemption=g[e_start:e_end].unsqueeze(0),
+                    d_exp=eff_d_exp,
+                    tau_rise=tr_k,
+                    creep_alphas=ca_k,
+                    creep_taus=ct_k,
+                    reset_state=(k == 0),
+                )
+                parts.append(out_k.a_exp_mean.squeeze(0))
+        return torch.cat(parts, dim=0)
+
+    def _split_graph_variational_backward(
+        self,
+        commands: torch.Tensor,
+        frames: torch.Tensor,
+        *,
+        schedule: DMEpochSchedule,
+        delay_model: DropStaleRTCDelay,
+        engine: MarkovZOHActuatorEngine,
+        m: torch.Tensor,
+        raw_s: torch.Tensor,
+        raw_r: torch.Tensor,
+        xi_samples: list[torch.Tensor],
+        epoch_bounds: list[tuple[int, int]],
+        chunk_slices: list[tuple[int, int, int]],
+        eff_d_exp: float,
+        use_subexp: bool,
+        bin_edges: torch.Tensor | None,
+        calibrated_noise: bool,
+        eff_n_phot: float,
+        eff_ron: float,
+        sigma2_hom: float,
+        pixel_var_eps: float,
+        kl_weight: float,
+        rw_weight: float,
+        rw_weights,
+        command_sign: float,
+    ) -> tuple[float, float, float]:
+        """Execute one Split-Graph Adjoint Chunking forward+backward step.
+
+        Builds ``IF_k`` once per epoch (``<= K`` ``MakeZonalModes`` calls),
+        unrolls ``MarkovZOHActuatorEngine`` continuously over all ``T`` frames
+        without detaching state across chunks, backpropagates chunked detached
+        optical adjoints to free 2-D WFS FFT graphs immediately, and runs a
+        single outer ``.backward()`` contracting adjoints + KL + RW prior.
+
+        Returns ``(data_loss_val, kl_loss_val, total_sq_err_val)``.
+        """
+        T = commands.shape[0]
+        K = schedule.num_epochs
+        dtype = commands.dtype
+        n_mc = len(xi_samples)
+
+        s = F.softplus(raw_s) + 1e-4
+        r = 0.999 * torch.tanh(raw_r) if T > 1 else raw_r
+
+        # Step 1a: Build K epoch influence functions ONCE (at most K MakeZonalModes calls)
+        epoch_ifs = [schedule.build_epoch_if(k) for k in range(K)]
+        if_grads = [torch.zeros_like(if_k) for if_k in epoch_ifs]
+
+        # Step 1b: Continuous 1-D actuator unroll for each MC draw (no cross-chunk detach!)
+        a_mc_list: list[torch.Tensor] = []
+        a_grad_list: list[torch.Tensor] = []
+        for xi in xi_samples:
+            _, A, g = delay_model.sample_posterior(m, s, r, xi=xi, return_arrivals=True)
+            a_all = self._unroll_actuator_stream(
+                engine,
+                commands,
+                A,
+                g,
+                schedule,
+                epoch_bounds,
+                eff_d_exp=eff_d_exp,
+                use_subexp=use_subexp,
+                bin_edges=bin_edges,
+            )
+            a_mc_list.append(a_all)
+            a_grad_list.append(torch.zeros_like(a_all))
+
+        # Step 2: Chunked detached optical adjoint accumulation
+        ref_opd = self._ref_opd_tensor(dtype)
+        data_loss_val = 0.0
+        total_sq_err_val = 0.0
+        inv_nmc = 1.0 / float(n_mc)
+
+        for a_all, a_grad_buf in zip(a_mc_list, a_grad_list):
+            for k, c_start, c_end in chunk_slices:
+                a_leaf = a_all[c_start:c_end].detach().requires_grad_(True)
+                if_leaf = epoch_ifs[k].detach().requires_grad_(True)
+                ref_pupil = self._ref_pupil_batched(c_end - c_start, dtype)
+
+                if use_subexp:
+                    opd_chunk = float(command_sign) * torch.einsum("tqc,chw->qthw", a_leaf, if_leaf)
+                    if torch.is_tensor(ref_opd) or ref_opd != 0.0:
+                        opd_chunk = opd_chunk + ref_opd
+                    pred = self.wfs.forward_subexposures(
+                        opd_chunk, pupil=ref_pupil, d_exp=eff_d_exp, bin_edges=bin_edges
+                    )
+                else:
+                    opd_chunk = float(command_sign) * torch.einsum("tc,chw->thw", a_leaf, if_leaf)
+                    if torch.is_tensor(ref_opd) or ref_opd != 0.0:
+                        opd_chunk = opd_chunk + ref_opd
+                    pred = self.wfs(opd_chunk, pupil=ref_pupil)
+
+                obs = frames[c_start:c_end]
+                diff = pred - obs
+                with torch.no_grad():
+                    total_sq_err_val += float(diff.detach().pow(2).sum().item())
+
+                if calibrated_noise:
+                    var = (
+                        pred.clamp_min(pixel_var_eps) / eff_n_phot
+                        + (eff_ron / eff_n_phot) ** 2
+                    ).clamp_min(pixel_var_eps)
+                    chunk_loss = (0.5 * inv_nmc) * (diff.pow(2) / var + torch.log(var)).sum()
+                    chunk_log_val = float(chunk_loss.detach().item())
+                else:
+                    chunk_loss = (0.5 * inv_nmc / sigma2_hom) * diff.pow(2).sum()
+                    chunk_log_val = float(chunk_loss.detach().item()) + (
+                        0.5 * inv_nmc * float(diff.numel()) * math.log(sigma2_hom)
+                    )
+
+                g_a, g_if = torch.autograd.grad(chunk_loss, (a_leaf, if_leaf))
+                a_grad_buf[c_start:c_end] = g_a.detach()
+                if_grads[k] = if_grads[k] + g_if.detach()
+                data_loss_val += chunk_log_val
+
+        # Step 3: Single outer backward pass contracting adjoints + KL + RW prior
+        kl_term = delay_model.kl_divergence(m, s, r)
+        kl_loss_val = float(kl_term.detach().item())
+        surrogate = float(kl_weight) * kl_term
+        if float(rw_weight) > 0.0 and K > 1:
+            surrogate = surrogate + float(rw_weight) * schedule.prior_loss(weights=rw_weights)
+        for a_all, a_grad_buf in zip(a_mc_list, a_grad_list):
+            surrogate = surrogate + (a_all * a_grad_buf).sum()
+        for if_k, g_if_k in zip(epoch_ifs, if_grads):
+            surrogate = surrogate + (if_k * g_if_k).sum()
+
+        surrogate.backward()
+        return data_loss_val, kl_loss_val, total_sq_err_val
+
     def fit_stream_variational(
         self,
-        commands,
-        frames,
+        commands: torch.Tensor,
+        frames: torch.Tensor,
         *,
         num_epochs: int = 1,
-        active_params=None,
+        active_params: Sequence[str] | None = None,
         epoch_times=None,
-        D_max: int = 6,
-        tau_max: float | None = None,
+        per_actuator: bool = False,
+        per_actuator_dynamics: bool = False,
+        tau_min: float = 0.5,
+        tau_max: float = 4.0,
         init_mu_tau: float = 1.0,
         init_alpha: float = 0.75,
         init_sigma_z: float = 0.3,
-        init_beta: float = 0.8,
-        init_post_std: float = 0.25,
-        fit_settling: bool = True,
-        per_actuator_beta: bool = False,
+        init_tau_rise: float = 0.3,
+        fit_tau_rise: bool = True,
+        order: int = 1,
+        init_omega_0: float = 2.0,
+        init_zeta: float = 0.7,
+        n_creep: int = 0,
+        init_creep_alphas=None,
+        init_creep_taus=None,
+        preempt_sharpness: float = 30.0,
+        d_exp: float | None = None,
+        n_photons: float | None = None,
+        ron: float | None = None,
+        use_calibrated_noise: bool = False,
+        noise_var: float | None = None,
+        pixel_var_eps: float = 1e-12,
         chunk_size: int = 32,
         n_iter: int = 150,
         lr_dm: float = 1e-2,
         lr_temporal: float = 5e-2,
-        kl_weight: float = 1e-3,
+        kl_weight: float = 1.0,
         rw_weight: float = 1e-3,
         rw_weights=None,
+        n_mc: int = 1,
         command_sign: float = 1.0,
         apply_last_epoch: bool = False,
         seed: int | None = None,
-    ):
-        """Fit epoch DM parameters, settling ``beta``, and stochastic AR(1) delay
-        law on an unsettled, turbulence-free stream via chunked variational ELBO.
+        callback=None,
+    ) -> VariationalFitResult:
+        """Fit epoch DM parameters, continuous-time ZOH dynamics, and stochastic
+        AR(1) delay law on an unsettled, turbulence-free stream via Split-Graph
+        Adjoint Chunked variational ELBO (Path A).
 
         Parameters
         ----------
         commands : torch.Tensor
-            Zonal command stream of shape ``(T, totalAct)``.
+            Zonal actuator command stream of shape ``(T, totalAct)``.
         frames : torch.Tensor
-            Observed noiseless/low-noise WFS frames of shape ``(T, Ndet, Ndet)``.
+            Observed WFS frames of shape ``(T, H_det, W_det)``.
         num_epochs : int, optional
             Number of piecewise-constant DM epochs ``K >= 1`` (default ``1``).
         active_params : sequence of str, optional
-            DM parameters to optimize per epoch (defaults to
-            ``("rotationAngle", "shiftX", "shiftY", "radialScaling",
-            "tangentialScaling", "anamorphosisAngle", "mechCoupling")``).
+            DM spatial (and optional dynamic, e.g. ``"tau_rise"``) parameters to
+            optimize per epoch.
         epoch_times : sequence or torch.Tensor, optional
             Epoch center timestamps of length ``K``; defaults to frame-index
-            centers of the ``K`` equal-length epochs.
-        D_max : int, optional
-            History buffer depth for :class:`DifferentiableDelayLine`
-            (default ``6``).
-        tau_max : float, optional
-            Upper bound of :class:`MeanRevertingDelay` (defaults to
-            ``float(D_max - 2)``).
-        init_mu_tau : float, optional
-            Initial nominal delay in frames (default ``1.0``).
-        init_alpha : float, optional
-            Initial AR(1) persistence in ``(0, 1)`` (default ``0.75``).
-        init_sigma_z : float, optional
-            Initial AR(1) innovation std in latent space (default ``0.3``).
-        init_beta : float, optional
-            Initial actuator settling rate in ``(0, 1)`` (default ``0.8``).
-        init_post_std : float, optional
-            Initial variational posterior std ``s_t`` in latent space (default ``0.25``).
-        fit_settling : bool, optional
-            Whether to optimize settling rate ``beta`` (default ``True``).
-        per_actuator_beta : bool, optional
-            Use per-actuator settling rates when ``fit_settling=True`` (default ``False``).
+            centers of the ``K`` epochs.
+        per_actuator : bool, optional
+            Use per-actuator DM calibration slots when active (default ``False``).
+        per_actuator_dynamics : bool, optional
+            Use per-actuator rise times ``tau_rise`` (default ``False``).
+        tau_min, tau_max : float, optional
+            Hard dead-time floor (``> 0``) and upper delay bound in frames for
+            :class:`DropStaleRTCDelay` (default ``0.5`` and ``4.0``).
+        init_mu_tau, init_alpha, init_sigma_z : float, optional
+            Initial AR(1) delay hyperparameters (mean delay in frames,
+            persistence in ``(0, 1)``, latent innovation std ``> 0``).
+        init_tau_rise : float, optional
+            Initial 1st-order DM rise time in frames (default ``0.3``).
+        fit_tau_rise : bool, optional
+            Optimize actuator dynamics (``tau_rise`` / ``omega_0`` / ``zeta`` /
+            Prony creep) alongside delay and DM parameters (default ``True``).
+        order : int, optional
+            Actuator dynamics order (``1`` or ``2``, default ``1``).
+        init_omega_0, init_zeta : float, optional
+            Initial 2nd-order resonance frequency (rad/frame) and damping ratio.
+        n_creep : int, optional
+            Number of Prony viscoelastic creep modes (default ``0``).
+        init_creep_alphas, init_creep_taus : sequence, optional
+            Optional initial Prony creep amplitudes and time constants (frames).
+        preempt_sharpness : float, optional
+            CACAO latest-frame-wins smooth preemption sharpness (default ``30.0``).
+        d_exp : float, optional
+            Exposure fraction in ``(0, 1]`` frames (defaults to ``self.wfs.d_exp``).
+        n_photons : float, optional
+            Photon count per frame for calibrated Poisson + read-out noise
+            variance ELBO weighting. When supplied (or when
+            ``use_calibrated_noise=True``), uses heteroscedastic variance
+            :math:`\\hat{\\sigma}_t^2 = \\max(\\hat{I}_t, \\epsilon_I)/N_{\\text{phot}}
+            + (\\sigma_{\\text{RON}}/N_{\\text{phot}})^2`.
+        ron : float, optional
+            Detector read-out noise in electrons (defaults to ``self.wfs.RON``
+            when calibrated noise is enabled).
+        use_calibrated_noise : bool, optional
+            Enable Poisson + RON ELBO using ``self.wfs.Nphotons`` and
+            ``self.wfs.RON`` even if ``n_photons`` is omitted (default ``False``).
+        noise_var : float, optional
+            Optional fixed homoscedastic pixel variance used when calibrated
+            Poisson + RON weighting is disabled. When omitted, tracks the
+            detached full-stream empirical residual variance across steps.
+        pixel_var_eps : float, optional
+            Positive variance clamp floor (default ``1e-12``).
         chunk_size : int, optional
-            Contiguous chunk length for state-carried forward unroll (default ``32``).
+            Chunk length ``L_c`` for detached WFS optical adjoint passes
+            (default ``32``). Gradients are mathematically identical to
+            unchunked full-stream backpropagation regardless of ``chunk_size``.
         n_iter : int, optional
-            Number of Adam optimization iterations (default ``150``).
-        lr_dm : float, optional
-            Learning rate for DM epoch parameters (default ``1e-2``).
-        lr_temporal : float, optional
-            Learning rate for variational ``(m, raw_s)``, AR(1) prior parameters,
-            and settling ``_logit_beta`` (default ``5e-2``).
+            Number of Adam optimization steps (default ``150``).
+        lr_dm, lr_temporal : float, optional
+            Adam learning rates for DM epoch parameters vs temporal/variational
+            parameters (defaults ``1e-2`` and ``5e-2``).
         kl_weight : float, optional
-            Weight on ``KL(q || p) / T`` relative to normalized frame MSE (default ``1e-3``).
+            Weight on exact tridiagonal Markov KL ``KL(q || p)`` (default ``1.0``).
         rw_weight : float, optional
-            Weight on inter-epoch random-walk smoothness penalty (default ``1e-3``).
+            Weight on inter-epoch random-walk smoothness prior (default ``1e-3``).
         rw_weights : dict, optional
-            Optional per-parameter weights for :meth:`DMEpochSchedule.prior_loss`.
+            Optional per-parameter weights for ``schedule.prior_loss``.
+        n_mc : int, optional
+            Number of reparameterized Monte Carlo delay samples per step
+            (default ``1``).
         command_sign : float, optional
-            Sign applied to DM OPD before WFS propagation: ``+1.0`` for direct
-            calibration pokes ``+dm(a_t)`` (default), ``-1.0`` for closed-loop
-            residual convention ``-dm(a_t)``.
+            Sign applied to DM OPD entering the WFS (default ``1.0``).
         apply_last_epoch : bool, optional
-            If ``True``, copy the final epoch's fitted parameters onto ``self.dm``.
+            If ``True``, copy the last epoch's fitted DM parameters onto
+            ``self.dm`` upon completion (default ``False``).
         seed : int, optional
-            Optional seed for deterministic reparameterization draws ``xi``.
+            Optional RNG seed for reproducible Monte Carlo sampling across
+            devices (CPU/CUDA/MPS).
+        callback : callable, optional
+            Optional hook ``callback(step, total_loss, data_loss, kl_loss)``.
 
         Returns
         -------
         VariationalFitResult
         """
-        dtype = self.dm._dtype
-        device = self.device
-        cmds = commands.to(device=device, dtype=dtype)
-        obs = frames.to(device=device, dtype=dtype)
-        if cmds.ndim != 2 or obs.ndim != 3 or cmds.shape[0] != obs.shape[0]:
+        if commands.ndim != 2:
+            raise ValueError(f"commands must have shape (T, totalAct), got {tuple(commands.shape)}")
+        if frames.ndim != 3:
+            raise ValueError(f"frames must have shape (T, H_det, W_det), got {tuple(frames.shape)}")
+        T, total_act = commands.shape
+        if frames.shape[0] != T:
+            raise ValueError(f"Frame count {frames.shape[0]} does not match command length {T}.")
+        if total_act != int(self.dm.totalAct.item()):
             raise ValueError(
-                f"Expected commands (T, totalAct) and frames (T, Ndet, Ndet), "
-                f"got commands={tuple(cmds.shape)}, frames={tuple(obs.shape)}"
+                f"commands width {total_act} does not match dm.totalAct={int(self.dm.totalAct.item())}."
             )
-        T, total_act = cmds.shape
-        K = int(num_epochs)
-        if K < 1:
-            raise ValueError(f"num_epochs must be >= 1, got {K}")
         if chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
-
-        tau_max_val = float(D_max - 2) if tau_max is None else float(tau_max)
-        if tau_max_val <= 0 or tau_max_val > D_max - 2:
-            raise ValueError(f"tau_max must lie in (0, D_max - 2 = {D_max - 2}], got {tau_max_val}")
-
-        if active_params is None:
-            dm_active = (
-                "rotationAngle",
-                "shiftX",
-                "shiftY",
-                "radialScaling",
-                "tangentialScaling",
-                "anamorphosisAngle",
-                "mechCoupling",
+        if n_mc < 1:
+            raise ValueError(f"n_mc must be >= 1, got {n_mc}")
+        if not (tau_min < init_mu_tau < tau_max):
+            raise ValueError(
+                f"init_mu_tau ({init_mu_tau}) must lie strictly inside (tau_min={tau_min}, tau_max={tau_max})."
             )
-        else:
-            dm_active = tuple(p for p in active_params if p != "beta")
 
-        # Assign contiguous equal-length epochs to frames 0..T-1
-        epoch_ids = [min((t * K) // T, K - 1) for t in range(T)]
+        dtype = self.dm._dtype
+        cmd_t = commands.detach().to(device=self.device, dtype=dtype)
+        frm_t = frames.detach().to(device=self.device, dtype=dtype)
+
+        K = int(num_epochs)
+        epoch_bounds = self._epoch_bounds(T, K)
+        chunk_slices = self._chunk_slices(epoch_bounds, int(chunk_size))
+
         if epoch_times is None:
-            centers = []
-            for k in range(K):
-                idxs = [t for t, ek in enumerate(epoch_ids) if ek == k]
-                centers.append(0.5 * (idxs[0] + idxs[-1]) if idxs else float(k))
-            epoch_times = centers
+            epoch_times = [0.5 * (s_e + e_e - 1) for s_e, e_e in epoch_bounds]
+        params_list = self.DEFAULT_ACTIVE_PARAMS if active_params is None else tuple(active_params)
 
         schedule = DMEpochSchedule(
             self.dm,
             num_epochs=K,
-            active_params=dm_active,
+            active_params=params_list,
             epoch_times=epoch_times,
+            per_actuator=per_actuator,
+            per_actuator_dynamics=per_actuator_dynamics,
+            init_tau_rise=init_tau_rise,
         )
 
-        # Initialize AR(1) delay model around init_mu_tau
-        p_init = min(max(float(init_mu_tau) / tau_max_val, 1e-4), 1.0 - 1e-4)
-        init_mu_z = math.log(p_init / (1.0 - p_init))
-        delay_model = MeanRevertingDelay(
-            tau_max=tau_max_val,
+        p0 = (float(init_mu_tau) - float(tau_min)) / (float(tau_max) - float(tau_min))
+        init_mu_z = math.log(p0 / (1.0 - p0))
+
+        delay_model = DropStaleRTCDelay(
+            tau_min=float(tau_min),
+            tau_max=float(tau_max),
             mu_z=init_mu_z,
-            alpha=init_alpha,
-            sigma_z=init_sigma_z,
-            device=device,
+            alpha=float(init_alpha),
+            sigma_z=float(init_sigma_z),
+            preempt_sharpness=float(preempt_sharpness),
+            device=self.device,
             dtype=dtype,
         )
 
-        settling = DMSettlingFilter(
+        eff_d_exp = float(getattr(self.wfs, "d_exp", 1.0)) if d_exp is None else float(d_exp)
+        use_subexp = self._wfs_subexposure_active()
+        bin_edges = None
+        if use_subexp:
+            q_eff = max(int(getattr(self.wfs, "subexposure_nodes", 1)), 2 if self._wfs_rolling_active() else 1)
+            bin_edges = self.wfs.subexposure_bin_edges(
+                Q=q_eff, d_exp=eff_d_exp, device=self.device, dtype=dtype
+            )
+
+        engine = MarkovZOHActuatorEngine(
             total_act=total_act,
-            beta=init_beta,
-            per_actuator=per_actuator_beta,
-            instantaneous=not fit_settling and init_beta == 1.0,
-            device=device,
+            tau_rise=float(init_tau_rise),
+            order=int(order),
+            omega_0=float(init_omega_0),
+            zeta=float(init_zeta),
+            n_creep=int(n_creep),
+            creep_alphas=init_creep_alphas,
+            creep_taus=init_creep_taus,
+            d_exp=eff_d_exp,
+            per_actuator=per_actuator_dynamics,
+            device=self.device,
             dtype=dtype,
         )
-        if not fit_settling:
-            settling._logit_beta.requires_grad_(False)
 
-        # Diagonal Gaussian variational posterior q(z_{1:T}) = prod_t N(m_t, s_t^2)
-        m = nn.Parameter(torch.full((T,), init_mu_z, device=device, dtype=dtype))
-        raw_s_init = _inv_softplus(max(float(init_post_std) - MeanRevertingDelay._SIGMA_EPS, 1e-6))
-        raw_s = nn.Parameter(torch.full((T,), raw_s_init, device=device, dtype=dtype))
+        # Tridiagonal Markov Gaussian variational parameters (m, s, r) initialized at prior
+        m = torch.full((T,), init_mu_z, device=self.device, dtype=dtype, requires_grad=True)
+        s0_init = float(init_sigma_z) / math.sqrt(max(1.0 - float(init_alpha) ** 2, 1e-6))
+        s_init_vals = [max(s0_init - 1e-4, 1e-4)] + [max(float(init_sigma_z) - 1e-4, 1e-4)] * (T - 1)
+        raw_s = torch.tensor(
+            [_inv_softplus(v) for v in s_init_vals],
+            device=self.device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        r_clamped = max(min(float(init_alpha) / 0.999, 0.999), -0.999)
+        raw_r = torch.full(
+            (max(T - 1, 0),),
+            math.atanh(r_clamped),
+            device=self.device,
+            dtype=dtype,
+            requires_grad=True,
+        )
 
-        # Dimensionless frame-energy normalization (detached, uses dynamic variance if non-zero)
-        obs_centered = obs - obs.mean(dim=0, keepdim=True)
-        ac_energy = obs_centered.pow(2).mean().detach()
-        dc_energy = obs.pow(2).mean().detach()
-        norm_energy = (ac_energy if ac_energy.item() > 1e-16 else dc_energy).clamp_min(1e-12)
-
-        dm_params = list(schedule.parameters())
-        temporal_params = [m, raw_s] + list(delay_model.parameters())
-        if fit_settling:
-            temporal_params.append(settling._logit_beta)
+        # Optimizer parameter groups
+        dm_opt_params = list(schedule.parameters())
+        temporal_opt_params: list[torch.Tensor] = [m, raw_s]
+        if T > 1:
+            temporal_opt_params.append(raw_r)
+        temporal_opt_params.extend(list(delay_model.parameters()))
+        if fit_tau_rise and "tau_rise" not in schedule.epoch_params:
+            temporal_opt_params.extend(list(engine.parameters()))
+        else:
+            for p in engine.parameters():
+                p.requires_grad_(False)
 
         param_groups = []
-        if dm_params:
-            param_groups.append({"params": dm_params, "lr": lr_dm})
-        param_groups.append({"params": temporal_params, "lr": lr_temporal})
-        optimizer = torch.optim.Adam(param_groups)
+        if dm_opt_params:
+            param_groups.append({"params": dm_opt_params, "lr": float(lr_dm)})
+        param_groups.append({"params": temporal_opt_params, "lr": float(lr_temporal)})
+        opt = torch.optim.Adam(param_groups)
 
-        # Static WFS in eval mode without detector noise
-        wfs_was_training = self.wfs.training
-        wfs_prev_noise = self.wfs.useNoise
-        self.wfs.eval()
-        self.wfs.useNoise = False
+        calibrated_noise = (n_photons is not None) or bool(use_calibrated_noise)
+        eff_n_phot = float(getattr(self.wfs, "Nphotons", 1e7)) if n_photons is None else float(n_photons)
+        eff_ron = float(getattr(self.wfs, "RON", 0.0)) if ron is None else float(ron)
+        if calibrated_noise and eff_n_phot <= 0.0:
+            raise ValueError(f"n_photons must be > 0, got {eff_n_phot}")
 
+        n_pix_total = float(T * frm_t.shape[1] * frm_t.shape[2])
+        frames_var = float(frm_t.detach().var().item())
+        hom_floor = max(float(pixel_var_eps), 1e-8 * max(frames_var, 1e-12))
+        sigma2_hom = (
+            max(float(noise_var), float(pixel_var_eps))
+            if noise_var is not None
+            else max(frames_var, hom_floor)
+        )
+
+        # CPU generator for deterministic cross-device (CPU/CUDA/MPS) MC sampling
         gen = None
         if seed is not None:
-            gen = torch.Generator(device=device)
-            gen.manual_seed(int(seed))
+            gen = torch.Generator(device="cpu").manual_seed(int(seed))
 
-        ref_pupil = self._ref_pupil_batched(chunk_size, dtype)
-        ref_opd = self._ref_opd_tensor(dtype)
+        wfs_prev_noise = self.wfs.useNoise
+        wfs_was_training = self.wfs.training
+        self.wfs.useNoise = False
+        self.wfs.eval()
 
-        losses = []
+        losses: list[float] = []
+        data_losses: list[float] = []
+        kl_losses: list[float] = []
+
         try:
-            for _ in range(int(n_iter)):
-                optimizer.zero_grad(set_to_none=True)
+            for it in range(int(n_iter)):
+                opt.zero_grad()
 
-                # Reparameterized draws for the full stream
-                if gen is not None:
-                    xi = torch.randn((T,), generator=gen, device=device, dtype=dtype)
-                else:
-                    xi = torch.randn((T,), device=device, dtype=dtype)
+                xi_samples = []
+                for _ in range(int(n_mc)):
+                    if gen is not None:
+                        xi_cpu = torch.randn((T,), generator=gen, dtype=dtype)
+                        xi_samples.append(xi_cpu.to(device=self.device, dtype=dtype))
+                    else:
+                        xi_samples.append(torch.randn((T,), device=self.device, dtype=dtype))
 
-                delay_line = DifferentiableDelayLine(D_max=D_max)
-                settling.reset()
-                iter_data_loss = 0.0
+                d_val, k_val, sq_err = self._split_graph_variational_backward(
+                    cmd_t,
+                    frm_t,
+                    schedule=schedule,
+                    delay_model=delay_model,
+                    engine=engine,
+                    m=m,
+                    raw_s=raw_s,
+                    raw_r=raw_r,
+                    xi_samples=xi_samples,
+                    epoch_bounds=epoch_bounds,
+                    chunk_slices=chunk_slices,
+                    eff_d_exp=eff_d_exp,
+                    use_subexp=use_subexp,
+                    bin_edges=bin_edges,
+                    calibrated_noise=calibrated_noise,
+                    eff_n_phot=eff_n_phot,
+                    eff_ron=eff_ron,
+                    sigma2_hom=sigma2_hom,
+                    pixel_var_eps=float(pixel_var_eps),
+                    kl_weight=float(kl_weight),
+                    rw_weight=float(rw_weight),
+                    rw_weights=rw_weights,
+                    command_sign=float(command_sign),
+                )
 
-                for start in range(0, T, chunk_size):
-                    end = min(start + chunk_size, T)
-                    L_c = end - start
+                opt.step()
 
-                    delay_line.detach_state()
-                    settling.detach_state()
+                # Update homoscedastic variance estimate OUTSIDE the chunk loop (chunk-invariant)
+                if not calibrated_noise and noise_var is None:
+                    step_mse = sq_err / (float(n_mc) * n_pix_total)
+                    sigma2_hom = max(0.5 * sigma2_hom + 0.5 * step_mse, hom_floor)
 
-                    s_c = F.softplus(raw_s[start:end]) + MeanRevertingDelay._SIGMA_EPS
-                    z_c = m[start:end] + s_c * xi[start:end]
-                    tau_c = delay_model.z_to_tau(z_c)
-
-                    # Step delay line and settling filter across chunk
-                    a_steps = []
-                    for i in range(L_c):
-                        c_t = cmds[start + i].unsqueeze(0)  # (1, totalAct)
-                        u_t = delay_line.step(c_t, tau_c[i])
-                        a_t = settling.step(u_t)
-                        a_steps.append(a_t.squeeze(0))
-                    a_chunk = torch.stack(a_steps, dim=0)  # (L_c, totalAct)
-
-                    # Build IF_k ONCE per epoch overlapped by this chunk
-                    chunk_epochs = epoch_ids[start:end]
-                    opd_parts = []
-                    i = 0
-                    while i < L_c:
-                        ek = chunk_epochs[i]
-                        j = i + 1
-                        while j < L_c and chunk_epochs[j] == ek:
-                            j += 1
-                        IF_k = schedule.build_epoch_if(ek)
-                        opd_parts.append(schedule.forward_epoch(ek, a_chunk[i:j], IF_k=IF_k))
-                        i = j
-                    opd_chunk = torch.cat(opd_parts, dim=0)  # (L_c, Nres, Nres)
-
-                    pred_chunk = self.wfs(command_sign * opd_chunk + ref_opd, pupil=ref_pupil)
-                    chunk_mse = (pred_chunk - obs[start:end]).pow(2).mean() / norm_energy
-                    weighted_mse = chunk_mse * (L_c / float(T))
-                    weighted_mse.backward()
-                    iter_data_loss += float(weighted_mse.detach().item())
-
-                # Exact closed-form AR(1) KL + random-walk smoothness prior
-                s_full = F.softplus(raw_s) + MeanRevertingDelay._SIGMA_EPS
-                reg_loss = torch.zeros((), device=device, dtype=dtype)
-                if kl_weight > 0.0:
-                    reg_loss = reg_loss + float(kl_weight) * delay_model.kl_divergence(m, s_full) / float(T)
-                if rw_weight > 0.0 and K > 1:
-                    reg_loss = reg_loss + float(rw_weight) * schedule.prior_loss(weights=rw_weights)
-                if reg_loss.requires_grad:
-                    reg_loss.backward()
-
-                optimizer.step()
-                losses.append(iter_data_loss + float(reg_loss.detach().item()))
+                tot_val = d_val + float(kl_weight) * k_val
+                losses.append(tot_val)
+                data_losses.append(d_val)
+                kl_losses.append(k_val)
+                if callback is not None:
+                    callback(it, tot_val, d_val, k_val)
         finally:
             self.wfs.useNoise = wfs_prev_noise
             if wfs_was_training:
@@ -797,234 +1368,299 @@ class DynamicTwinCalibrator:
             schedule.apply_to_dm(K - 1)
 
         with torch.no_grad():
-            s_final = F.softplus(raw_s) + MeanRevertingDelay._SIGMA_EPS
-            nodes, weights = _gh9_nodes_weights(device, dtype)
-            z_q = m.unsqueeze(-1) + math.sqrt(2.0) * s_final.unsqueeze(-1) * nodes
-            tau_hat = (weights * delay_model.z_to_tau(z_q)).sum(dim=-1)
+            s_final = (F.softplus(raw_s) + 1e-4).detach().clone()
+            r_final = (0.999 * torch.tanh(raw_r)).detach().clone() if T > 1 else raw_r.detach().clone()
+            tau_hat = delay_model.z_to_delay(m).detach().clone()
             mu_tau_t, sigma_tau_t = delay_moments_from_latent(
-                delay_model.mu_z, delay_model.stationary_std, tau_max_val
+                delay_model.mu_z,
+                delay_model.stationary_std,
+                tau_max=delay_model.tau_max,
+                tau_min=delay_model.tau_min,
+            )
+            tau_rise_out = (
+                schedule.get_epoch_values("tau_rise").detach().clone()
+                if "tau_rise" in schedule.epoch_params
+                else engine.tau_rise.detach().clone()
             )
 
         return VariationalFitResult(
             losses=losses,
+            data_losses=data_losses,
+            kl_losses=kl_losses,
             schedule=schedule,
             delay_model=delay_model,
-            settling=settling,
+            engine=engine,
             m=m.detach().clone(),
-            s=s_final.detach().clone(),
-            tau_hat=tau_hat.detach().clone(),
+            s=s_final,
+            r=r_final,
+            tau_hat=tau_hat,
             mu_tau=float(mu_tau_t.item()),
-            alpha=float(delay_model.alpha.item()),
             sigma_tau=float(sigma_tau_t.item()),
-            beta=settling.beta.detach().clone(),
+            alpha=float(delay_model.alpha.detach().item()),
+            tau_rise=tau_rise_out,
+        )
+
+    def _normalize_basis_matrix(self, mat: torch.Tensor, expected_cols: int, name: str, dtype) -> torch.Tensor:
+        """Normalize an actuator basis matrix to shape ``(totalAct, expected_cols)``."""
+        total_act = int(self.dm.totalAct.item())
+        t = mat.to(device=self.device, dtype=dtype)
+        if t.ndim != 2:
+            raise ValueError(f"{name} must be 2-D, got shape {tuple(t.shape)}")
+        if t.shape == (total_act, expected_cols):
+            return t
+        if t.shape == (expected_cols, total_act):
+            return t.T
+        raise ValueError(
+            f"{name} must have shape ({total_act}, {expected_cols}) or ({expected_cols}, {total_act}), "
+            f"got {tuple(t.shape)}"
         )
 
     def fit_lag_demodulated(
         self,
         H_obs,
-        probe_modes,
+        probe_modes: torch.Tensor,
         *,
-        active_params=None,
-        tau_max: float | None = None,
-        loop_step_offset: int = 1,
-        init_mu_tau: float | None = None,
-        init_sigma_z: float = 0.2,
-        init_beta: float = 0.9,
-        fit_settling: bool = False,
+        G_z: torch.Tensor | None = None,
+        M2C: torch.Tensor | None = None,
+        active_params: Sequence[str] | None = None,
+        per_actuator: bool = False,
+        tau_min: float = 0.0,
+        tau_max: float = 4.0,
+        init_mu_tau: float = 1.0,
+        init_sigma_z: float = 0.25,
+        init_tau_rise: float = 0.3,
+        fit_tau_rise: bool = True,
+        d_exp: float | None = None,
+        row_lags: torch.Tensor | None = None,
+        loop_step_offset: int = 0,
         fit_optical_gain: bool = True,
+        assumed_alpha: float = 0.8,
+        max_iv_rank: int = 48,
+        batch_size: int = 30,
         n_iter: int = 120,
         lr_dm: float = 1e-2,
         lr_temporal: float = 5e-2,
         lr_gain: float = 5e-2,
         rw_weight: float = 0.0,
-        anchor_raw=None,
-        batch_size: int = 30,
+        anchor_raw: dict[str, torch.Tensor] | None = None,
         apply_to_dm: bool = True,
-    ):
-        """Fit DM epoch parameters, ``(mu_tau, sigma_tau)``, ``beta``, and
-        per-probe optical gains against empirical lagged probe responses ``H_obs``.
+        callback=None,
+    ) -> LagDemodFitResult:
+        """Fit DM geometry, optical gains, fractional delay moments, and actuator
+        rise time from closed-loop probe lag cross-correlations via SVD-reduced
+        instrumental variables (Path B).
 
-        Parameters
-        ----------
-        H_obs : torch.Tensor
-            Empirical lagged response of shape ``(L_max + 1, nProbes, Ndet, Ndet)``
-            from :class:`ProbeLagAccumulator`.
-        probe_modes : torch.Tensor
-            Probe-to-actuator matrix ``P`` of shape ``(totalAct, nProbes)``.
-        active_params : sequence of str, optional
-            DM parameters to optimize. Defaults to relay geometry +
-            ``mechCoupling`` (freezing global ``sign`` when
-            ``fit_optical_gain=True`` to avoid stroke/gain degeneracy).
-        tau_max : float, optional
-            Upper delay bound in frames (defaults to ``max(L_max - loop_step_offset, 1.0)``).
-        loop_step_offset : int, optional
-            Frame offset between command issuance and first sensed detector
-            frame (default ``1`` for standard AO closed-loop timing).
-        init_mu_tau : float, optional
-            Initial delay mean in frames. Estimated automatically from the
-            lag-energy centroid of ``H_obs`` when ``None``.
-        init_sigma_z : float, optional
-            Initial marginal latent delay std (default ``0.2``).
-        init_beta : float, optional
-            Initial DM settling rate (default ``0.9``; fixed at ``1.0`` when
-            ``fit_settling=False``).
-        fit_settling : bool, optional
-            Whether to jointly fit DM settling ``beta`` (default ``False``).
-        fit_optical_gain : bool, optional
-            Whether to fit positive per-probe optical-gain scalars ``g_j``
-            (default ``True``).
-        n_iter : int, optional
-            Number of Adam iterations (default ``120``).
-        lr_dm, lr_temporal, lr_gain : float, optional
-            Per-group Adam learning rates.
-        rw_weight : float, optional
-            Anchor smoothness penalty ``rw_weight * sum ||theta - anchor||^2``
-            toward ``anchor_raw`` (previous epoch's raw DM parameters).
-        anchor_raw : dict[str, torch.Tensor], optional
-            Previous epoch's raw DM parameters in native scaled space.
-        batch_size : int, optional
-            Batch size passed to ``wfs.BuildInteractionMatrix`` (default ``30``).
-        apply_to_dm : bool, optional
-            If ``True`` (default), copy fitted parameters onto ``self.dm``.
+        Accepts either a :class:`ProbeLagAccumulator` (automatically extracting
+        both ``H_obs`` and ``G_z`` when present) or raw ``H_obs`` tensor
+        ``(L_max + 1, n_probes, H_det, W_det)`` with optional ``G_z``
+        ``(L_max + 1, n_modes, n_probes)`` and modal basis ``M2C``
+        ``(totalAct, n_modes)``.
 
-        Returns
-        -------
-        LagDemodFitResult
+        Forms the exact closed-loop effective actuator impulse response
+        :math:`G_c(d) = \\delta_{d,0} P + M_{2C} G_z(d)`, compresses the
+        stacked spatial basis ``[G_c(0), ..., G_c(L_max)]`` via detached
+        truncated SVD (rank ``r <= min(totalAct, (L_max + 1)*n_probes, max_iv_rank)``),
+        evaluates ``self.wfs.BuildInteractionMatrix`` on only the ``r`` basis
+        modes (preserving autograd wrt ``IF_0``), reconstructs ``D_c(d)``, and
+        convolves with the row-resolved expected ZOH + rolling-shutter lag
+        kernel :math:`\\bar{h}(m, y)`.
         """
+        if isinstance(H_obs, ProbeLagAccumulator):
+            if G_z is None:
+                G_z = H_obs.estimate_modal_covariance()
+            H_obs = H_obs.estimate()
+
+        if not torch.is_tensor(H_obs) or H_obs.ndim != 4:
+            raise ValueError(
+                f"H_obs must have shape (L_max + 1, n_probes, H_det, W_det), "
+                f"got {tuple(H_obs.shape) if torch.is_tensor(H_obs) else type(H_obs).__name__}"
+            )
+        if not (0.0 <= tau_min < tau_max):
+            raise ValueError(f"Expected 0 <= tau_min < tau_max, got tau_min={tau_min}, tau_max={tau_max}")
+        if not (tau_min < init_mu_tau < tau_max):
+            raise ValueError(
+                f"init_mu_tau ({init_mu_tau}) must lie strictly inside (tau_min={tau_min}, tau_max={tau_max})."
+            )
+        if not (0.0 <= assumed_alpha < 1.0):
+            raise ValueError(f"assumed_alpha must lie in [0, 1), got {assumed_alpha}")
+        if max_iv_rank < 1:
+            raise ValueError(f"max_iv_rank must be >= 1, got {max_iv_rank}")
+
         dtype = self.dm._dtype
-        device = self.device
-        H_target = H_obs.to(device=device, dtype=dtype)
-        P = probe_modes.to(device=device, dtype=dtype)
-        if H_target.ndim != 4:
-            raise ValueError(
-                f"H_obs must have shape (L_max + 1, nProbes, Ndet, Ndet), got {tuple(H_target.shape)}"
-            )
-        L_bins, n_probes, H_det, W_det = H_target.shape
+        H_t = H_obs.detach().to(device=self.device, dtype=dtype)
+        L_bins, n_probes, H_det, W_det = H_t.shape
         L_max = L_bins - 1
-        if P.ndim != 2 or P.shape[1] != n_probes:
-            raise ValueError(
-                f"probe_modes must have shape (totalAct, {n_probes}), got {tuple(P.shape)}"
-            )
+        total_act = int(self.dm.totalAct.item())
 
-        if active_params is None:
-            dm_active = (
-                "rotationAngle",
-                "shiftX",
-                "shiftY",
-                "radialScaling",
-                "tangentialScaling",
-                "anamorphosisAngle",
-                "mechCoupling",
-            )
-        else:
-            dm_active = tuple(p for p in active_params if p != "beta")
+        P = self._normalize_basis_matrix(probe_modes, n_probes, "probe_modes", dtype)  # (totalAct, n_probes)
 
-        schedule = DMEpochSchedule(self.dm, num_epochs=1, active_params=dm_active)
-
-        tau_max_val = (
-            float(max(L_max - loop_step_offset, 1.0)) if tau_max is None else float(tau_max)
-        )
-        if init_mu_tau is None:
-            # Estimate initial lag centroid from H_obs energy for lags >= loop_step_offset
-            valid_H = H_target[loop_step_offset:]
-            energies = valid_H.pow(2).sum(dim=(1, 2, 3))
-            if energies.sum().item() > 0:
-                lags = torch.arange(energies.shape[0], device=device, dtype=dtype)
-                centroid = float(((lags * energies).sum() / energies.sum()).item())
+        # Build closed-loop effective actuator impulse response G_c: (L_bins, totalAct, n_probes)
+        if G_z is not None:
+            G_z_t = G_z.detach().to(device=self.device, dtype=dtype)
+            if G_z_t.ndim != 3 or G_z_t.shape[0] != L_bins or G_z_t.shape[2] != n_probes:
+                raise ValueError(
+                    f"G_z must have shape ({L_bins}, n_modes, {n_probes}), got {tuple(G_z_t.shape)}"
+                )
+            n_modes = G_z_t.shape[1]
+            if M2C is None:
+                if n_modes == n_probes:
+                    M2C_t = P
+                else:
+                    raise ValueError(
+                        f"M2C must be provided when G_z has n_modes={n_modes} != n_probes={n_probes}."
+                    )
             else:
-                centroid = 0.5 * tau_max_val
-            init_mu_tau_val = min(max(centroid, 0.1 * tau_max_val), 0.9 * tau_max_val)
+                M2C_t = self._normalize_basis_matrix(M2C, n_modes, "M2C", dtype)
+            G_c = torch.einsum("am,dmp->dap", M2C_t, G_z_t)
+            G_c[0] = G_c[0] + P
         else:
-            init_mu_tau_val = float(init_mu_tau)
+            G_c = torch.zeros((L_bins, total_act, n_probes), device=self.device, dtype=dtype)
+            G_c[0] = P
 
-        p_init = min(max(init_mu_tau_val / tau_max_val, 1e-4), 1.0 - 1e-4)
-        mu_z = nn.Parameter(torch.tensor(math.log(p_init / (1.0 - p_init)), device=device, dtype=dtype))
-        raw_sigma_z = nn.Parameter(
-            torch.tensor(_inv_softplus(max(float(init_sigma_z) - 1e-6, 1e-6)), device=device, dtype=dtype)
+        # Detached truncated SVD spatial basis compression on CPU (MPS-safe, float64-exact)
+        G_stack_cpu = G_c.permute(1, 0, 2).reshape(total_act, L_bins * n_probes).detach().cpu()
+        U_cpu, S_cpu, Vh_cpu = torch.linalg.svd(G_stack_cpu, full_matrices=False)
+        max_r = min(int(U_cpu.shape[1]), int(max_iv_rank))
+        if S_cpu.numel() > 0 and float(S_cpu[0]) > 0.0:
+            sig_r = int((S_cpu > 1e-12 * S_cpu[0]).sum().item())
+            r_iv = max(1, min(max_r, sig_r))
+        else:
+            r_iv = max(1, max_r)
+        U_r = U_cpu[:, :r_iv].to(device=self.device, dtype=dtype)  # (totalAct, r_iv)
+        C_r = (
+            (S_cpu[:r_iv].unsqueeze(-1) * Vh_cpu[:r_iv, :])
+            .reshape(r_iv, L_bins, n_probes)
+            .to(device=self.device, dtype=dtype)
+        )  # (r_iv, L_bins, n_probes)
+
+        # Row-resolved rolling-shutter lags (auto-inferred from self.wfs when active)
+        eff_d_exp = float(getattr(self.wfs, "d_exp", 1.0)) if d_exp is None else float(d_exp)
+        if row_lags is not None:
+            eff_row_lags = (
+                row_lags.detach().to(device=self.device, dtype=dtype).reshape(-1)
+                if torch.is_tensor(row_lags)
+                else torch.tensor(row_lags, device=self.device, dtype=dtype).reshape(-1)
+            )
+        elif self._wfs_rolling_active():
+            eff_row_lags = self.wfs.row_skew_lags(
+                H_det=H_det, device=self.device, dtype=dtype
+            ).detach()
+        else:
+            eff_row_lags = None
+
+        params_list = self.DEFAULT_ACTIVE_PARAMS if active_params is None else tuple(active_params)
+        schedule = DMEpochSchedule(
+            self.dm,
+            num_epochs=1,
+            active_params=params_list,
+            per_actuator=per_actuator,
         )
 
-        if fit_settling:
-            b_clamped = min(max(float(init_beta), 1e-4), 1.0 - 1e-4)
-            logit_beta = nn.Parameter(
-                torch.tensor(math.log(b_clamped / (1.0 - b_clamped)), device=device, dtype=dtype)
+        p0 = (float(init_mu_tau) - float(tau_min)) / (float(tau_max) - float(tau_min))
+        mu_z = torch.tensor(math.log(p0 / (1.0 - p0)), device=self.device, dtype=dtype, requires_grad=True)
+        raw_sigma_z = torch.tensor(
+            _inv_softplus(max(float(init_sigma_z) - 1e-4, 1e-4)),
+            device=self.device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        if fit_tau_rise:
+            raw_tau_rise = torch.tensor(
+                _inv_softplus(max(float(init_tau_rise), 1e-4)),
+                device=self.device,
+                dtype=dtype,
+                requires_grad=True,
             )
         else:
-            logit_beta = None
+            raw_tau_rise = None
+            fixed_tau_rise = torch.tensor(float(init_tau_rise), device=self.device, dtype=dtype)
 
         if fit_optical_gain:
-            raw_gains = nn.Parameter(
-                torch.full((n_probes,), _inv_softplus(1.0 - 1e-6), device=device, dtype=dtype)
-            )
+            log_gains = torch.zeros(n_probes, device=self.device, dtype=dtype, requires_grad=True)
         else:
-            raw_gains = None
-
-        target_norm2 = H_target.pow(2).sum().detach().clamp_min(1e-12)
-        ref_pupil = self._ref_pupil_batched(n_probes, dtype)
-        ref_opd = self._ref_opd_tensor(dtype)
+            log_gains = None
 
         param_groups = []
-        dm_params = list(schedule.parameters())
-        if dm_params:
-            param_groups.append({"params": dm_params, "lr": lr_dm})
+        dm_params_list = list(schedule.parameters())
+        if dm_params_list:
+            param_groups.append({"params": dm_params_list, "lr": float(lr_dm)})
         temp_params = [mu_z, raw_sigma_z]
-        if logit_beta is not None:
-            temp_params.append(logit_beta)
-        param_groups.append({"params": temp_params, "lr": lr_temporal})
-        if raw_gains is not None:
-            param_groups.append({"params": [raw_gains], "lr": lr_gain})
-        optimizer = torch.optim.Adam(param_groups)
+        if raw_tau_rise is not None:
+            temp_params.append(raw_tau_rise)
+        param_groups.append({"params": temp_params, "lr": float(lr_temporal)})
+        if log_gains is not None:
+            param_groups.append({"params": [log_gains], "lr": float(lr_gain)})
+        opt = torch.optim.Adam(param_groups)
 
-        wfs_was_training = self.wfs.training
+        # Normalize loss scale by H_obs energy so Adam step sizes are independent of WFS flux units
+        h_scale = float(H_t.pow(2).mean().clamp_min(1e-18).item())
+        ref_opd = self._ref_opd_tensor(dtype)
+        ref_pupil = self._ref_pupil_batched(r_iv, dtype)
+
         wfs_prev_noise = self.wfs.useNoise
-        self.wfs.eval()
+        wfs_was_training = self.wfs.training
         self.wfs.useNoise = False
+        self.wfs.eval()
 
-        losses = []
+        losses: list[float] = []
         try:
-            for _ in range(int(n_iter)):
-                optimizer.zero_grad(set_to_none=True)
+            for it in range(int(n_iter)):
+                opt.zero_grad()
 
-                IF_0 = schedule.build_epoch_if(0)
-                modes = torch.einsum("mc,cwh->mwh", P.T, IF_0)
+                IF_0 = schedule.build_epoch_if(0)  # (totalAct, Nres, Nres)
+                basis_opds = torch.einsum("cr,chw->rhw", U_r, IF_0)  # (r_iv, Nres, Nres)
                 self.wfs.BuildInteractionMatrix(
-                    modes,
+                    basis_opds,
                     pupil=ref_pupil,
                     batch_size=batch_size,
                     opdOffset=ref_opd,
                 )
-                D_probe = self.wfs.iMat.reshape(n_probes, H_det, W_det)
+                iMat_basis = self.wfs.iMat.reshape(r_iv, H_det, W_det)  # safe even when r_iv == 1
+                D_c = torch.einsum("rdp,rhw->dphw", C_r, iMat_basis)  # (L_bins, n_probes, H_det, W_det)
 
-                if raw_gains is not None:
-                    gains = F.softplus(raw_gains) + 1e-6
-                    scaled_D = gains.view(n_probes, 1, 1) * D_probe
-                else:
-                    scaled_D = D_probe
-
-                sig_z = F.softplus(raw_sigma_z) + 1e-6
-                beta_val = torch.sigmoid(logit_beta) if logit_beta is not None else None
+                sig_z_marg = F.softplus(raw_sigma_z) + 1e-4
+                tau_rise_t = F.softplus(raw_tau_rise) if raw_tau_rise is not None else fixed_tau_rise
                 h_bar = expected_lag_kernel(
                     mu_z,
-                    sig_z,
-                    beta_val,
-                    tau_max=tau_max_val,
+                    sig_z_marg,
+                    tau_rise_t,
+                    tau_min=float(tau_min),
+                    tau_max=float(tau_max),
                     L_max=L_max,
-                    loop_step_offset=loop_step_offset,
-                )  # (L_max + 1,)
+                    d_exp=eff_d_exp,
+                    loop_step_offset=int(loop_step_offset),
+                    row_lags=eff_row_lags,
+                )
+                if eff_row_lags is None:
+                    h_bcast = h_bar.view(L_bins, 1, 1, 1)
+                else:
+                    h_bcast = h_bar.unsqueeze(1)  # (L_bins, 1, H_det, 1)
 
-                H_pred = h_bar.view(L_bins, 1, 1, 1) * scaled_D.unsqueeze(0)
-                loss = (H_pred - H_target).pow(2).sum() / target_norm2
+                # Causal lag convolution: H_pred[ell] = sum_{m=0}^{ell} h_bar[m] * D_c[ell - m]
+                H_slices = []
+                for ell in range(L_bins):
+                    d_rev = torch.flip(D_c[: ell + 1], dims=(0,))
+                    H_slices.append((h_bcast[: ell + 1] * d_rev).sum(dim=0))
+                H_pred = torch.stack(H_slices, dim=0)  # (L_bins, n_probes, H_det, W_det)
 
-                if rw_weight > 0.0 and anchor_raw is not None:
-                    anchor_pen = torch.zeros((), device=device, dtype=dtype)
+                if log_gains is not None:
+                    H_pred = torch.exp(log_gains).view(1, n_probes, 1, 1) * H_pred
+
+                loss = (H_pred - H_t).pow(2).mean() / h_scale
+                if float(rw_weight) > 0.0 and anchor_raw is not None:
+                    reg = torch.zeros((), device=self.device, dtype=dtype)
                     for name, param in schedule.epoch_params.items():
                         if name in anchor_raw:
-                            anc = anchor_raw[name].to(device=device, dtype=dtype)
-                            anchor_pen = anchor_pen + (param[0] - anc).pow(2).sum()
-                    loss = loss + float(rw_weight) * anchor_pen
+                            anc = anchor_raw[name].to(device=self.device, dtype=dtype)
+                            reg = reg + (param[0] - anc).pow(2).sum()
+                    loss = loss + float(rw_weight) * reg
 
                 loss.backward()
-                optimizer.step()
-                losses.append(float(loss.detach().item()))
+                opt.step()
+                loss_val = float(loss.detach().item())
+                losses.append(loss_val)
+                if callback is not None:
+                    callback(it, loss_val)
         finally:
             self.wfs.useNoise = wfs_prev_noise
             if wfs_was_training:
@@ -1034,31 +1670,41 @@ class DynamicTwinCalibrator:
             schedule.apply_to_dm(0)
 
         with torch.no_grad():
-            sig_z_final = F.softplus(raw_sigma_z) + 1e-6
-            beta_final = torch.sigmoid(logit_beta) if logit_beta is not None else None
+            sig_z_marg_final = F.softplus(raw_sigma_z) + 1e-4
+            sig_z_innov_final = sig_z_marg_final * math.sqrt(max(1.0 - float(assumed_alpha) ** 2, 1e-12))
+            tau_rise_final = F.softplus(raw_tau_rise) if raw_tau_rise is not None else fixed_tau_rise
+            mu_tau_t, sigma_tau_t = delay_moments_from_latent(
+                mu_z, sig_z_marg_final, tau_max=float(tau_max), tau_min=float(tau_min)
+            )
             kernel_final = expected_lag_kernel(
                 mu_z,
-                sig_z_final,
-                beta_final,
-                tau_max=tau_max_val,
+                sig_z_marg_final,
+                tau_rise_final,
+                tau_min=float(tau_min),
+                tau_max=float(tau_max),
                 L_max=L_max,
-                loop_step_offset=loop_step_offset,
+                d_exp=eff_d_exp,
+                loop_step_offset=int(loop_step_offset),
+                row_lags=eff_row_lags,
             )
-            mu_tau_t, sigma_tau_t = delay_moments_from_latent(mu_z, sig_z_final, tau_max_val)
             gains_final = (
-                F.softplus(raw_gains) + 1e-6
-                if raw_gains is not None
-                else torch.ones(n_probes, device=device, dtype=dtype)
+                torch.exp(log_gains)
+                if log_gains is not None
+                else torch.ones(n_probes, device=self.device, dtype=dtype)
             )
 
+        sig_innov_f = float(sig_z_innov_final.item())
         return LagDemodFitResult(
             losses=losses,
             schedule=schedule,
             mu_z=float(mu_z.item()),
-            sigma_z=float(sig_z_final.item()),
+            sigma_z_marginal=float(sig_z_marg_final.item()),
+            sigma_z_innov=sig_innov_f,
+            sigma_z=sig_innov_f,
+            assumed_alpha=float(assumed_alpha),
             mu_tau=float(mu_tau_t.item()),
             sigma_tau=float(sigma_tau_t.item()),
-            beta=float(beta_final.item()) if beta_final is not None else 1.0,
+            tau_rise=float(tau_rise_final.item()),
             optical_gains=gains_final.detach().clone(),
             kernel=kernel_final.detach().clone(),
         )
@@ -1128,19 +1774,23 @@ class DynamicTwinCalibrator:
         probe_modes,
         M2C,
         *,
+        G_z: torch.Tensor | None = None,
         reset_accumulator: bool = False,
         batch_size: int = 30,
         **fit_kwargs,
-    ):
+    ) -> LagDemodFitResult:
         """Run one online closed-loop calibration epoch and hot-swap ``R_k``.
 
-        Reads ``H_obs`` from a :class:`ProbeLagAccumulator` (or accepts a tensor
-        directly), runs :meth:`fit_lag_demodulated` anchored to the previous
-        epoch's fitted DM state, syncs the updated DM parameters onto
-        ``self.dm``, and rebuilds ``self.wfs.reconstructionMatrix`` online.
+        Reads ``H_obs`` (and ``G_z`` when recorded) from a
+        :class:`ProbeLagAccumulator` (or accepts tensors directly), runs
+        :meth:`fit_lag_demodulated` anchored to the previous epoch's fitted DM
+        state, syncs the updated DM parameters onto ``self.dm``, and rebuilds
+        ``self.wfs.reconstructionMatrix`` online.
         """
         if isinstance(H_or_accumulator, ProbeLagAccumulator):
             H_obs = H_or_accumulator.estimate()
+            if G_z is None:
+                G_z = H_or_accumulator.estimate_modal_covariance()
             acc = H_or_accumulator
         else:
             H_obs = H_or_accumulator
@@ -1149,8 +1799,9 @@ class DynamicTwinCalibrator:
         fit_kwargs.setdefault("anchor_raw", self._last_anchor_raw)
         fit_kwargs["apply_to_dm"] = True
         fit_kwargs.setdefault("batch_size", batch_size)
+        fit_kwargs.setdefault("M2C", M2C)
 
-        result = self.fit_lag_demodulated(H_obs, probe_modes, **fit_kwargs)
+        result = self.fit_lag_demodulated(H_obs, probe_modes, G_z=G_z, **fit_kwargs)
         self._last_anchor_raw = {
             name: param[0].detach().clone()
             for name, param in result.schedule.epoch_params.items()
@@ -1167,6 +1818,7 @@ class DynamicTwinCalibrator:
 __all__ = [
     "delay_moments_from_latent",
     "expected_lag_kernel",
+    "cancel_probe_pol",
     "ProbeLagAccumulator",
     "VariationalFitResult",
     "LagDemodFitResult",

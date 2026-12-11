@@ -24,6 +24,7 @@ from .Temporal import (
 )
 from .DynamicTwinCalibrator import (
     expected_lag_kernel,
+    cancel_probe_pol,
     ProbeLagAccumulator,
     DynamicTwinCalibrator,
 )

@@ -119,21 +119,27 @@ images taken while poking the DM. See their API documentation in
 
 ## Dynamic twin calibration and online reconstructor refresh
 
-When DM alignment drifts over time or subsystem latency is fractional and stochastic,
+When DM alignment drifts over time, subsystem latency is fractional and stochastic, or
+the WFS uses an sCMOS rolling shutter,
 {class}`~AI4AO.DynamicTwinCalibrator.DynamicTwinCalibrator` extends static twin calibration
-with two modes:
+with two complementary paths:
 
-- `fit_stream_variational` jointly recovers epoch-scheduled DM geometry, actuator settling
-  `beta`, and an AR(1) stochastic delay law from unsettled turbulence-free command/frame
-  streams.
-- `ProbeLagAccumulator` + `fit_lag_demodulated` / `step_online` demodulates white modal
-  dither probes during closed-loop operation and refreshes `wfs.reconstructionMatrix`
-  online without pausing the loop.
+- **Path A (`fit_stream_variational`)** jointly recovers epoch-scheduled DM geometry,
+  continuous-time ZOH actuator dynamics (`MarkovZOHActuatorEngine`, e.g. `tau_rise`),
+  and a causal AR(1) stochastic delay law (`DropStaleRTCDelay`) from unsettled
+  turbulence-free command/frame streams using tridiagonal Markov Gaussian posteriors
+  `(m, s, r)`, calibrated Poisson + read-out noise ELBO weighting, and Split-Graph
+  Adjoint Chunking.
+- **Path B (`ProbeLagAccumulator` + `cancel_probe_pol` + `fit_lag_demodulated` /
+  `step_online`)** demodulates white modal dither probes alongside closed-loop modal
+  command-probe covariances `G_z(d)`, removes closed-loop integrator rebound bias via
+  SVD-reduced instrumental variables and row-resolved rolling-shutter lag kernels, and
+  refreshes `wfs.reconstructionMatrix` online without pausing the loop.
 
 ```python
 from AI4AO import (
-    DifferentiableDelayLine,
     DynamicTwinCalibrator,
+    MarkovZOHActuatorEngine,
     ProbeLagAccumulator,
 )
 
@@ -148,23 +154,32 @@ dm_truth = DeformableMirror(
 dm_dyn = DeformableMirror(dyn_wfs_p, dyn_dm_p, device).eval()
 M2C_dyn = dm_dyn.MakeZernikeM2C(4)
 
-acc = ProbeLagAccumulator(L_max=4, n_probes=4, frame_shape=(wfs_dyn.Ndet, wfs_dyn.Ndet),
-                          probe_std=0.1, command_sign=1.0, device=device)
-dline = DifferentiableDelayLine(D_max=6)
+acc = ProbeLagAccumulator(
+    L_max=4, n_probes=4, n_modes=4, frame_shape=(wfs_dyn.Ndet, wfs_dyn.Ndet),
+    probe_std=0.1, command_sign=1.0, device=device,
+)
+engine = MarkovZOHActuatorEngine(
+    total_act=int(dm_truth.totalAct.item()), tau_rise=0.4, device=device,
+)
 with torch.no_grad():
     for _ in range(40):
         probe = 0.1 * torch.randn(1, 4, device=device)
-        delayed = dline.step(probe @ M2C_dyn.T, tau=1.3)
-        acc.update(wfs_dyn(dm_truth(delayed)), probe)
+        a_eff = engine.step(probe @ M2C_dyn.T, delay=1.3).a_exp_mean
+        acc.update(wfs_dyn(dm_truth(a_eff)), probe)
 
 dyn_cal = DynamicTwinCalibrator(wfs_dyn, dm_dyn, device)
 res = dyn_cal.step_online(
     acc, M2C_dyn, M2C_dyn,
     active_params=("rotationAngle",),
+    tau_min=0.5,
+    tau_max=3.5,
     loop_step_offset=0,
     n_iter=25,
 )
-print(f"fitted rotation={dm_dyn.GetMisreg()[0]['rotationAngle']:.2f} deg, "
-      f"mu_tau={res.mu_tau:.2f} frames, R shape={tuple(res.reconstruction_matrix.shape)}")
+print(
+    f"fitted rotation={dm_dyn.GetMisreg()[0]['rotationAngle']:.2f} deg, "
+    f"mu_tau={res.mu_tau:.2f} frames, tau_rise={res.tau_rise:.2f} frames, "
+    f"R shape={tuple(res.reconstruction_matrix.shape)}"
+)
 ```
 

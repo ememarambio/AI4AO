@@ -144,6 +144,12 @@ def catmull_rom_weights(u):
     -------
     torch.Tensor
         Weight tensor of shape ``(*S, 4)`` summing identically to ``1``.
+
+    Examples
+    --------
+    >>> from AI4AO.Temporal import catmull_rom_weights
+    >>> [round(v, 4) + 0.0 for v in catmull_rom_weights(0.0).tolist()]
+    [0.0, 1.0, 0.0, 0.0]
     """
     if not torch.is_tensor(u):
         u = torch.as_tensor(u, dtype=torch.get_default_dtype())
