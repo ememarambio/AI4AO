@@ -8,7 +8,6 @@ import torch.nn.functional as F  # type: ignore[import]
 
 from .TorchPropagator import WFS
 from .Utils import CenterCrop, MakePupil
-from .paths import ensure_parent
 
 _RAD2ARCSEC = 180.0 * 3600.0 / math.pi
 _MAX_MFT_WORKSPACE_BYTES = 256 * 1024 * 1024
@@ -116,13 +115,14 @@ class ShackHartmannWFS(WFS):
 
     Follows AI4AO's pure frame-based ``WFS`` contract: ``forward(opd, pupil)``
     and ``Propagator(opd, pupil)`` always return flux-normalized 2D detector
-    spot-array frames of shape ``(B, Npix, Npix)`` (or ``(B, Nwave, Npix, Npix)``
-    when ``collapse_wvl=False``), propagating all batch elements, wavelengths,
-    and ``nSubap x nSubap`` lenslets via an exact 4-GEMM Nyquist Matrix Fourier
+    spot-array frames of shape ``(B, Ndet, Ndet)`` (``Ndet = Npix // detectorBinning``,
+    or ``(B, Nwave, Ndet, Ndet)`` when ``collapse_wvl=False``), propagating all
+    batch elements, scene sources (``AddCompanions``), wavelengths, and
+    ``nSubap x nSubap`` lenslets via an exact 4-GEMM Nyquist Matrix Fourier
     Transform (``(n_eff, 2 * n_eff)``) with closed-form real Dirichlet detector
     pixel integration (``torch.sinc``), straight-through non-negative flooring,
-    automatic per-subaperture wide-FoV upsampling, and workspace-bounded
-    subaperture tile chunking.
+    8-connected mask-edge linear OPD extrapolation, automatic per-subaperture
+    wide-FoV upsampling, and workspace-bounded subaperture tile chunking.
 
     Subaperture angular scale on the detector is configured via one of five
     mutually exclusive specifications in ``WFSParams``:
@@ -149,6 +149,19 @@ class ShackHartmannWFS(WFS):
     torch.Size([2, 24, 24])
     """
 
+    pupil_plane_grid = False
+
+    def _InitFrameSize(self, ParamsDict):
+        """Resolve Shack-Hartmann's unbinned square detector grid ``Npix``
+        prior to ``WFS.__init__`` ``detectorBinning`` validation."""
+        n_subap = int(ParamsDict["nSubap"])
+        n_pix_per_subap = int(ParamsDict["nPixPerSubap"])
+        n_pix = int(ParamsDict.get("Npix", n_subap * n_pix_per_subap))
+        if n_pix <= 0:
+            raise ValueError(f"Npix must be positive, got {n_pix}")
+        self.Npix = n_pix
+        return n_pix
+
     def __init__(self, ParamsDict, device, misreg=None, per_subap_calibration=False):
         """
         Parameters
@@ -163,7 +176,8 @@ class ShackHartmannWFS(WFS):
             ``pixelScale`` (``arcsec / px``), ``subapFoV_arcsec`` (``arcsec``),
             or both ``f_lenslet`` (m) and ``pixelSize`` (m). Optional keys:
             ``centralObstruction`` (default ``0.0``), ``Npix`` (default
-            ``nSubap * nPixPerSubap``), ``spotCrosstalk`` (default ``False``),
+            ``nSubap * nPixPerSubap``), ``detectorBinning`` (positive integer
+            dividing ``Npix``, default ``1``), ``spotCrosstalk`` (default ``False``),
             ``lightThreshold`` (default ``0.5``), ``validSubaps`` (boolean
             mask of shape ``(nSubap, nSubap)``), ``centroidThreshold``
             (default ``None``), ``centroidSoftness`` (default ``50.0``),
@@ -359,7 +373,11 @@ class ShackHartmannWFS(WFS):
         self.pupil_centers = np.array(
             [[self.Npix // 2, self.Npix // 2]], dtype=np.int32
         )
-        self.extract_crop_base = self.N_mla
+        self.extract_crop_base = (
+            self.N_mla // self.detector_binning
+            if self.N_mla % self.detector_binning == 0
+            else self.N_mla / self.detector_binning
+        )
 
         # Unit-scaled learnable MLA-to-detector geometric misregistration
         # parameters (mirroring DeformableMirror's O(1) parameterization).
@@ -759,6 +777,57 @@ class ShackHartmannWFS(WFS):
 
         self._RebuildAfterSet()
 
+    def _extrapolate_opd_mask_edges(self, opd, amp):
+        """Vectorized 8-connected 1-pixel linear OPD extrapolation onto strictly
+        zero-amplitude (``amp == 0``) exterior pixels prior to spatial interpolation.
+
+        For exterior pixels adjacent (across all 8 cardinal and diagonal offsets)
+        to illuminated support ``S = (amp.detach() > 0)``, populates OPD with the
+        mean of ``2 * P1 - P2`` over all directions where both 1-step (``P1``) and
+        2-step (``P2``) neighbors lie inside ``S``, falling back to the mean of
+        1-step interior neighbors when no 2-step pair exists. Purely linear in
+        ``opd`` (:math:`C^\\infty` Jacobian) and a fast no-op when ``amp > 0``
+        everywhere (preserving smooth :func:`MakeSpiderPupil` gradients).
+        """
+        S = amp.detach() > 0
+        if bool(S.all()) or not bool(S.any()):
+            return opd
+
+        H, W = opd.shape[-2], opd.shape[-1]
+        opd_pad = F.pad(opd, (2, 2, 2, 2))
+        s_pad = F.pad(S.to(dtype=opd.dtype), (2, 2, 2, 2), value=0.0)
+
+        lin_sum = torch.zeros_like(opd)
+        lin_cnt = torch.zeros_like(s_pad[..., 2 : 2 + H, 2 : 2 + W])
+        nn_sum = torch.zeros_like(opd)
+        nn_cnt = torch.zeros_like(lin_cnt)
+
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                y1, x1 = 2 + dy, 2 + dx
+                y2, x2 = 2 + 2 * dy, 2 + 2 * dx
+
+                s1 = s_pad[..., y1 : y1 + H, x1 : x1 + W]
+                s2 = s_pad[..., y2 : y2 + H, x2 : x2 + W]
+                s12 = s1 * s2
+
+                p1 = opd_pad[..., y1 : y1 + H, x1 : x1 + W]
+                p2 = opd_pad[..., y2 : y2 + H, x2 : x2 + W]
+
+                lin_sum = lin_sum + s12 * (2.0 * p1 - p2)
+                lin_cnt = lin_cnt + s12
+                nn_sum = nn_sum + s1 * p1
+                nn_cnt = nn_cnt + s1
+
+        has_lin = lin_cnt > 0.5
+        has_nn = nn_cnt > 0.5
+        lin_val = lin_sum / torch.where(has_lin, lin_cnt, torch.ones_like(lin_cnt))
+        nn_val = nn_sum / torch.where(has_nn, nn_cnt, torch.ones_like(nn_cnt))
+        extrap = torch.where(has_lin, lin_val, torch.where(has_nn, nn_val, opd))
+        return torch.where(S, opd, extrap)
+
     def _resample_to_subap_grid(self, x):
         """Resample a 4-D ``(B, C, Nres, Nres)`` tensor onto ``(B, C, N_eff, N_eff)``
         via differentiable bilinear interpolation when ``Nres % nSubap != 0``."""
@@ -1026,8 +1095,8 @@ class ShackHartmannWFS(WFS):
         Parameters
         ----------
         target : torch.Tensor
-            Target 2-D reference frame ``(Npix, Npix)`` when ``modes is None``,
-            or 3-D bench interaction matrix ``(Nmodes, Npix, Npix)`` when
+            Target 2-D reference frame ``(Ndet, Ndet)`` when ``modes is None``,
+            or 3-D bench interaction matrix ``(Nmodes, Ndet, Ndet)`` when
             ``modes`` is provided.
         modes : torch.Tensor, optional
             Modal OPD basis ``(Nmodes, Nres, Nres)`` used to simulate a 3-D
@@ -1115,33 +1184,43 @@ class ShackHartmannWFS(WFS):
             "loss": best_loss,
         }
 
-    def SaveCalibration(self, file_path):
-        """Save calibrated state dict, misregistration metadata, and config."""
-        ensure_parent(file_path)
+    def CalibrationConfig(self):
+        """Return non-``state_dict`` optical settings saved by :meth:`SaveCalibration`."""
         misreg, wfs_dict = self.GetMisreg()
-        torch.save(
-            {
-                "model": self.state_dict(),
-                "config": wfs_dict,
-                "misreg": misreg,
-                "per_subap_calibration": self._per_subap_calibration,
-            },
-            file_path,
+        cfg = dict(wfs_dict)
+        cfg["misreg"] = misreg
+        cfg["spotCrosstalk"] = bool(self.spotCrosstalk)
+        cfg["wavelength"] = self._wavelength.detach().cpu().tolist()
+        cfg["wavelengthWeights"] = (
+            None
+            if self._wavelength_weights is None
+            else self._wavelength_weights.detach().cpu().tolist()
         )
+        return cfg
 
-    def LoadCalibration(self, file_path):
-        """Load a calibration checkpoint saved by :meth:`SaveCalibration`."""
-        device = self._current_device()
-        checkpoint = torch.load(file_path, map_location=device)
-        config = checkpoint.get("config", {})
+    def ApplyCalibrationConfig(self, config):
+        """Restore non-``state_dict`` optical settings from ``config`` without
+        rebuilding masks or references (:meth:`LoadCalibration` rebuilds afterwards)."""
+        if not config:
+            return
         self._flip_lr = bool(config.get("FlipLeftRight", self._flip_lr))
         self._flip_tb = bool(config.get("FlipTopBottom", self._flip_tb))
         self._per_subap_calibration = bool(
-            checkpoint.get(
-                "per_subap_calibration",
-                config.get("per_subap_calibration", self._per_subap_calibration),
-            )
+            config.get("per_subap_calibration", self._per_subap_calibration)
         )
+        if "spotCrosstalk" in config:
+            self.spotCrosstalk = bool(config["spotCrosstalk"])
+        if "wavelength" in config and config["wavelength"] is not None:
+            t_wl = self._parse_wavelength_tensor(config["wavelength"])
+            self._buffers["_wavelength"] = t_wl
+            if "wavelengthWeights" in config:
+                self._buffers["_wavelength_weights"] = self._validate_wavelength_weights(
+                    config["wavelengthWeights"], n_wave=int(t_wl.numel())
+                )
+        elif "wavelengthWeights" in config:
+            self._buffers["_wavelength_weights"] = self._validate_wavelength_weights(
+                config["wavelengthWeights"]
+            )
         if "pixelScale_rad" in config:
             ps_rad = config["pixelScale_rad"]
             if ps_rad is not None:
@@ -1152,18 +1231,86 @@ class ShackHartmannWFS(WFS):
                 if "sampling" in config and config["sampling"] is not None:
                     self.sampling = float(config["sampling"])
         elif "sampling" in config and config["sampling"] is not None:
+            self._pixel_scale_rad = None
             self.sampling = float(config["sampling"])
+        if "misreg" in config and isinstance(config["misreg"], dict):
+            was_init = self.initialized
+            self.initialized = False
+            try:
+                self.ApplyMisreg(config["misreg"])
+            finally:
+                self.initialized = was_init
         self._clear_mft_cache()
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        """Preserve persistent ``pupil`` buffer precision across ``torch.bool``
+        (default binary :func:`MakePupil`) and ``float32``/``float64`` (smooth
+        :meth:`SetPupil`, e.g. :func:`MakeSpiderPupil`) checkpoints, and refresh
+        ``pupil_logical`` from the loaded buffer."""
+        pupil_key = prefix + "pupil"
+        cur_pupil = self._buffers.get("pupil", None)
+        if (
+            pupil_key in state_dict
+            and cur_pupil is not None
+            and torch.is_tensor(state_dict[pupil_key])
+        ):
+            saved_pupil = state_dict[pupil_key]
+            target_dtype = saved_pupil.dtype
+            if cur_pupil.device.type == "mps" and target_dtype == torch.float64:
+                target_dtype = torch.float32
+            if (
+                cur_pupil.shape == saved_pupil.shape
+                and cur_pupil.dtype != target_dtype
+            ):
+                self._buffers["pupil"] = torch.empty(
+                    saved_pupil.shape,
+                    dtype=target_dtype,
+                    device=cur_pupil.device,
+                )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        loaded_pupil = self._buffers.get("pupil", None)
+        if loaded_pupil is not None and loaded_pupil.numel() == self.Nres * self.Nres:
+            self.pupil_logical = torch.where(
+                loaded_pupil.reshape(self.Nres * self.Nres) > 0
+            )
+
+    def LoadCalibration(self, file_path):
+        """Load a calibration checkpoint saved by :meth:`SaveCalibration`."""
+        device = self._current_device()
+        checkpoint = torch.load(file_path, map_location=device)
+        config = dict(checkpoint.get("config", {}))
+        if (
+            "per_subap_calibration" in checkpoint
+            and "per_subap_calibration" not in config
+        ):
+            config["per_subap_calibration"] = checkpoint["per_subap_calibration"]
+        if "misreg" in checkpoint and "misreg" not in config:
+            config["misreg"] = checkpoint["misreg"]
+        self.ApplyCalibrationConfig(config)
         self.load_state_dict(checkpoint["model"])
         with torch.no_grad():
-            if "misreg" in checkpoint:
-                self.ApplyMisreg(checkpoint["misreg"])
-            else:
-                self.BuildMask()
-                self.BuildReferenceIntensity()
+            self.BuildMask()
+            self.BuildReferenceIntensity()
 
-    def BuildReferenceIntensity(self, opdOffset=0, pupil=None):
-        """Build the noiseless flat-wavefront reference frame ``(Npix, Npix)``."""
+    def BuildReferenceIntensity(self, opdOffset=0, pupil=None, companions=True):
+        """Build the noiseless flat-wavefront reference frame ``(Ndet, Ndet)``."""
         temp_use_noise = self.useNoise
         self.useNoise = False
         try:
@@ -1172,7 +1319,8 @@ class ShackHartmannWFS(WFS):
             opd = torch.zeros(
                 (1, self.Nres, self.Nres), dtype=dtype, device=device
             ) + opdOffset
-            ref = self.Propagator(opd, pupil)
+            with self._Scene(companions):
+                ref = self.Propagator(opd, pupil)
             self.reference_intensity = ref.squeeze(0)
         finally:
             self.useNoise = temp_use_noise
@@ -1311,6 +1459,7 @@ class ShackHartmannWFS(WFS):
         M,
         collapse_wvl,
         work_dtype,
+        src_weights=None,
     ):
         """Upsample subapertures (when ``n_eff > n_sub_px``), form complex pupil
         phasors, and propagate via 4 dense BLAS GEMMs (2 complex achromatic
@@ -1323,10 +1472,10 @@ class ShackHartmannWFS(WFS):
         ----------
         total_opd_sub : torch.Tensor
             Coarse subaperture OPD patches in meters of shape
-            ``(B, 1 | Nwave, nSubap, nSubap, n_sub_px, n_sub_px)``.
+            ``(B_eff, 1 | Nwave, nSubap, nSubap, n_sub_px, n_sub_px)``.
         amp_sub : torch.Tensor
             Coarse subaperture pupil amplitudes of shape
-            ``(1 | B, 1 | Nwave, nSubap, nSubap, n_sub_px, n_sub_px)``.
+            ``(1 | B_eff, 1 | Nwave, nSubap, nSubap, n_sub_px, n_sub_px)``.
         wavenumber : torch.Tensor
             Wavenumbers ``2 * pi / wavelength`` of shape ``(1, Nwave, 1, 1)``.
         n_eff : int
@@ -1341,6 +1490,9 @@ class ShackHartmannWFS(WFS):
             collapse across ``Nwave`` prior to MLA assembly / detector warping.
         work_dtype : torch.dtype
             Real working floating dtype (``float32`` or ``float64``).
+        src_weights : torch.Tensor, optional
+            Incoherent scene source contrast weights ``(Nsrc, Nwave)`` when
+            off-axis ``Companion`` sources are active (``B_eff = B * Nsrc``).
 
         Returns
         -------
@@ -1348,7 +1500,9 @@ class ShackHartmannWFS(WFS):
             Subaperture spot tiles of shape
             ``(B, 1 if (collapse_wvl and Nwave > 1) else Nwave, nSubap, nSubap, M, M)``.
         """
-        B = total_opd_sub.shape[0]
+        B_eff = total_opd_sub.shape[0]
+        Nsrc = 1 if src_weights is None else int(src_weights.shape[0])
+        B_out = B_eff // Nsrc
         Nwave = s_wl.shape[0]
         n_sy, n_sx = total_opd_sub.shape[2], total_opd_sub.shape[3]
         n_sub_px = total_opd_sub.shape[-1]
@@ -1372,11 +1526,19 @@ class ShackHartmannWFS(WFS):
             w_spec = self._wavelength_weights.to(device=device, dtype=work_dtype)
             w_hat = (w_spec / w_spec.sum()).view(1, Nwave, 1, 1, 1)
 
+        src_w_view = (
+            None
+            if src_weights is None
+            else src_weights.to(device=device, dtype=work_dtype).view(
+                1, Nsrc, Nwave, 1, 1, 1
+            )
+        )
+
         real_bytes = 8 if work_dtype == torch.float64 else 4
         complex_bytes = 2 * real_bytes
         bytes_per_tile = max(
             1,
-            B
+            B_eff
             * Nwave
             * (
                 n_eff * n_eff * (complex_bytes + 2 * real_bytes)
@@ -1412,10 +1574,10 @@ class ShackHartmannWFS(WFS):
                 amp_chunk * torch.cos(phase_chunk),
                 amp_chunk * torch.sin(phase_chunk),
             )
-            if u_chunk.shape[0] != B or u_chunk.shape[1] != Nwave:
-                u_chunk = u_chunk.expand(B, Nwave, c_tiles, n_eff, n_eff)
+            if u_chunk.shape[0] != B_eff or u_chunk.shape[1] != Nwave:
+                u_chunk = u_chunk.expand(B_eff, Nwave, c_tiles, n_eff, n_eff)
             u_chunk = u_chunk.contiguous()
-            n_flat = B * Nwave * c_tiles
+            n_flat = B_eff * Nwave * c_tiles
 
             # 2 Complex achromatic MFT GEMMs: U_2n = D^T @ u_chunk @ D
             y1 = torch.matmul(u_chunk.reshape(n_flat * n_eff, n_eff), D)
@@ -1428,7 +1590,7 @@ class ShackHartmannWFS(WFS):
                 torch.matmul(D_T, y1_t)
                 .view(n2, n_flat, n2)
                 .transpose(0, 1)
-                .reshape(B, Nwave, c_tiles, n2, n2)
+                .reshape(B_eff, Nwave, c_tiles, n2, n2)
             )
 
             # Nyquist intensity (real^2 + imag^2 avoids 0/0 abs() singularities on dark subaps)
@@ -1437,20 +1599,25 @@ class ShackHartmannWFS(WFS):
                 I_2n = I_2n * w_hat
 
             # 2 Real Dirichlet pixel-integration GEMMs: spots = G @ I_2n @ G^T
-            i1 = I_2n.permute(1, 0, 2, 3, 4).reshape(Nwave, B * c_tiles * n2, n2)
+            i1 = I_2n.permute(1, 0, 2, 3, 4).reshape(Nwave, B_eff * c_tiles * n2, n2)
             z1 = torch.bmm(i1, G_T)
             z1_t = (
-                z1.view(Nwave, B * c_tiles, n2, M)
+                z1.view(Nwave, B_eff * c_tiles, n2, M)
                 .permute(0, 2, 1, 3)
-                .reshape(Nwave, n2, B * c_tiles * M)
+                .reshape(Nwave, n2, B_eff * c_tiles * M)
             )
             z2 = torch.bmm(G, z1_t)
-            spots_chunk = z2.view(Nwave, M, B, c_tiles, M).permute(2, 0, 3, 1, 4)
+            spots_chunk = z2.view(Nwave, M, B_eff, c_tiles, M).permute(2, 0, 3, 1, 4)
 
             # Straight-through non-negative floor: >= 0 forward, exact linear Jacobian backward
             spots_chunk = spots_chunk + (
                 spots_chunk.clamp_min(0.0) - spots_chunk
             ).detach()
+
+            if src_w_view is not None:
+                spots_chunk = (
+                    spots_chunk.view(B_out, Nsrc, Nwave, c_tiles, M, M) * src_w_view
+                ).sum(dim=1)
 
             if collapse_wvl and spots_chunk.shape[1] > 1:
                 spots_chunk = spots_chunk.sum(dim=1, keepdim=True)
@@ -1460,7 +1627,7 @@ class ShackHartmannWFS(WFS):
             chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
         )
         out_wvl = spots_tiles.shape[1]
-        return spots_tiles.reshape(B, out_wvl, n_sy, n_sx, M, M)
+        return spots_tiles.reshape(B_out, out_wvl, n_sy, n_sx, M, M)
 
     def _assemble_mla_plane(self, spots):
         """Assemble subaperture spot tiles into the ``(B, Nwave, N_mla, N_mla)``
@@ -1581,15 +1748,15 @@ class ShackHartmannWFS(WFS):
             or ``(B, Nwave, Nres, Nres)``. Defaults to ``self.pupil``.
         collapse_wvl : bool, default True
             When ``True``, sums intensity across wavelengths and returns
-            ``(B, Npix, Npix)`` (with optional detector noise if ``self.useNoise``).
+            ``(B, Ndet, Ndet)`` (with optional detector noise if ``self.useNoise``).
             When ``False``, returns the noiseless per-wavelength diagnostic tensor
-            of shape ``(B, Nwave, Npix, Npix)``, each channel flux-normalized.
+            of shape ``(B, Nwave, Ndet, Ndet)``, each channel flux-normalized.
 
         Returns
         -------
         torch.Tensor
-            Flux-normalized 2D detector frame ``(B, Npix, Npix)`` (or
-            ``(B, Nwave, Npix, Npix)`` when ``collapse_wvl=False``).
+            Flux-normalized 2D detector frame ``(B, Ndet, Ndet)`` (or
+            ``(B, Nwave, Ndet, Ndet)`` when ``collapse_wvl=False``).
         """
         if opd.dim() == 3:
             opd = opd.unsqueeze(1)
@@ -1599,7 +1766,7 @@ class ShackHartmannWFS(WFS):
             )
 
         if pupil is None:
-            pupil_in = self.pupil.unsqueeze(0).unsqueeze(0)
+            pupil_in = None
         elif pupil.dim() == 2:
             pupil_in = pupil.unsqueeze(0).unsqueeze(0)
         elif pupil.dim() == 3:
@@ -1623,7 +1790,7 @@ class ShackHartmannWFS(WFS):
             work_dtype = torch.promote_types(
                 work_dtype, self._wavelength_weights.dtype
             )
-        if pupil_in.is_floating_point():
+        if pupil_in is not None and pupil_in.is_floating_point():
             work_dtype = torch.promote_types(work_dtype, pupil_in.dtype)
         if self.pupil.is_floating_point():
             work_dtype = torch.promote_types(work_dtype, self.pupil.dtype)
@@ -1636,11 +1803,36 @@ class ShackHartmannWFS(WFS):
             and self._pixel_scale_rad.is_floating_point()
         ):
             work_dtype = torch.promote_types(work_dtype, self._pixel_scale_rad.dtype)
+        for comp in self.companions:
+            for comp_v in (comp.separation, comp.angle, comp.contrast):
+                if torch.is_tensor(comp_v) and comp_v.is_floating_point():
+                    work_dtype = torch.promote_types(work_dtype, comp_v.dtype)
 
         opd = opd.to(dtype=work_dtype)
+        B = opd.shape[0]
         wl = self._wavelength.to(dtype=work_dtype)
         Nwave = wl.shape[0]
         wavenumber = 2.0 * torch.pi / wl.view(1, Nwave, 1, 1)
+
+        if pupil_in is None:
+            amp = self.pupil.to(dtype=work_dtype).view(1, 1, self.Nres, self.Nres)
+        else:
+            amp = (
+                self.pupil.to(dtype=work_dtype).view(1, 1, self.Nres, self.Nres)
+                * pupil_in.to(dtype=work_dtype)
+            )
+
+        src_weights = None
+        if self.companions:
+            tilts, src_weights = self._SceneTilts(dtype=work_dtype)
+            tilts = tilts.to(device=opd.device, dtype=work_dtype)
+            src_weights = src_weights.to(device=opd.device, dtype=work_dtype)
+            Nsrc = tilts.shape[0]
+            opd = (
+                opd.unsqueeze(1) + tilts.view(1, Nsrc, 1, self.Nres, self.Nres)
+            ).reshape(B * Nsrc, opd.shape[1], self.Nres, self.Nres)
+            if amp.shape[0] == B and B > 1:
+                amp = amp.repeat_interleave(Nsrc, dim=0)
 
         # Per-wavelength detector sampling (px / (lambda / d_sub)) and MFT sizing.
         if self._pixel_scale_rad is not None:
@@ -1699,15 +1891,16 @@ class ShackHartmannWFS(WFS):
                 "Check 'sampling' or 'f_lenslet'/'pixelSize'/'D' units (all in meters)."
             )
 
-        amp = (
-            self.pupil.to(dtype=work_dtype).view(1, 1, self.Nres, self.Nres)
-            * pupil_in.to(dtype=work_dtype)
-        )
+        non_divisible = self.Nres % self.nSubap != 0
+        if non_divisible or n_eff > self.n_sub_px:
+            opd = self._extrapolate_opd_mask_edges(opd, amp)
 
         # Differentiable bilinear resampling before complex phasor formation
         # whenever Nres is not an integer multiple of nSubap.
         opd_eff = self._resample_to_subap_grid(opd)
         amp_eff = self._resample_to_subap_grid(amp)
+        if non_divisible and n_eff > self.n_sub_px:
+            opd_eff = self._extrapolate_opd_mask_edges(opd_eff, amp_eff)
 
         # Split into (B, C, nSubap, nSubap, n_sub_px, n_sub_px) subapertures.
         opd_sub = (
@@ -1761,6 +1954,7 @@ class ShackHartmannWFS(WFS):
             M,
             collapse_wvl,
             work_dtype,
+            src_weights=src_weights,
         )
 
         I_mla = self._assemble_mla_plane(spots)
@@ -1770,6 +1964,8 @@ class ShackHartmannWFS(WFS):
             frame = I_det.sum(dim=1)  # (B, Npix, Npix)
         else:
             frame = I_det  # (B, Nwave, Npix, Npix)
+
+        frame = self.BinDetector(frame)  # (B, [Nwave,] Ndet, Ndet)
 
         # Safe flux normalization: an all-zero pupil yields 0.0 with finite grad.
         total = frame.sum(dim=(-2, -1), keepdim=True)
@@ -1799,7 +1995,8 @@ class ShackHartmannWFS(WFS):
         Parameters
         ----------
         frame : torch.Tensor
-            Detector frame of shape ``(Npix, Npix)`` or ``(*lead, Npix, Npix)``.
+            Detector frame of shape ``(Ndet, Ndet)``, ``(*lead, Ndet, Ndet)``,
+            or unbinned ``(*lead, Npix, Npix)``.
         threshold : float, optional
             Smooth softplus intensity threshold (defaults to
             ``self.centroidThreshold``). When ``None``, raw pixel intensities
@@ -1807,7 +2004,7 @@ class ShackHartmannWFS(WFS):
         softness : float, optional
             Inverse-temperature scale factor for softplus thresholding
             (defaults to ``self.centroidSoftness``). Scaled internally by
-            ``N_mla**2`` to match flux-normalized detector frames.
+            ``N_mla_det**2`` to match flux-normalized detector frames.
         window : float, optional
             Gaussian window width ``sigma_w`` in detector pixels (defaults to
             ``self.centroidWindow``).
@@ -1820,26 +2017,37 @@ class ShackHartmannWFS(WFS):
         torch.Tensor
             Centroids of shape ``(*lead, 2, nSubap, nSubap)`` in detector
             pixels relative to each subaperture's geometric center
-            ``(nPixPerSubap - 1) / 2``: channel ``0`` is column ``x``, channel
-            ``1`` is row ``y``.
+            ``(P_box - 1) / 2``: channel ``0`` is column ``x``, channel ``1``
+            is row ``y``.
         """
         if frame.dim() < 2 or frame.shape[-2] != frame.shape[-1]:
             raise ValueError(
                 f"frame must have square trailing dims (..., H, H), got {tuple(frame.shape)}"
             )
-        if frame.shape[-1] < self.N_mla:
+
+        H = frame.shape[-1]
+        if self.detector_binning > 1 and H != self.Npix:
+            if self.nPixPerSubap % self.detector_binning != 0:
+                raise ValueError(
+                    f"ExtractSlopes requires nPixPerSubap ({self.nPixPerSubap}) to be divisible "
+                    f"by detectorBinning ({self.detector_binning}) on binned detector frames."
+                )
+            b_eff = self.detector_binning
+        else:
+            b_eff = 1
+
+        P = self.nPixPerSubap // b_eff
+        n_mla_eff = self.N_mla // b_eff
+        if H < n_mla_eff:
             raise ValueError(
-                f"frame spatial size {frame.shape[-1]} is smaller than N_mla={self.N_mla}"
+                f"frame spatial size {H} is smaller than N_mla={n_mla_eff}"
             )
 
         lead_shape = frame.shape[:-2]
         mla_frame = (
-            CenterCrop(frame, self.N_mla)
-            if frame.shape[-1] != self.N_mla
-            else frame
+            CenterCrop(frame, n_mla_eff) if H != n_mla_eff else frame
         )
 
-        P = self.nPixPerSubap
         boxes = (
             mla_frame.reshape(*lead_shape, self.nSubap, P, self.nSubap, P)
             .movedim(-3, -2)
@@ -1854,12 +2062,18 @@ class ShackHartmannWFS(WFS):
                 raise ValueError(f"threshold must be non-negative, got {thr}")
             if soft <= 0.0:
                 raise ValueError(f"softness must be positive, got {soft}")
-            beta_eff = soft * float(self.N_mla * self.N_mla)
+            beta_eff = soft * float(n_mla_eff * n_mla_eff)
             W = F.softplus(beta_eff * (boxes - thr), threshold=40.0) / beta_eff
         else:
             W = boxes
 
-        coords = self._subap_box_coords.to(device=W.device, dtype=W.dtype)
+        if b_eff == 1:
+            coords = self._subap_box_coords.to(device=W.device, dtype=W.dtype)
+        else:
+            coords = (
+                torch.arange(P, device=W.device, dtype=W.dtype)
+                - (P - 1) / 2.0
+            )
         if win is not None:
             if win <= 0.0:
                 raise ValueError(f"window must be positive, got {win}")
@@ -1983,7 +2197,7 @@ class ShackHartmannWFS(WFS):
     ):
         """
         Build the full-frame 3-D interaction matrix ``self.iMat`` of shape
-        ``(Nmodes, Npix, Npix)`` using linear-regime push-pull finite differences.
+        ``(Nmodes, Ndet, Ndet)`` using linear-regime push-pull finite differences.
 
         When ``delta is None``, meter-scaled DM modes (``max(|modes|) <= 1e-4``)
         use ``delta = 0.01`` (matching ``WFS.BuildInteractionMatrix``), while
@@ -1994,39 +2208,37 @@ class ShackHartmannWFS(WFS):
         temp_use_noise = self.useNoise
         self.useNoise = False
         try:
-            if delta is None:
-                mode_scale = (
-                    float(modes.detach().abs().max().item())
-                    if modes.numel() > 0
-                    else 0.0
-                )
-                if mode_scale > 1e-4:
-                    wl_mean = float(self._wavelength.detach().mean().item())
-                    delta = wl_mean / (20.0 * 2.0 * math.pi * mode_scale)
-                else:
-                    delta = 0.01
-            delta = float(delta)
+            with self._Scene(companions):
+                if delta is None:
+                    mode_scale = (
+                        float(modes.detach().abs().max().item())
+                        if modes.numel() > 0
+                        else 0.0
+                    )
+                    if mode_scale > 1e-4:
+                        wl_mean = float(self._wavelength.detach().mean().item())
+                        delta = wl_mean / (20.0 * 2.0 * math.pi * mode_scale)
+                    else:
+                        delta = 0.01
+                delta = float(delta)
 
-            if pupil is None:
-                pupil = self.pupil.unsqueeze(0)
+                if single_pass and self.reference_intensity is None:
+                    self.BuildReferenceIntensity(opdOffset, pupil, companions=companions)
 
-            if single_pass and self.reference_intensity is None:
-                self.BuildReferenceIntensity(opdOffset, pupil)
+                n_modes = modes.shape[0]
+                i_mat_parts = []
+                for i in range(0, n_modes, batch_size):
+                    modes_batch = modes[i : i + batch_size]
+                    push = self.Propagator(modes_batch * delta + opdOffset, pupil)
+                    if single_pass:
+                        pull = self.reference_intensity
+                        signal = (push - pull) / delta
+                    else:
+                        pull = self.Propagator(-modes_batch * delta + opdOffset, pupil)
+                        signal = (push - pull) / (2.0 * delta)
+                    i_mat_parts.append(signal)
 
-            n_modes = modes.shape[0]
-            i_mat_parts = []
-            for i in range(0, n_modes, batch_size):
-                modes_batch = modes[i : i + batch_size]
-                push = self.Propagator(modes_batch * delta + opdOffset, pupil)
-                if single_pass:
-                    pull = self.reference_intensity
-                    signal = (push - pull) / delta
-                else:
-                    pull = self.Propagator(-modes_batch * delta + opdOffset, pupil)
-                    signal = (push - pull) / (2.0 * delta)
-                i_mat_parts.append(signal)
-
-            self.iMat = torch.cat(i_mat_parts, dim=0)
+                self.iMat = torch.cat(i_mat_parts, dim=0)
         finally:
             self.useNoise = temp_use_noise
 

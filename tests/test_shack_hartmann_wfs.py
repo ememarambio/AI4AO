@@ -2212,11 +2212,15 @@ def _exact_trigonometric_shwfs_reference_f64(wfs_f64, opd_f64):
     s = float(wfs_f64.sampling)
     n_eff = n_px if (M / s <= n_px) else (math.ceil(M / s) + 2)
 
-    # Match ShackHartmannWFS's current pupil amplitude & subaperture slicing
-    amp = (wfs_f64.pupil.to(dtype=torch.float64) * wfs_f64.pupil.to(dtype=torch.float64)).view(
-        1, 1, wfs_f64.Nres, wfs_f64.Nres
-    ).expand(B, 1, -1, -1)
+    # Match ShackHartmannWFS's single-power pupil amplitude, mask-edge extrapolation, & slicing
+    amp = (
+        wfs_f64.pupil.to(dtype=torch.float64)
+        .view(1, 1, wfs_f64.Nres, wfs_f64.Nres)
+        .expand(B, 1, -1, -1)
+    )
     opd_4d = opd_f64.view(B, 1, wfs_f64.Nres, wfs_f64.Nres)
+    if (wfs_f64.Nres % n_sub != 0) or (n_eff > n_px):
+        opd_4d = wfs_f64._extrapolate_opd_mask_edges(opd_4d, amp)
 
     opd_sub = opd_4d.view(B, 1, n_sub, n_px, n_sub, n_px).permute(0, 1, 2, 4, 3, 5)
     amp_sub = amp.view(B, 1, n_sub, n_px, n_sub, n_px).permute(0, 1, 2, 4, 3, 5)
@@ -2524,3 +2528,529 @@ def test_dirichlet_mft_joint_gradcheck_with_pupil_and_single_pixel_subap_float64
             atol=1e-4,
             rtol=1e-3,
         )
+
+
+# ---------------------------------------------------------------------------
+# Group 4: Single-power smooth pupil, 8-connected mask-edge OPD extrapolation,
+# detectorBinning, AddCompanions, and CalibrationConfig round-trips
+# ---------------------------------------------------------------------------
+
+def test_set_pupil_single_power_smooth_spider_and_dataset_batch_parity(
+    tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
+):
+    """SetPupil with a smooth MakeSpiderPupil A applies A once when pupil=None
+    (matching self.pupil=ones evaluated at pupil=A within atol=1e-6 across
+    forward, reference_intensity, and BuildInteractionMatrix), zeroes occluded
+    subapertures, and matches dataset batch['pupil'] propagation."""
+    from AI4AO.InfinitePhaseScreen import InfinitePhaseScreen
+    from AI4AO.PhaseDataset import PhaseDataset
+    from AI4AO.Utils import MakeSpiderPupil
+
+    Nres = 32
+    params = {
+        "Nres": Nres,
+        "D": 8.0,
+        "Wavelength": 700e-9,
+        "nSubap": 8,
+        "nPixPerSubap": 6,
+        "sampling": 2.0,
+        "centralObstruction": 0.0,
+        "lightThreshold": 0.5,
+        "useNoise": False,
+        "Nphotons": [5.0, 5.0],
+        "RON": [1.0, 1.0],
+    }
+    A = MakeSpiderPupil(
+        Nres,
+        device=device,
+        D=8.0,
+        D_sec=3.2,
+        spider_angles=(45.0, 135.0, 225.0, 315.0),
+        spider_widths=0.4,
+    )
+    assert ((A > 0) & (A < 1)).any()
+
+    wfs = ShackHartmannWFS(params, device).eval()
+    n_valid_open = wfs.nValidSubap
+    wfs.SetPupil(A)
+    assert wfs.nValidSubap < n_valid_open
+
+    wfs_ones = ShackHartmannWFS(params, device).eval()
+    wfs_ones.SetPupil(torch.ones(Nres, Nres, device=device), update_valid_subaps=False)
+
+    zeros = torch.zeros(1, Nres, Nres, device=device)
+    with torch.no_grad():
+        f_single = wfs(zeros)
+        f_ext = wfs_ones(zeros, pupil=A)
+        f_squared = wfs(zeros, pupil=A)
+    torch.testing.assert_close(wfs.reference_intensity, f_single[0], rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(f_single, f_ext, rtol=0.0, atol=1e-6)
+    assert not torch.allclose(f_single, f_squared, atol=1e-5)
+
+    ref_slopes = wfs.ExtractSlopes(wfs.reference_intensity)
+    assert torch.all(ref_slopes[:, ~wfs.valid_subaps] == 0.0)
+
+    _, modes = Zernike(A > 0, j=4)
+    modes = modes * 1e-8
+    wfs.BuildInteractionMatrix(modes, pupil=None)
+    wfs_ones.BuildInteractionMatrix(modes, pupil=A)
+    torch.testing.assert_close(wfs.iMat, wfs_ones.iMat, rtol=0.0, atol=1e-6)
+
+    atmos_params = dict(tiny_atmos_params, Scintillation=False)
+    for ds_cls in (PhaseDataset, InfinitePhaseScreen):
+        ds = ds_cls(params, atmos_params, tiny_loop_params, tiny_dm_params, device)
+        ds.SetPupil(A)
+        batch = ds[0]
+        with torch.no_grad():
+            torch.testing.assert_close(
+                wfs(batch["opd"], batch["pupil"]),
+                wfs(batch["opd"]),
+                rtol=0.0,
+                atol=1e-6,
+            )
+
+
+def test_mask_edge_opd_extrapolation_eliminates_rim_tilt_cliff_and_gradcheck_float64(
+    device,
+):
+    """8-connected 1-px linear OPD extrapolation onto amp == 0 pixels eliminates
+    rim tilt centroid cliffs under subaperture upsampling (atol = 0.015 px) and
+    passes float64 gradcheck on partially occluded binary half-annular masks."""
+    params = {
+        "Nres": 64,
+        "D": 8.0,
+        "Wavelength": 700e-9,
+        "nSubap": 8,
+        "nPixPerSubap": 8,
+        "sampling": 1.0,
+        "spotCrosstalk": True,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs = ShackHartmannWFS(params, device).eval()
+    binary_pupil = wfs.pupil.to(dtype=torch.float32)
+
+    coords = (torch.arange(64, device=device, dtype=torch.float32) - 31.5) / 64.0 * 8.0
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    # Test pure x-tilt, pure y-tilt, and oblique diagonal tilt in one batch
+    alpha = 1.2 * 700e-9
+    opd_unmasked = torch.stack(
+        [alpha * xx, -0.9 * alpha * yy, 0.8 * alpha * xx + 0.6 * alpha * yy], dim=0
+    )
+    opd_masked = opd_unmasked * binary_pupil.unsqueeze(0)
+
+    with torch.no_grad():
+        slopes_masked = wfs.GetSlopes(opd_masked, subtract_reference=True)
+        slopes_unmasked = wfs.GetSlopes(opd_unmasked, subtract_reference=True)
+
+    valid = wfs.valid_subaps
+    torch.testing.assert_close(
+        slopes_masked[:, :, valid],
+        slopes_unmasked[:, :, valid],
+        rtol=0.0,
+        atol=0.015,
+    )
+
+    # Exercise thin-filament nearest-neighbor fallback (1-px wide support: no 2-step interior pair)
+    thin_amp = torch.zeros(1, 1, 6, 6, device=device)
+    thin_amp[:, :, 3, 3] = 1.0
+    thin_opd = torch.zeros(1, 1, 6, 6, device=device)
+    thin_opd[:, :, 3, 3] = 2.5e-7
+    extrap_thin = wfs._extrapolate_opd_mask_edges(thin_opd, thin_amp)
+    assert torch.allclose(extrap_thin[0, 0, 2:5, 2:5], torch.full((3, 3), 2.5e-7, device=device))
+    assert float(extrap_thin[0, 0, 0, 0].item()) == 0.0
+
+    # Double-precision gradcheck on binary half-annular pupil with amp == 0 exterior pixels
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    wfs_f64 = ShackHartmannWFS(
+        {
+            "Nres": 8,
+            "D": 8.0,
+            "Wavelength": 700e-9,
+            "nSubap": 2,
+            "nPixPerSubap": 6,
+            "sampling": 0.8,
+            "spotCrosstalk": True,
+            "centralObstruction": 0.35,
+            "useNoise": False,
+        },
+        gc_device,
+    ).double().eval()
+    half_annular = wfs_f64.pupil.to(dtype=torch.float64).clone()
+    half_annular[:, :3] = 0.0
+    assert (half_annular == 0.0).any() and (half_annular > 0.0).any()
+    wfs_f64.SetPupil(half_annular)
+
+    torch.manual_seed(7)
+    opd_units = (
+        0.5 * torch.randn(1, 8, 8, device=gc_device, dtype=torch.float64)
+    ).requires_grad_()
+
+    assert torch.autograd.gradcheck(
+        lambda x: wfs_f64(x * 1e-7),
+        (opd_units,),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+    assert torch.autograd.gradcheck(
+        lambda x: wfs_f64.GetSlopes(x * 1e-7),
+        (opd_units,),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+def test_shack_hartmann_detector_binning_slopes_validation_and_calibrator(
+    tiny_dm_params, device
+):
+    """detectorBinning sums b x b blocks linearly into (B, Ndet, Ndet), supports
+    odd/non-multiple Nres, extracts binned centroids when nPixPerSubap % b == 0,
+    raises ValueError when nPixPerSubap % b != 0 or Npix % b != 0, and works
+    end-to-end with TwinCalibrator."""
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.TwinCalibrator import TwinCalibrator
+
+    base = {
+        "Nres": 16,
+        "D": 1.0,
+        "Wavelength": 500e-9,
+        "nSubap": 4,
+        "sampling": 2.0,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    opd = 45e-9 * torch.randn(2, 16, 16, device=device)
+
+    # 1. Divisible nPixPerSubap = 8, detectorBinning = 2 -> Npix = 32, Ndet = 16
+    wfs8_b1 = ShackHartmannWFS(dict(base, nPixPerSubap=8, detectorBinning=1), device).eval()
+    wfs8_b2 = ShackHartmannWFS(dict(base, nPixPerSubap=8, detectorBinning=2), device).eval()
+    assert wfs8_b2.Npix == 32 and wfs8_b2.Ndet == 16
+    assert wfs8_b2.extract_crop_base == 16
+    np.testing.assert_allclose(wfs8_b2.pupil_centers, np.array([[8.0, 8.0]]))
+
+    with torch.no_grad():
+        f8_b1 = wfs8_b1(opd)
+        f8_b2 = wfs8_b2(opd)
+    assert f8_b2.shape == (2, 16, 16)
+    torch.testing.assert_close(
+        f8_b2, f8_b1.reshape(2, 16, 2, 16, 2).sum(dim=(2, 4)), rtol=0.0, atol=1e-6
+    )
+
+    slopes8_b2 = wfs8_b2.ExtractSlopes(f8_b2)
+    assert slopes8_b2.shape == (2, 2, 4, 4)
+
+    # Pure linear x-tilt of 1.0 lambda / d_sub -> +2.0 unbinned px, +1.0 binned px
+    opd_tilt = _linear_x_tilt_opd(1, 16, 1.0, 500e-9 / 0.25, device)
+    with torch.no_grad():
+        s_unbinned = wfs8_b1.GetSlopes(opd_tilt)
+        s_binned = wfs8_b2.GetSlopes(opd_tilt)
+    sub_illum = wfs8_b1.pupil.float().view(4, 4, 4, 4).permute(0, 2, 1, 3).mean(dim=(-2, -1))
+    interior = (sub_illum == 1.0) & wfs8_b1.valid_subaps
+    torch.testing.assert_close(
+        s_binned[:, 0, interior], 0.5 * s_unbinned[:, 0, interior], rtol=0.05, atol=0.05
+    )
+
+    # 2. Odd nPixPerSubap = 7, detectorBinning = 2 -> Npix = 28, Ndet = 14
+    wfs7_b1 = ShackHartmannWFS(dict(base, nPixPerSubap=7, detectorBinning=1), device).eval()
+    wfs7_b2 = ShackHartmannWFS(dict(base, nPixPerSubap=7, detectorBinning=2), device).eval()
+    assert wfs7_b2.Npix == 28 and wfs7_b2.Ndet == 14
+    with torch.no_grad():
+        f7_b1 = wfs7_b1(opd)
+        f7_b2 = wfs7_b2(opd)
+    assert f7_b2.shape == (2, 14, 14)
+    torch.testing.assert_close(
+        f7_b2, f7_b1.reshape(2, 14, 2, 14, 2).sum(dim=(2, 4)), rtol=0.0, atol=1e-6
+    )
+    with pytest.raises(ValueError, match="nPixPerSubap"):
+        wfs7_b2.ExtractSlopes(f7_b2)
+
+    # 3. Non-divisible odd Nres = 25 with divisible Npix = 24 and detectorBinning = 2 -> Ndet = 12
+    wfs_odd = ShackHartmannWFS(
+        dict(base, Nres=25, nPixPerSubap=6, detectorBinning=2), device
+    ).eval()
+    assert wfs_odd.Npix == 24 and wfs_odd.Ndet == 12
+    opd25 = (40e-9 * torch.randn(2, 25, 25, device=device)).requires_grad_()
+    f_odd = wfs_odd(opd25)
+    assert f_odd.shape == (2, 12, 12)
+    f_odd.pow(2).sum().backward()
+    assert opd25.grad is not None and torch.isfinite(opd25.grad).all() and opd25.grad.abs().sum() > 0
+
+    with pytest.raises(ValueError, match="detectorBinning"):
+        ShackHartmannWFS(dict(base, Nres=25, nPixPerSubap=6, detectorBinning=5), device)
+
+    # 4. TwinCalibrator on binned (Ndet, Ndet) reference and (Nmodes, Ndet, Ndet) iMat
+    cal_params = dict(base, nPixPerSubap=8, detectorBinning=2)
+    bench_wfs = ShackHartmannWFS(
+        cal_params, device, misreg={"rotationAngle": 2.0, "shiftX": 0.3, "shiftY": -0.2}
+    ).eval()
+    bench_dm = DeformableMirror(
+        cal_params,
+        tiny_dm_params,
+        device,
+        misreg={
+            "rotationAngle": 90.0,
+            "shiftX": 0.0,
+            "shiftY": 0.0,
+            "anamorphosisAngle": 0.0,
+            "radialScaling": 0.0,
+            "tangentialScaling": 0.0,
+        },
+    ).eval()
+    M2C = bench_dm.MakeZernikeM2C(nModes=6)
+    with torch.no_grad():
+        bench_wfs.BuildReferenceIntensity()
+        bench_wfs.BuildInteractionMatrix(bench_dm(M2C.T))
+    bench_ref = bench_wfs.reference_intensity.clone()
+    bench_imat = bench_wfs.iMat.clone()
+    assert bench_ref.shape == (16, 16) and bench_imat.shape == (6, 16, 16)
+
+    twin_wfs = ShackHartmannWFS(cal_params, device)
+    twin_dm = DeformableMirror(cal_params, tiny_dm_params, device)
+    cal = TwinCalibrator(twin_wfs, twin_dm, device)
+    loss0 = cal.fit_pupil_to_reference(
+        bench_ref, twin_wfs.parameters(), lr=2e-2, n_iter=1, live_plot=False
+    )
+    loss1 = cal.fit_pupil_to_reference(
+        bench_ref, twin_wfs.parameters(), lr=2e-2, n_iter=15, live_plot=False
+    )
+    assert loss1 < loss0
+    cal.rough_calibrate_dm(bench_imat, M2C)
+    mode_idx = torch.arange(6, device=device)
+    l_dm0, _, _ = cal.fit_dm_and_offsets(
+        bench_imat, M2C, mode_idx, n_iter=1, fit_static_offsets=False, live_plot=False
+    )
+    l_dm1, _, _ = cal.fit_dm_and_offsets(
+        bench_imat, M2C, mode_idx, n_iter=10, fit_static_offsets=False, live_plot=False
+    )
+    assert l_dm1 <= l_dm0
+    cal.rebuild_reconstruction_matrix(M2C)
+    cov = cal.crosstalk_diagnostic(bench_imat)
+    assert cov.shape == (6, 6) and torch.isfinite(cov).all()
+
+
+def test_shack_hartmann_companions_calibration_and_gradcheck_float64(device):
+    """AddCompanions propagates off-axis sources through ShackHartmannWFS with
+    companions=False/True calibration support, chromatic contrasts, and
+    float64 gradcheck across (opd, separation, angle, contrast)."""
+    from AI4AO.TorchPropagator import Companion
+
+    params = {
+        "Nres": 16,
+        "D": 1.0,
+        "Wavelength": 500e-9,
+        "nSubap": 4,
+        "nPixPerSubap": 8,
+        "sampling": 2.0,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs_star = ShackHartmannWFS(params, device).eval()
+    _, modes = Zernike(wfs_star.pupil, j=4)
+    modes = modes * 1e-8
+    with torch.no_grad():
+        wfs_star.BuildReferenceIntensity()
+        wfs_star.BuildInteractionMatrix(modes)
+
+    wfs_comp = ShackHartmannWFS(params, device).eval()
+    sep = torch.tensor(0.25, device=device, requires_grad=True)
+    ang = torch.tensor(35.0, device=device, requires_grad=True)
+    con = torch.tensor(0.35, device=device, requires_grad=True)
+    wfs_comp.AddCompanions([Companion(sep, ang, con)])
+
+    with torch.no_grad():
+        wfs_comp.BuildReferenceIntensity(companions=False)
+        wfs_comp.BuildInteractionMatrix(modes, companions=False)
+    torch.testing.assert_close(wfs_comp.reference_intensity, wfs_star.reference_intensity, rtol=0.0, atol=1e-7)
+    torch.testing.assert_close(wfs_comp.iMat, wfs_star.iMat, rtol=0.0, atol=1e-7)
+
+    with torch.no_grad():
+        wfs_comp.BuildReferenceIntensity(companions=True)
+        wfs_comp.BuildInteractionMatrix(modes, companions=True)
+    assert not torch.allclose(wfs_comp.reference_intensity, wfs_star.reference_intensity, atol=1e-4)
+    assert not torch.allclose(wfs_comp.iMat, wfs_star.iMat, atol=1e-4)
+
+    opd = (40e-9 * torch.randn(2, 16, 16, device=device)).requires_grad_()
+    weights = torch.linspace(0.2, 1.8, 32 * 32, device=device).reshape(32, 32)
+    (wfs_comp(opd) * weights).sum().backward()
+    for name, g in (("opd", opd.grad), ("sep", sep.grad), ("ang", ang.grad), ("con", con.grad)):
+        assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0, name
+
+    # Polychromatic chromatic companion contrast + wavelengthWeights parity against source-by-source sum
+    poly_params = dict(
+        params,
+        Wavelength=[500e-9, 700e-9],
+        wavelengthWeights=[0.4, 0.6],
+        nPixPerSubap=12,
+        Npix=64,
+        sampling=0.75,
+        spotCrosstalk=True,
+    )
+    wfs_poly = ShackHartmannWFS(poly_params, device).eval()
+    chrom_con = torch.tensor([0.2, 0.5], device=device)
+    wfs_poly.AddCompanions([Companion(0.25, -40.0, chrom_con)])
+    opd_p = 35e-9 * torch.randn(2, 16, 16, device=device)
+    with torch.no_grad():
+        combined_per_wvl = wfs_poly.Propagator(opd_p, collapse_wvl=False)
+        combined_collapsed = wfs_poly(opd_p)
+        tilts, _ = wfs_poly._SceneTilts()
+        wfs_poly.ClearCompanions()
+        # Evaluate star and companion on the exact same polychromatic MFT grid (same n_eff)
+        # over a wide unvignetted Npix=64 detector where per-source throughput is identical.
+        i_star = wfs_poly.Propagator(opd_p, collapse_wvl=False)
+        i_comp = wfs_poly.Propagator(opd_p + tilts[1], collapse_wvl=False)
+        exp_w0 = (i_star[:, 0] + 0.2 * i_comp[:, 0]) / 1.2
+        exp_w1 = (i_star[:, 1] + 0.5 * i_comp[:, 1]) / 1.5
+        exp_collapsed = (0.4 * 1.2 * exp_w0 + 0.6 * 1.5 * exp_w1) / (0.4 * 1.2 + 0.6 * 1.5)
+    torch.testing.assert_close(combined_per_wvl[:, 0], exp_w0, rtol=1e-4, atol=5e-5)
+    torch.testing.assert_close(combined_per_wvl[:, 1], exp_w1, rtol=1e-4, atol=5e-5)
+    torch.testing.assert_close(combined_collapsed, exp_collapsed, rtol=1e-4, atol=5e-5)
+    assert torch.allclose(combined_collapsed.sum(dim=(-2, -1)), torch.ones(2, device=device), atol=1e-5)
+
+    # Double-precision gradcheck w.r.t. (opd, separation, angle, contrast)
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    wfs64 = ShackHartmannWFS(
+        {
+            "Nres": 8,
+            "D": 1.0,
+            "Wavelength": [550e-9, 750e-9],
+            "nSubap": 2,
+            "nPixPerSubap": 4,
+            "sampling": 1.5,
+            "centralObstruction": 0.0,
+            "useNoise": False,
+        },
+        gc_device,
+    ).double().eval()
+    opd_u = (0.4 * torch.randn(1, 8, 8, device=gc_device, dtype=torch.float64)).requires_grad_()
+    sep64 = torch.tensor(0.2, device=gc_device, dtype=torch.float64, requires_grad=True)
+    ang64 = torch.tensor(30.0, device=gc_device, dtype=torch.float64, requires_grad=True)
+    con64 = torch.tensor([0.15, 0.35], device=gc_device, dtype=torch.float64, requires_grad=True)
+
+    def _fn_frame(x, s, a, c):
+        wfs64.companions = [Companion(s, a, c)]
+        return wfs64(x * 1e-7)
+
+    def _fn_slopes(x, s, a, c):
+        wfs64.companions = [Companion(s, a, c)]
+        return wfs64.GetSlopes(x * 1e-7)
+
+    assert torch.autograd.gradcheck(
+        _fn_frame, (opd_u, sep64, ang64, con64), eps=1e-6, atol=1e-4, rtol=1e-3
+    )
+    assert torch.autograd.gradcheck(
+        _fn_slopes, (opd_u, sep64, ang64, con64), eps=1e-6, atol=1e-4, rtol=1e-3
+    )
+
+
+def test_shack_hartmann_calibration_config_and_load_state_dict_roundtrip(
+    device, tmp_path
+):
+    """CalibrationConfig / ApplyCalibrationConfig, WFS-backed SaveCalibration /
+    LoadCalibration (including legacy top-level checkpoint keys), and plain
+    load_state_dict post-hook all preserve ShackHartmannWFS operating points
+    and smooth float32/float64 MakeSpiderPupil buffers."""
+    from AI4AO.Utils import MakeSpiderPupil
+
+    params = {
+        "Nres": 16,
+        "D": 8.0,
+        "Wavelength": [550e-9, 750e-9],
+        "wavelengthWeights": [0.3, 0.7],
+        "nSubap": 4,
+        "nPixPerSubap": 6,
+        "pixelScale": 0.25,
+        "spotCrosstalk": True,
+        "FlipLeftRight": True,
+        "FlipTopBottom": False,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    src = ShackHartmannWFS(
+        params,
+        device,
+        misreg={"rotationAngle": 7.5, "shiftX": 1.2, "shiftY": -0.8, "radialScaling": 1.5},
+        per_subap_calibration=True,
+    )
+    spider_pupil = MakeSpiderPupil(
+        16,
+        device=device,
+        D=8.0,
+        D_sec=2.8,
+        spider_angles=(0.0, 90.0, 180.0, 270.0),
+        spider_widths=0.45,
+    )
+    assert spider_pupil.dtype == torch.float32
+    src.SetPupil(spider_pupil)
+    src.subapAberrations = 35e-9 * torch.randn(16, 3, device=device)
+    src.eval()
+
+    ckpt_path = tmp_path / "sh_cal_cfg.pth"
+    src.SaveCalibration(str(ckpt_path))
+    raw_ckpt = torch.load(str(ckpt_path), map_location="cpu")
+    assert set(raw_ckpt.keys()) == {"model", "config"}
+    assert "misreg" in raw_ckpt["config"]
+
+    dst = ShackHartmannWFS(
+        {
+            "Nres": 16,
+            "D": 8.0,
+            "Wavelength": 600e-9,
+            "nSubap": 4,
+            "nPixPerSubap": 6,
+            "sampling": 2.0,
+            "spotCrosstalk": False,
+            "centralObstruction": 0.0,
+            "useNoise": False,
+        },
+        device,
+        per_subap_calibration=False,
+    ).eval()
+    assert dst.pupil.dtype == torch.bool
+    dst.LoadCalibration(str(ckpt_path))
+
+    assert dst.pupil.dtype == torch.float32
+    torch.testing.assert_close(dst.pupil, src.pupil, rtol=0.0, atol=0.0)
+    assert torch.equal(dst.pupil_logical[0], src.pupil_logical[0])
+    assert torch.equal(dst.valid_subaps, src.valid_subaps)
+    assert dst.flip_lr is True and dst.flip_tb is False
+    assert dst.per_subap_calibration is True
+    assert dst.spotCrosstalk is True
+    assert dst.pixelScale == pytest.approx(0.25, rel=1e-6)
+    opd = 45e-9 * torch.randn(2, 16, 16, device=device)
+    with torch.no_grad():
+        torch.testing.assert_close(dst(opd), src(opd), rtol=0.0, atol=1e-6)
+        torch.testing.assert_close(dst.reference_intensity, src.reference_intensity, rtol=0.0, atol=1e-6)
+
+    # Plain load_state_dict post-hook preserves smooth float32 pupil, pupil_logical,
+    # pupil_centers, reference_intensity, and forward output
+    plain = ShackHartmannWFS(params, device, per_subap_calibration=True).eval()
+    assert plain.pupil.dtype == torch.bool
+    plain.load_state_dict(src.state_dict())
+    assert plain.pupil.dtype == torch.float32
+    torch.testing.assert_close(plain.pupil, src.pupil, rtol=0.0, atol=0.0)
+    assert torch.equal(plain.pupil_logical[0], src.pupil_logical[0])
+    np.testing.assert_array_equal(plain.pupil_centers, src.pupil_centers)
+    torch.testing.assert_close(plain.reference_intensity, src.reference_intensity, rtol=0.0, atol=1e-6)
+    with torch.no_grad():
+        torch.testing.assert_close(plain(opd), src(opd), rtol=0.0, atol=1e-6)
+
+    # Legacy top-level checkpoint keys (pre-CalibrationConfig format) load cleanly
+    legacy_path = tmp_path / "sh_legacy_cal.pth"
+    legacy_misreg, _ = src.GetMisreg()
+    torch.save(
+        {
+            "model": src.state_dict(),
+            "misreg": legacy_misreg,
+            "per_subap_calibration": True,
+        },
+        str(legacy_path),
+    )
+    legacy_dst = ShackHartmannWFS(params, device, per_subap_calibration=False).eval()
+    legacy_dst.LoadCalibration(str(legacy_path))
+    assert legacy_dst.per_subap_calibration is True
+    assert legacy_dst.pupil.dtype == torch.float32
+    torch.testing.assert_close(legacy_dst.pupil, src.pupil, rtol=0.0, atol=0.0)
+    with torch.no_grad():
+        torch.testing.assert_close(legacy_dst(opd), src(opd), rtol=0.0, atol=1e-6)

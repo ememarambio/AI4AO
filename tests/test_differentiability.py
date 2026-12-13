@@ -128,6 +128,56 @@ def test_gradient_flows_through_shack_hartmann_wfs_slopes(tiny_sh_wfs_params, de
     )
 
 
+def test_gradient_flows_through_shack_hartmann_binned_companions_and_mask_extrapolation(
+    tiny_sh_wfs_params, device
+):
+    """Joint finite-gradient and double-precision gradcheck verification when
+    detectorBinning > 1, 8-connected mask-edge OPD extrapolation under wide-FoV
+    upsampling, and differentiable off-axis Companion parameters are all active."""
+    from AI4AO.TorchPropagator import Companion
+
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    wfs_f64 = ShackHartmannWFS(
+        tiny_sh_wfs_params(
+            n_subap=2,
+            n_pix_per_subap=6,
+            n_res=8,
+            sampling=0.9,
+            spot_crosstalk=True,
+            central_obstruction=0.3,
+            detectorBinning=2,
+        ),
+        gc_device,
+    ).double().eval()
+    half_annular = wfs_f64.pupil.to(dtype=torch.float64).clone()
+    half_annular[:, :3] = 0.0
+    wfs_f64.SetPupil(half_annular)
+
+    torch.manual_seed(19)
+    opd_u = (0.4 * torch.randn(1, 8, 8, device=gc_device, dtype=torch.float64)).requires_grad_()
+    sep = torch.tensor(0.18, device=gc_device, dtype=torch.float64, requires_grad=True)
+    ang = torch.tensor(-25.0, device=gc_device, dtype=torch.float64, requires_grad=True)
+    con = torch.tensor(0.25, device=gc_device, dtype=torch.float64, requires_grad=True)
+
+    def _fn_frame(x, s, a, c):
+        wfs_f64.companions = [Companion(s, a, c)]
+        return wfs_f64(x * 1e-7)
+
+    def _fn_slopes(x, s, a, c):
+        wfs_f64.companions = [Companion(s, a, c)]
+        return wfs_f64.GetSlopes(x * 1e-7)
+
+    out_frame = _fn_frame(opd_u, sep, ang, con)
+    assert out_frame.shape == (1, 6, 6) and out_frame.dtype == torch.float64
+
+    assert torch.autograd.gradcheck(
+        _fn_frame, (opd_u, sep, ang, con), eps=1e-6, atol=1e-4, rtol=1e-3
+    )
+    assert torch.autograd.gradcheck(
+        _fn_slopes, (opd_u, sep, ang, con), eps=1e-6, atol=1e-4, rtol=1e-3
+    )
+
+
 def test_gradient_flows_through_opd_to_phase_conversion(pyramid_wfs, device):
     """Exercises the new WFS-internal OPD->phase conversion (opd * wavenumber)
     as its own gradient-flow path, distinct from the end-to-end WFS checks above.

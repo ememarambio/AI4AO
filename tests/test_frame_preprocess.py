@@ -194,3 +194,89 @@ def test_bench_preprocessing_bins_like_the_training_path(tiny_preprocess_params,
     out_train = train.GetTrainingPupils(torch.as_tensor(frame, device=device)[None], False, False)[0] * 4
     assert out_bench.shape == (2, train.Nout, train.Nout)
     np.testing.assert_allclose(out_bench, out_train.cpu().numpy(), rtol=1e-5, atol=1e-5)
+
+
+def test_frame_preprocess_and_trainer_binned_shack_hartmann(
+    tiny_sh_wfs_params,
+    tiny_preprocess_params,
+    tiny_atmos_params,
+    tiny_loop_params,
+    tiny_dm_params,
+    device,
+):
+    """With detectorBinning > 1 on ShackHartmannWFS, FramePreprocess crops around
+    binned pupil_centers using extract_crop_base = N_mla / detectorBinning and
+    Trainer executes a closed-loop CNN training step with finite non-zero gradients."""
+    import torch.nn as nn
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.PhaseDataset import PhaseDataset
+    from AI4AO.ShackHartmannWFS import ShackHartmannWFS
+    from AI4AO.Trainer import Trainer
+
+    sh_params = tiny_sh_wfs_params(
+        n_subap=4,
+        n_pix_per_subap=8,
+        n_res=16,
+        Npix=40,
+        detectorBinning=2,
+    )
+    wfs = ShackHartmannWFS(sh_params, device).eval()
+    assert wfs.Npix == 40 and wfs.Ndet == 20
+    assert wfs.extract_crop_base == 16
+    np.testing.assert_allclose(wfs.pupil_centers, np.array([[10.0, 10.0]]))
+
+    pp = tiny_preprocess_params(extractPad=2, binFactor=1)
+    fp = FramePreprocess(pp, wfs, device)
+    assert fp.Ncrop == 16 + 2
+    assert fp.Nout == 18
+    fp.ProcessReference(wfs.reference_intensity)
+
+    opd = 35e-9 * torch.randn(3, 16, 16, device=device)
+    with torch.no_grad():
+        processed = fp.ProcessFrame(wfs(opd), add_pupil_noise=False)
+    assert processed.shape == (3, 1, 18, 18)
+    assert torch.isfinite(processed).all()
+
+    # Closed-loop 1-step CNN reconstructor training via Trainer
+    dm = DeformableMirror(sh_params, tiny_dm_params, device).eval()
+    M2C = dm.MakeZernikeM2C()
+    n_modes = M2C.shape[1]
+    dataset = PhaseDataset(
+        sh_params,
+        dict(tiny_atmos_params, Nphases=2),
+        tiny_loop_params,
+        tiny_dm_params,
+        device,
+    )
+
+    class _TinyCNN(nn.Module):
+        def __init__(self, n_pix, n_out):
+            super().__init__()
+            self.conv = nn.Conv2d(1, 4, kernel_size=3, padding=1)
+            self.head = nn.Linear(4 * n_pix * n_pix, n_out)
+
+        def forward(self, x):
+            h = torch.relu(self.conv(x))
+            return self.head(h.flatten(start_dim=1))
+
+    from AI4AO.LossFunctions import LogResidualVarianceLoss
+    from AI4AO.Trainer import Recipe, Trainer
+
+    model = _TinyCNN(fp.Nout, n_modes).to(device)
+    before = [p.detach().clone() for p in model.parameters()]
+    loss_fn = LogResidualVarianceLoss(dataset.pupil, dataset.wavelength)
+    trainer = Trainer(wfs, fp, dm, M2C, phaseReconstructor=model, dataset=dataset, loss=loss_fn)
+    losses, _ = trainer.train(
+        training_steps=2,
+        closed_loop_iterations=2,
+        recipe=Recipe(lr=1e-3, schedule="constant"),
+        track_ideal=False,
+    )
+    assert losses.numel() == 1 and torch.isfinite(losses).all()
+
+    moved = False
+    for b, p in zip(before, model.parameters()):
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+        if not torch.equal(b, p.detach()):
+            moved = True
+    assert moved
