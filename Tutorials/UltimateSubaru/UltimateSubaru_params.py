@@ -4,10 +4,13 @@
 ULTIMATE-Subaru (START-SCAO) physical simulation parameters for AI4AO.
 
 Mirrors the SPECULA START-SCAO benchmark configuration (Subaru AO188+IRCS
-four-spider pupil, 32 x 32 Shack-Hartmann WFS at 700 nm and 0.57"/px,
-64 x 64 deformable mirror with 200 Zernike modes, 7-layer Oya et al. 2014
-Table 1 moderate atmosphere at 500 Hz, and 2-frame loop delay) using AI4AO's
-five-dictionary params convention.
+four-spider pupil attached via ``SetPupil(MakeSpiderPupil(...))`` with
+single-power amplitude propagation and binary-support OPD masking, 32 x 32
+Shack-Hartmann WFS at 700 nm and 0.57"/px using parameter-free exact 4-GEMM
+Nyquist Dirichlet MFT pixel integration and 8-connected mask-edge OPD
+extrapolation, 64 x 64 deformable mirror with 200 Zernike modes, 7-layer
+Oya et al. 2014 Table 1 moderate atmosphere at 500 Hz, and 2-frame loop delay)
+using AI4AO's six-dictionary params convention.
 """
 import numpy as np
 
