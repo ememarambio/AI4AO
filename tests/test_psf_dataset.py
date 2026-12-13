@@ -2,17 +2,22 @@
 Tests for AI4AO.PSFDataset: PSFModel (residual PSD -> OTF -> PSF, differentiable)
 and PSFDataset (random parameter sampling).
 
-The physics checks compare against independent references: WFS.GetPSF for
-the diffraction/static limit, the Marechal approximation, Tokovinin's von
-Karman seeing FWHM, and the ensemble average of GetPSF over PhaseDataset
-closed-loop screens drawn from the same PSD.
+The physics checks compare against independent references: the camera
+(FocalPlaneWFS) for the diffraction/static limit, the Marechal approximation,
+Tokovinin's von Karman seeing FWHM, and the ensemble average of camera PSFs of
+PhaseDataset closed-loop screens drawn from the same PSD.
 """
 import numpy as np
 import pytest
 import torch
 
-from AI4AO import PhaseDataset, PSFDataset, PSFModel
+from AI4AO import FocalPlaneWFS, PhaseDataset, PSFDataset, PSFModel
 from AI4AO.TorchPropagator import WFS
+
+
+def camera_psf(wfs, opd, sampling, fov=None, wavelength=None):
+    """The PSF of a noiseless camera on the same telescope as `wfs`."""
+    return FocalPlaneWFS.from_wfs(wfs, sampling=sampling, fov=fov, wavelength=wavelength)(opd)
 
 FIT_PARAMS = ("r0", "L0", "fractional_r0", "wind", "loop_gain", "loop_leak",
               "level_of_correction", "nphotons", "ron", "static_opd", "jitter", "jitter_angle")
@@ -21,12 +26,11 @@ FIT_PARAMS = ("r0", "L0", "fractional_r0", "wind", "loop_gain", "loop_leak",
 def make_params(Nres=16, sampling=3.0, D=1.5, obstruction=0.2, r0=(0.08, 0.2), L0=(10.0, 30.0),
                 correction=(0.8, 1.0), layers=(2, 4), wfs_wavelength=635e-9, Nphases=4, psf=None):
     W = {"Nres": Nres, "sampling": sampling, "D": D, "centralObstruction": obstruction,
-         "useNoise": False, "Wavelength": wfs_wavelength, "Nphotons": [3.0, 5.0], "RON": [0.5, 3.0],
-         "Bin_factor": 1}
+         "useNoise": False, "Wavelength": wfs_wavelength, "Nphotons": [3.0, 5.0], "RON": [0.5, 3.0]}
     A = {"L0": list(L0), "r0": list(r0), "Nphases": Nphases, "Layers": list(layers),
-         "f_slope": 11.0 / 6.0, "Scintillation": False}
+         "f_slope": 11.0 / 6.0, "Scintillation": False, "windSpeedVector": [1.0, 10.0]}
     L = {"levelOfCorrection": list(correction), "loopFrequency": 500.0, "delayFrames": 1,
-         "loopGain": [0.2, 0.5], "loopLeak": [0.9, 1.0], "windSpeedVector": [1.0, 10.0]}
+         "loopGain": [0.2, 0.5], "loopLeak": [0.9, 1.0]}
     Dm = {"Nactuator": 9}
     P = {"Wavelength": 1600e-9, "NCPA": [20e-9, 60e-9], "Jitter": [2.0, 10.0],
          "NoisePhotonFactor": 0.25, "NoiseRONFactor": 1.0}
@@ -112,18 +116,18 @@ def test_atmosphere_draws_match_phase_dataset(device):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("fov", [None, 10])
-def test_diffraction_limit_matches_getpsf(device, fov):
+def test_diffraction_limit_matches_camera(device, fov):
     wfs, ds = build(device, terms=(), psf={"fov": fov})
     params = ds.DrawRandomParameters()
-    expected = wfs.GetPSF(torch.zeros(4, 16, 16, device=device), sampling=3.0, fov=fov, wl=1600e-9)
+    expected = camera_psf(wfs, torch.zeros(4, 16, 16, device=device), 3.0, fov, 1600e-9)
     psf = ds.model.PSF(params)
     assert torch.allclose(psf, expected, atol=1e-5 * expected.max().item())
 
 
-def test_static_only_matches_getpsf(device):
+def test_static_only_matches_camera(device):
     wfs, ds = build(device, terms=("static",))
     params = ds.DrawRandomParameters()
-    expected = wfs.GetPSF(params["static_opd"], sampling=3.0, wl=1600e-9)
+    expected = camera_psf(wfs, params["static_opd"], 3.0, wavelength=1600e-9)
     psf = ds.model.PSF(params)
     assert torch.allclose(psf, expected, atol=1e-5 * expected.max().item())
 
@@ -144,7 +148,7 @@ def test_marechal_strehl(device):
     assert (phase_variance > 0.05).all()
 
     psf = model.PSFFromOTF(otf)
-    diffraction = wfs.GetPSF(torch.zeros(1, 16, 16, device=device), sampling=3.0, wl=1600e-9)
+    diffraction = camera_psf(wfs, torch.zeros(1, 16, 16, device=device), 3.0, wavelength=1600e-9)
     c = model.N // 2
     assert torch.allclose(strehl, psf[:, c, c] / diffraction[0, c, c], rtol=1e-4)
 
@@ -202,7 +206,7 @@ def test_jitter_elongates_along_its_axis(device):
 
 
 def test_matches_phase_dataset_ensemble(device):
-    """The analytic long-exposure PSF equals the ensemble average of GetPSF over
+    """The analytic long-exposure PSF equals the ensemble average of camera PSFs of
     PhaseDataset closed-loop screens with the same (pinned) conditions. At
     sampling 2 the PSF grid samples exactly PhaseDataset's frequencies
     (dF = 1/(2D)). Two layers with orthogonal winds make the servo-lag halo
@@ -223,11 +227,12 @@ def test_matches_phase_dataset_ensemble(device):
     phase_dataset.generateClosedLoop = True
     wfs = WFS(W, device)
     model = PSFModel(wfs, W, A, L, Dm, {}, device, terms=("fitting", "servo"))
+    camera = FocalPlaneWFS.from_wfs(wfs, sampling=2.0)
 
     n_draws = 40
     ensemble = 0
     for _ in range(n_draws):
-        ensemble = ensemble + wfs.GetPSF(phase_dataset[0]["opd"], sampling=2.0).mean(0)
+        ensemble = ensemble + camera(phase_dataset[0]["opd"]).mean(0)
     ensemble = ensemble / n_draws
     analytic = model.PSF(PSFModel.ParametersFromPhaseDataset(phase_dataset)).mean(0)
 
@@ -281,7 +286,7 @@ def test_fitting_recovers_r0(device):
     params = ds.DrawRandomParameters()
     target = ds.model.PSF(params)
 
-    log_r0 = torch.tensor([np.log(0.25)], device=device, requires_grad=True)
+    log_r0 = torch.tensor([np.log(0.25)], dtype=torch.float32, device=device, requires_grad=True)
     optimizer = torch.optim.Adam([log_r0], lr=0.05)
     for _ in range(150):
         fit = dict(params, r0=torch.exp(log_r0))
@@ -298,7 +303,7 @@ def test_fitting_recovers_r0(device):
 
 def test_allowed_samplings_are_exact_grids(device):
     """A [min, max] sampling range yields the effective sampling N / Nres of
-    every GetPSF grid N = Nres + 2k in range, so the reported value is exact."""
+    every camera FFT grid N = Nres + 2k in range, so the reported value is exact."""
     _, ds = build(device, Nres=16, psf={"sampling": [2.0, 3.0]})
     samplings = ds.model.allowed_samplings
     assert samplings == [(16 + 2 * k) / 16 for k in range(8, 17)]
@@ -339,12 +344,12 @@ def test_batch_dict_reproduces_its_psf(device):
     assert torch.allclose(fixed.PSF(params), batch["psf"])
 
 
-def test_random_sampling_diffraction_matches_getpsf(device):
+def test_random_sampling_diffraction_matches_camera(device):
     wfs, ds = build(device, terms=(), Nres=16, psf={"sampling": [2.0, 4.0], "fov": [5.0, 10.0]})
     for _ in range(5):
         batch = ds[0]
-        expected = wfs.GetPSF(torch.zeros(4, 16, 16, device=device), sampling=batch["sampling"],
-                              fov=batch["fov"], wl=1600e-9)
+        expected = camera_psf(wfs, torch.zeros(4, 16, 16, device=device), batch["sampling"],
+                              batch["fov"], 1600e-9)
         assert torch.allclose(batch["psf"], expected, atol=1e-5 * expected.max().item())
 
 
@@ -404,3 +409,112 @@ def test_servo_and_aliasing_finite_for_leak_free_integrator(device):
     assert torch.isfinite(psf).all()
     strehl = ds.model.Strehl(ds.model.OTF(leak_free))
     assert torch.allclose(strehl, ds.model.Strehl(ds.model.OTF(almost)), rtol=1e-3)
+
+
+@pytest.mark.parametrize("sampling", [3.0, [2.0, 4.0]], ids=["fixed", "range"])
+def test_mft_camera_is_the_fft_camera_on_the_otf_grid(device, sampling):
+    """PSFModel runs its camera at the exact sampling N / Nres of the OTF's FFT
+    grid, where the default MFT camera is the same DFT as the FFT camera: OTF,
+    Strehl, long and short exposures agree to float precision (recorded <= 5e-7)."""
+    W, A, L, Dm, P = make_params(psf={"sampling": sampling, "fov": [6.0, 12.0] if np.ndim(sampling) else 10.0})
+    wfs = WFS(W, device)
+    models = [PSFModel(wfs, W, A, L, Dm, P, device, camera=FocalPlaneWFS.from_wfs(wfs, propagation=p))
+              for p in ("mft", "fft")]
+    params = PSFDataset(wfs, W, A, L, Dm, P, device).DrawRandomParameters()
+    N = models[0].Grid(models[0].Sampling(params)).N
+    noise = torch.randn(4, N, N, dtype=torch.cfloat, device=device)
+    results = []
+    with torch.no_grad():
+        for model in models:
+            torch.manual_seed(3)
+            otf = model.OTF(params)
+            results.append((model.Strehl(otf), model.PSFFromOTF(otf, params), model.ShortExposurePSF(params, noise=noise)))
+    for new, old in zip(*results):
+        torch.testing.assert_close(new, old, rtol=0, atol=2e-6 * float(old.abs().max()))
+
+
+# ---------------------------------------------------------------------------
+# A band of science wavelengths
+# ---------------------------------------------------------------------------
+
+BAND = [1500e-9, 1800e-9, 1600e-9]   # unsorted on purpose: the model sorts it
+
+
+@pytest.mark.parametrize("terms, fov", [((), None), ((), 10), (("static",), None)])
+def test_band_matches_the_polychromatic_camera(device, terms, fov):
+    wfs, ds = build(device, terms=terms, psf={"Wavelength": BAND, "fov": fov})
+    params = ds.DrawRandomParameters()
+    opd = params["static_opd"] if "static" in terms else torch.zeros(4, 16, 16, device=device)
+    expected = camera_psf(wfs, opd, 3.0, fov, torch.tensor(sorted(BAND)))
+    psf = ds.model.PSF(params)
+    assert psf.shape == expected.shape
+    assert torch.allclose(psf, expected, atol=1e-5 * expected.max().item())
+    strehl = ds.model.Strehl(ds.model.OTF(params))
+    if not terms:
+        torch.testing.assert_close(strehl, torch.ones_like(strehl))
+
+
+def test_band_channels_are_monochromatic_models_on_the_shortest_pixels(device):
+    """Each channel's Strehl is the monochromatic model's at its wavelength, the
+    lambda_min channel is the monochromatic PSF, and the band is their mean."""
+    _, poly = build(device, psf={"Wavelength": BAND})
+    torch.manual_seed(1)
+    params = poly.DrawRandomParameters()
+    otf = poly.model.OTF(params)
+    N = poly.model.N
+    assert otf.shape == (4, 3, N, N)
+    channels = poly.model.PSFFromOTF(otf, params, collapse=False)
+    torch.testing.assert_close(channels.mean(dim=1), poly.model.PSF(params))
+    tel0 = poly.model._GridForSize(N).otf_tel0[0]
+    per_channel = otf.real.sum((-2, -1)) / tel0.real.sum((-2, -1))
+    for i, wavelength in enumerate(sorted(BAND)):
+        _, mono = build(device, psf={"Wavelength": wavelength})
+        mono_otf = mono.model.OTF(params)
+        torch.testing.assert_close(per_channel[:, i], mono.model.Strehl(mono_otf), rtol=1e-5, atol=1e-6)
+        if i == 0:
+            mono_psf = mono.model.PSFFromOTF(mono_otf, params)
+            assert torch.allclose(channels[:, 0], mono_psf, atol=1e-5 * mono_psf.max().item())
+    # Redder channels have a higher Strehl; the band's lies between the extremes
+    assert (per_channel[:, 0] < per_channel[:, 2]).all()
+    band = poly.model.Strehl(otf)
+    assert ((band > per_channel[:, 0]) & (band < per_channel[:, 2])).all()
+
+
+def test_band_short_exposures_average_to_long_exposure(device):
+    _, ds = build(device, Nphases=4, psf={"Wavelength": BAND})
+    model = ds.model
+    params = ds.DrawRandomParameters()
+    psd = model.ResidualPSD(params)
+    long_exposure = model.PSF(params)
+    n_draws = 1000
+    mean = sum(model.ShortExposurePSF(params, psd) for _ in range(n_draws)) / n_draws
+    rel_l1 = (mean - long_exposure).abs().sum(dim=(-2, -1)) / long_exposure.sum(dim=(-2, -1))
+    assert (rel_l1 < 0.05).all()
+    c = model.N // 2
+    assert torch.allclose(mean[:, c, c], long_exposure[:, c, c], rtol=0.03)
+
+
+def test_band_gradients_reach_every_parameter(device):
+    _, ds = build(device, psf={"Wavelength": BAND})
+    params = ds.DrawRandomParameters()
+    leaves = {k: v.clone().requires_grad_(True) for k, v in params.items() if k in FIT_PARAMS}
+    (ds.model.PSF(leaves) ** 2).sum().backward()
+    for key, leaf in leaves.items():
+        assert torch.isfinite(leaf.grad).all(), key
+        assert leaf.grad.abs().sum() > 0, key
+
+
+def test_single_wavelength_list_is_monochromatic(device):
+    _, listed = build(device, psf={"Wavelength": [1600e-9]})
+    _, scalar = build(device)
+    assert not listed.model.polychromatic
+    torch.manual_seed(2)
+    params = scalar.DrawRandomParameters()
+    assert torch.equal(listed.model.PSF(params), scalar.model.PSF(params))
+
+
+def test_default_wavelength_is_the_wfs_band(device):
+    W, A, L, Dm, P = make_params(wfs_wavelength=[600e-9, 700e-9])
+    P.pop("Wavelength")
+    model = PSFDataset(WFS(W, device), W, A, L, Dm, P, device).model
+    assert model.polychromatic and model.wavelength == pytest.approx(600e-9)

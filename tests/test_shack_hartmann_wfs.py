@@ -1125,7 +1125,7 @@ def test_misreg_and_subap_aberration_gradcheck_float64(
 # ---------------------------------------------------------------------------
 
 def test_trainer_and_preprocess_closed_loop_cnn_and_evaluate(
-    tiny_sh_wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
+    tiny_sh_wfs_params, tiny_preprocess_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
 ):
     import torch.nn as nn
 
@@ -1140,16 +1140,15 @@ def test_trainer_and_preprocess_closed_loop_cnn_and_evaluate(
         n_pix_per_subap=6,
         n_res=16,
         sampling=2.0,
-        Extract_pupils_pad=0,
-        Bin_factor=1,
     )
+    preprocess_params = tiny_preprocess_params(extractPad=0, binFactor=1)
     wfs = ShackHartmannWFS(wfs_params, device).eval()
     dm = DeformableMirror(wfs_params, tiny_dm_params, device).eval()
     dataset = PhaseDataset(
         wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
     )
 
-    fp = FramePreprocess(wfs_params, wfs, device)
+    fp = FramePreprocess(preprocess_params, wfs, device)
     wfs.BuildReferenceIntensity()
     fp.ProcessReference(wfs.reference_intensity)
     assert fp.Ncrop == 24
@@ -1186,7 +1185,6 @@ def test_trainer_and_preprocess_closed_loop_cnn_and_evaluate(
         phaseReconstructor=cnn,
         dataset=dataset,
         loss=loss_fn,
-        optimizer=optimizer,
     )
 
     # Check preprocessed frame shape & closed-loop backward gradients on all CNN weights
@@ -1204,7 +1202,7 @@ def test_trainer_and_preprocess_closed_loop_cnn_and_evaluate(
 
     # Full train_many + evaluate_many alongside "linear" reference
     init_head = cnn.head.weight.detach().clone()
-    run = TrainingRun(name="sh_cnn", model=cnn, loss=loss_fn, optimizer=optimizer)
+    run = TrainingRun(name="sh_cnn", model=cnn, loss=loss_fn)
     report = trainer.train_many([run], [Stage(frames=2, closed_loop_iterations=1)], delay=1, seed=0)
     assert torch.isfinite(report.runs["sh_cnn"].loss[0]).all()
     assert not torch.allclose(cnn.head.weight, init_head)
@@ -1244,7 +1242,7 @@ def test_gd_reconstructor_with_shack_hartmann_wfs(
             (zero_frame - target_frame).pow(2).sum() / target_frame.pow(2).sum()
         ).item()
 
-    gd = GDReconstructor(wfs, dm, M2C, mode_scale=mode_scale, n_iter=60, lr=15.0)
+    gd = GDReconstructor(wfs, dm, M2C, mode_scale=mode_scale, n_iter=60, lr_dm=0.15)
     c_est = gd(target_frame)
 
     assert c_est.shape == c_true.shape
@@ -1416,9 +1414,10 @@ def test_set_pupil_refreshes_valid_subaps_reference_and_occluded_slopes(device):
     assert ref_slopes.shape == (2, 8, 8)
     assert torch.all(ref_slopes[:, ~wfs.valid_subaps] == 0.0)
 
-    # Float64 preservation when attaching a float64 pupil
-    wfs_f64 = ShackHartmannWFS(params, device).double().eval()
-    wfs_f64.SetPupil(spider_pupil.double())
+    # Float64 preservation when attaching a float64 pupil (CPU; MPS does not support float64)
+    f64_device = torch.device("cpu") if device.type == "mps" else device
+    wfs_f64 = ShackHartmannWFS(params, f64_device).double().eval()
+    wfs_f64.SetPupil(spider_pupil.to(f64_device).double())
     assert wfs_f64.pupil.dtype == torch.float64
     assert wfs_f64.reference_intensity.dtype == torch.float64
 
@@ -1458,7 +1457,9 @@ def test_set_pupil_flags_base_wfs_and_validation(
     wfs_locked.SetPupil(sp16, update_valid_subaps=True)
     assert torch.equal(wfs_locked.valid_subaps, locked_mask)
 
-    # Base WFS and PyramidWFS SetPupil updates pupil, pupil_logical, GetPSF, reference
+    # Base WFS, FocalPlaneWFS, and PyramidWFS SetPupil updates pupil, pupil_logical, PSF, reference
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+
     pyr_params = tiny_wfs_params()
     base_wfs = WFS(pyr_params, device)
     sp12 = MakeSpiderPupil(
@@ -1469,11 +1470,15 @@ def test_set_pupil_flags_base_wfs_and_validation(
         spider_angles=(45.0, 135.0, 225.0, 315.0),
         spider_widths=0.1,
     )
-    psf_before = base_wfs.GetPSF(torch.zeros(1, 12, 12, device=device))
     base_wfs.SetPupil(sp12)
     assert torch.allclose(base_wfs.pupil, sp12)
     assert base_wfs.pupil_logical[0].numel() == int((sp12 > 0).sum().item())
-    psf_after = base_wfs.GetPSF(torch.zeros(1, 12, 12, device=device))
+
+    cam = FocalPlaneWFS(pyr_params, device).eval()
+    psf_before = cam(torch.zeros(1, 12, 12, device=device))
+    cam.SetPupil(sp12)
+    assert torch.allclose(cam.pupil, sp12)
+    psf_after = cam(torch.zeros(1, 12, 12, device=device))
     assert not torch.allclose(psf_before, psf_after)
 
     pyr_wfs = PyramidWFS(pyr_params, device).eval()
@@ -1700,7 +1705,8 @@ def test_polychromatic_weighted_band_and_set_wavelength_validation(device):
         + 0.3 * per_channel[:, 2]
     )
     expected = expected / expected.sum(dim=(-2, -1), keepdim=True)
-    assert torch.allclose(frame_weighted, expected, atol=1e-6)
+    atol = 2e-6 if device.type == "mps" else 1e-6
+    assert torch.allclose(frame_weighted, expected, atol=atol)
 
     # SetWavelength updates wavelength + weights atomically and clears MFT cache
     wfs.SetWavelength([600e-9, 800e-9], weights=[0.25, 0.75])

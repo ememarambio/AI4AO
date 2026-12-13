@@ -10,7 +10,7 @@ from torch.utils.data import Dataset # type: ignore[import]
 import numpy as np
 import math
 
-from .Utils import MakePupil
+from .Utils import MakePupil, band_centre, check_params_layout
 # The PSD and transfer-function helpers live in PSD.py (shared with PSFDataset);
 # they are re-exported here so existing `from AI4AO.PhaseDataset import ...` keep working.
 from .PSD import (  # noqa: F401
@@ -193,8 +193,9 @@ class PhaseDataset(Dataset):
 
         Parameters:
             WFSParams (dict): Telescope/sensor parameters (Nres, D, Wavelength, Nphotons, RON).
-            AtmosParams (dict): Turbulence parameters (r0, L0, Nphases, Layers, f_slope, Scintillation).
-            LoopParams (dict): AO loop parameters (loopFrequency, delayFrames, windSpeedVector,
+            AtmosParams (dict): Turbulence parameters (r0, L0, Nphases, Layers, f_slope,
+                Scintillation, windSpeedVector).
+            LoopParams (dict): AO loop parameters (loopFrequency, delayFrames,
                 levelOfCorrection, loopGain, loopLeak).
             DMParams (dict): DM parameters (Nactuator, which sets the correctable band).
             device (torch.device): Device to store tensors (CPU or GPU).
@@ -204,7 +205,9 @@ class PhaseDataset(Dataset):
         self.Nres = WFSParams['Nres']
         self.photonRange = WFSParams['Nphotons']
         self.RONRange = WFSParams['RON']
-        self.wavelength = WFSParams["Wavelength"]
+        # Used only by the scintillation (Fresnel) propagation: a band uses its centre,
+        # an approximation that holds for narrow bands (amplitude is chromatic).
+        self.wavelength = band_centre(WFSParams["Wavelength"])
         self.wavenumber = 2 * torch.pi / self.wavelength
 
         # Wavelength at which r0 is conventionally quoted (standard AO literature value).
@@ -224,13 +227,14 @@ class PhaseDataset(Dataset):
         self.delayFrames = LoopParams['delayFrames']
         self.loopGainRange = LoopParams['loopGain']
         self.loopLeakRange = LoopParams['loopLeak']
-        self.windSpeedRange = LoopParams['windSpeedVector']
+        check_params_layout(LoopParams, "LoopParams")
+        self.windSpeedRange = AtmosParams['windSpeedVector']
 
         self.Nactuator = DMParams['Nactuator']
      
         self.device=device       
 
-        self.translationPhase = 1.
+        self.translationPhase = None  # built lazily, see GetMovingWavefront
         self.movingCount = 0
 
         self.height_exp_dist_lambda = 0.0003
@@ -319,7 +323,11 @@ class PhaseDataset(Dataset):
                 sqrt_fftshift_atm_PSD = torch.sqrt(torch.fft.fftshift(atm_PSD, dim=(-2, -1)))
                 self.movingScintillationWavefrontGenerator = sqrt_fftshift_atm_PSD * randMap
        
-        if idx == 1:
+        # The wind phasor is only needed to move the screens (idx > 0). Training mostly
+        # calls idx 0 alone, so it is built lazily, once per draw, on the first idx > 0
+        # (not only at idx == 1, so a non-sequential index such as ds[5] right after
+        # ds[0] is translated too).
+        if idx > 0 and self.translationPhase is None:
             phase_factor = (1j * 2 * torch.pi / self.loopFrequency * (self.windSpeedVector_x * self.fx_moving.unsqueeze(0).unsqueeze(0) + self.windSpeedVector_y * self.fy_moving.unsqueeze(0).unsqueeze(0)))
             self.translationPhase = torch.fft.fftshift(torch.exp(phase_factor), dim = (-2, -1))
  
@@ -360,7 +368,9 @@ class PhaseDataset(Dataset):
         return opdMap - masked_mean * mask
 
     def MakeLayersFromGenerator(self, idx, generator):
-        layeredOPD = torch.fft.fft2(generator * self.translationPhase ** idx, dim=(-2, -1), norm="ortho").real
+        if idx > 0:
+            generator = generator * self.translationPhase ** idx
+        layeredOPD = torch.fft.fft2(generator, dim=(-2, -1), norm="ortho").real
         layeredOPD *= torch.sqrt(self.fractionalr0)
         return layeredOPD
 
@@ -394,7 +404,7 @@ class PhaseDataset(Dataset):
         """
         Reset the temporal evolution state of the moving wavefront generator.
         """
-        self.translationPhase = 1.
+        self.translationPhase = None
         self.movingCount = 0
         
     def DrawRandomParameters(self):

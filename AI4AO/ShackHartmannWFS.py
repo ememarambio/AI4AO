@@ -331,7 +331,6 @@ class ShackHartmannWFS(WFS):
         self.nPixPerSubap = n_pix_per_subap
         self.N_mla = n_mla
         self.Npix = n_pix
-        self.crop_size = n_pix
         self.d_sub = d_sub
         self.f_lenslet = f_lenslet
         self.pixelSize = pixel_size
@@ -1824,6 +1823,11 @@ class ShackHartmannWFS(WFS):
         )
         return torch.stack([sx_map, sy_map], dim=-3)
 
+    def CheckPupilGrid(self, npix):
+        """ShackHartmannWFS validates its own ``(Nres, nSubap, nPixPerSubap, Npix)``
+        grid and supports arbitrary (including odd or non-divisible) ``Nres``."""
+        return None
+
     def BuildInteractionMatrix(
         self,
         modes,
@@ -1832,6 +1836,7 @@ class ShackHartmannWFS(WFS):
         opdOffset=0,
         single_pass=False,
         delta=None,
+        companions=True,
     ):
         """
         Build the full-frame 3-D interaction matrix ``self.iMat`` of shape

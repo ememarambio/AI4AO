@@ -16,6 +16,65 @@ def seed_everything(seed):
     np.random.seed(seed)
 
 
+# Keys that moved between the params dicts (Ideas/27, 2026-12): old dict -> {old key: new place}
+PREPROCESS_KEY_RENAMES = {
+    "Substract_Reference": "subtractReference",
+    "Extract_pupils_pad": "extractPad",
+    "Center_noise": "centerNoise",
+    "Pupil_size_noise": "pupilSizeNoise",
+    "Bin_factor": "binFactor",
+}
+_MOVED_KEYS = {
+    "WFSParams": {**{old: f'PreprocessParams["{new}"]' for old, new in PREPROCESS_KEY_RENAMES.items()},
+                  "Extract_pupils": "nowhere (it was never read)"},
+    "LoopParams": {"windSpeedVector": 'AtmosParams["windSpeedVector"]'},
+    "PreprocessParams": {**{old: f'PreprocessParams["{new}"]' for old, new in PREPROCESS_KEY_RENAMES.items()},
+                         "Extract_pupils": "nowhere (it was never read)"},
+}
+
+
+def check_params_layout(params, name):
+    """Raise a ValueError if the params dict `name` ("WFSParams", "LoopParams" or
+    "PreprocessParams") still holds keys of the layout before Ideas/27: the frame
+    preprocessing keys left WFSParams for their own PreprocessParams dict (renamed)
+    and the wind moved from LoopParams to AtmosParams. The message lists each key
+    found and its new place.
+
+    >>> check_params_layout({"Nres": 40}, "WFSParams")
+    >>> check_params_layout({"windSpeedVector": [1, 10]}, "LoopParams")
+    Traceback (most recent call last):
+    ...
+    ValueError: LoopParams holds keys of the old params layout: 'windSpeedVector' -> AtmosParams["windSpeedVector"]. See Ideas/27 and docs/params.md.
+    """
+    moved = _MOVED_KEYS[name]
+    found = [key for key in moved if key in params]
+    if found:
+        where = ", ".join(f"{key!r} -> {moved[key]}" for key in found)
+        raise ValueError(f"{name} holds keys of the old params layout: {where}. "
+                         "See Ideas/27 and docs/params.md.")
+
+
+def band_centre(wavelength):
+    """Centre (min + max) / 2 of a wavelength band, as a float in meters.
+
+    `wavelength` is a scalar or a sequence/1-D tensor of wavelengths (the
+    ``WFSParams["Wavelength"]`` convention). Modules that need a single
+    wavelength while the WFS senses a band (the DM's modal basis, the datasets'
+    scintillation) use this lambda_c, the same one the WFS masks are designed at
+    (WFS.ChromaticRatio).
+
+    >>> band_centre(635e-9)
+    6.35e-07
+    >>> round(band_centre([600e-9, 650e-9, 800e-9]) * 1e9, 6)
+    700.0
+    """
+    w = (wavelength.detach().cpu().double() if isinstance(wavelength, torch.Tensor)
+         else torch.as_tensor(wavelength, dtype=torch.float64)).reshape(-1)
+    if w.numel() == 0 or not torch.all(w > 0):
+        raise ValueError(f"wavelength must be positive and non-empty, got {wavelength!r}")
+    return float((w.min() + w.max()) / 2)
+
+
 class DelayLine:
     """FIFO of past reconstructor outputs for a loop delay of `delay` frames.
 
@@ -49,14 +108,28 @@ class DelayLine:
         return (1 - self.frac) * self._at(self.k) + self.frac * self._at(self.k + 1)
 
 
-def fused_optimizer_supported(device):
+def default_device() -> str:
+    """Return the preferred compute device available on this machine.
+
+    Prefers ``"cuda"`` when CUDA is available, then ``"mps"`` on Apple Silicon
+    Metal, and falls back to ``"cpu"``.
+    """
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def fused_optimizer_supported(device) -> bool:
     """Whether the `fused=True` fast path (AdamW, ...) can be used on `device`.
 
-    torch's fused optimizer kernels require every parameter to live on CUDA;
-    passing `fused=True` with CPU tensors raises. Callers should gate the flag
-    on this so the same code runs on a CPU-only machine.
+    torch's fused optimizer kernels are accelerated on CUDA and Apple Silicon
+    MPS (PyTorch >= 2.15), whereas CPU returns ``False``. Callers should gate
+    the flag on this so the same code runs cleanly across CUDA, MPS, and
+    CPU-only machines.
     """
-    return torch.device(device).type == "cuda"
+    return torch.device(device).type in ("cuda", "mps")
 
 
 def set_frozen(module, frozen):
@@ -380,6 +453,50 @@ def CenterCrop(image, size):
     return image[..., y0 : y0 + size, x0 : x0 + size]
 
 
+def _centroid(images):
+    """Intensity centroid (dy, dx) of (B, H, W) images, in pixels from pixel (H // 2, W // 2)."""
+    H, W = images.shape[-2:]
+    y = torch.arange(H, device=images.device, dtype=images.dtype) - H // 2
+    x = torch.arange(W, device=images.device, dtype=images.dtype) - W // 2
+    total = images.sum(dim=(-2, -1))
+    return torch.stack([(images.sum(-1) * y).sum(-1) / total,
+                        (images.sum(-2) * x).sum(-1) / total], dim=-1)
+
+
+def _sample_window(images, center, size):
+    """`size` x `size` window of (B, H, W) images whose pixel size // 2 sits at
+    (H // 2, W // 2) + center (B, 2), bilinearly interpolated (zeros outside)."""
+    H, W = images.shape[-2:]
+    d = torch.arange(size, device=images.device, dtype=images.dtype) - size // 2
+    gy = 2 * (H // 2 + center[:, 0, None] + d) / (H - 1) - 1    # (B, size), grid_sample's [-1, 1]
+    gx = 2 * (W // 2 + center[:, 1, None] + d) / (W - 1) - 1
+    grid = torch.stack(torch.broadcast_tensors(gx[:, None, :], gy[:, :, None]), dim=-1)
+    return torch.nn.functional.grid_sample(images[:, None], grid, mode="bilinear",
+                                           padding_mode="zeros", align_corners=True)[:, 0]
+
+
+def CenterPSF(psf, size, steps=2):
+    """
+    Re-center (B, H, W) PSF images on their intensity centroid and crop them to
+    (B, size, size), with sub-pixel accuracy: the window is resampled from the
+    original image with ``grid_sample`` (bilinear) instead of integer indexing.
+    The centroid ends up at pixel size // 2 (the ``CenterCrop`` convention).
+
+    The centroid is refined iteratively, since on the full frame it is pulled by
+    things far from the core (background, other sources, edge artifacts): step 1
+    takes the centroid of the full image; each further step crops a window
+    around the current estimate and adds that window's centroid to it. The final
+    center is then applied to the original image. Differentiable w.r.t. ``psf``.
+    """
+    psf = torch.as_tensor(psf)
+    if not psf.is_floating_point():
+        psf = psf.float()
+    center = _centroid(psf)
+    for _ in range(steps - 1):
+        center = center + _centroid(_sample_window(psf, center, size))
+    return _sample_window(psf, center, size)
+
+
 def estimate_psf_sampling(psf):
     """
     Plate scale of a camera image, in pixels per lambda/D, from the cutoff
@@ -410,7 +527,7 @@ def estimate_psf_sampling(psf):
     Raises ValueError below Nyquist (sampling < 2), where the support aliases,
     or when too few rings lie between 0.1 and the noise floor.
     """
-    psf = torch.as_tensor(psf, dtype=torch.float64)
+    psf = psf.detach().cpu().double() if isinstance(psf, torch.Tensor) else torch.as_tensor(psf, dtype=torch.float64)
     if psf.dim() != 2 or psf.shape[0] != psf.shape[1]:
         raise ValueError(f"estimate_psf_sampling expects a square 2-D image, got shape {tuple(psf.shape)}")
     N = psf.shape[-1]

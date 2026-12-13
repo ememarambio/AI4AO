@@ -8,8 +8,19 @@ OPD PSD -> OTF -> PSF (long exposure), plus single short-exposure draws.
 PSFDataset draws random parameters from the same params dicts and
 distributions as PhaseDataset and returns batches of PSFs.
 
-The PSF grid, pupil and normalization are those of WFS.GetPSF, so with every
-aberration switched off PSFModel.PSF reproduces GetPSF exactly.
+The PSF grid, pupil and units are those of the camera (a FocalPlaneWFS). The
+OTF needs an FFT grid (the pupil zero-padded to N pixels), so the camera is
+run at its exact sampling N / Nres, where its MFT is the same DFT as an FFT.
+With every aberration switched off PSFModel.PSF reproduces the camera's PSF
+exactly, in entrance-flux units.
+
+PSFParams["Wavelength"] may be a band (a list of wavelengths). The residual
+PSD and the OPD covariance are achromatic (meters of lag) and computed once;
+each wavelength gets its own OTF exp(-k^2 (sigma^2 - B(rho))) times its
+telescope and jitter OTFs, on the same pupil-lag grid. Each channel is
+imaged onto the shortest wavelength's pixels by a scaled DFT (factor
+lambda_min / lambda), (lambda_min / lambda)**2 dimmer per pixel, and the
+band is the channel mean: the polychromatic camera's convention.
 
 See Ideas/14-PSFDataset.md for the design and the math.
 """
@@ -19,7 +30,8 @@ import numpy as np
 import torch  # type: ignore[import]
 from torch.utils.data import Dataset  # type: ignore[import]
 
-from .Utils import CenterCrop
+from .FocalPlaneWFS import FocalPlaneWFS
+from .Utils import CenterCrop, check_params_layout
 
 from .PSD import (
     REFERENCE_WAVELENGTH,
@@ -60,14 +72,15 @@ def _AsRange(value, name):
 class PSFGrid:
     """
     Frequency/lag grids and the diffraction OTF for one PSF sampling: the
-    WFS.GetPSF grid, i.e. the Nres-pixel pupil zero-padded to N pixels.
+    camera's FFT grid, i.e. the Nres-pixel pupil zero-padded to N pixels.
 
     Attributes:
         N (int): grid size; sampling (float): effective sampling N / Nres;
         dF (float): frequency step (1/m); fx, fy, fsqr: centred frequency grids;
         f_max, inside_f_max: largest inscribed frequency and its disk mask;
         rho_x, rho_y: pupil-plane lags (m) of the unshifted OTF;
-        otf_tel0: aberration-free telescope OTF; diffraction_peak: its on-axis PSF value.
+        otf_tel0: aberration-free telescope OTF, (1, N, N), or (1, Nwavelength, N, N)
+        for a band; diffraction_peak: its on-axis PSF value (band-averaged).
     """
 
     def __init__(self, model, N):
@@ -87,7 +100,7 @@ class PSFGrid:
 
         with torch.no_grad():
             self.otf_tel0 = model.TelescopeOTF(None, self)
-            self.diffraction_peak = self.otf_tel0.real.sum(dim=(-2, -1))
+            self.diffraction_peak = model._Peak(self.otf_tel0)
 
 
 class PSFModel:
@@ -113,22 +126,33 @@ class PSFModel:
         sampling (float)           PSF pixels per lambda/D, shared by the batch; optional
         fov (float or None)        field of view in lambda/D (None: full grid); optional
 
+    PSFParams["Wavelength"] is the science wavelength, or a band (a list of
+    wavelengths; default: the WFS's wavelength or band). For a band, the
+    sampling and the field of view are in lambda_min/D (the camera's
+    convention), OTFs gain a wavelength axis, (B, Nwavelength, N, N), and the
+    PSF is the channel mean on the lambda_min pixel grid, as the camera
+    returns it. ``wavelength``/``wavenumber`` are lambda_min's (the pixel
+    scale); ``wavelengths`` holds the band, sorted ascending.
+
     `sampling` and `fov` default to PSFParams["sampling"] / PSFParams["fov"]
     when those are single values. When PSFParams gives [min, max] ranges
     (PSFDataset then draws one value per batch) the params dict must carry
     them.
 
     Args:
-        wfs (WFS): supplies the pupil (with central obstruction), D, Nres and
-            the GetPSF convention. Any WFS subclass works; only GetPSF is used.
+        wfs (WFS): the sensing WFS: its pupil, D and Nres, and its wavelength
+            for the WFS noise PSD. Any WFS subclass works.
         WFSParams, AtmosParams, LoopParams, DMParams, PSFParams (dict): instrument
             params dicts (see the "Params reference" page of the documentation
             for the PSFParams keys).
         terms (tuple): error terms to include, a subset of ALL_TERMS.
         psd_integral (str): "grid" takes the residual variance as the sum over
-            the PSD grid, like GetPSF(PhaseDataset) screens; "infinite" adds the
-            analytic Kolmogorov tail beyond the grid (maoppy), better for
-            fitting real data.
+            the PSD grid, like camera PSFs of PhaseDataset screens; "infinite"
+            adds the analytic Kolmogorov tail beyond the grid (maoppy), better
+            for fitting real data.
+        camera (FocalPlaneWFS, optional): images the static/diffraction OTF and
+            the short exposures; default FocalPlaneWFS.from_wfs(wfs). Its
+            sampling, field of view and wavelength are set for each call.
 
     Examples:
         >>> import torch
@@ -153,7 +177,7 @@ class PSFModel:
     """
 
     def __init__(self, wfs, WFSParams, AtmosParams, LoopParams, DMParams, PSFParams, device,
-                 terms=ALL_TERMS, psd_integral="grid"):
+                 terms=ALL_TERMS, psd_integral="grid", camera=None):
         unknown = set(terms) - set(ALL_TERMS)
         if unknown:
             raise ValueError(f"Unknown PSF terms {sorted(unknown)}; choose from {ALL_TERMS}")
@@ -161,6 +185,7 @@ class PSFModel:
             raise ValueError("psd_integral must be 'grid' or 'infinite'")
 
         self.wfs = wfs
+        self.camera = camera if camera is not None else FocalPlaneWFS.from_wfs(wfs)
         self.device = device
         self.terms = tuple(terms)
         self.psd_integral = psd_integral
@@ -173,18 +198,31 @@ class PSFModel:
         self.loopFrequency = LoopParams["loopFrequency"]
         self.delayFrames = LoopParams["delayFrames"]
 
-        self.wavelength = float(PSFParams.get("Wavelength", WFSParams["Wavelength"]))
-        if np.ndim(PSFParams.get("Wavelength", 0.0)) > 0:
-            raise ValueError("PSFModel is monochromatic: PSFParams['Wavelength'] must be a scalar")
+        # Science wavelength or band (default: the WFS's), sorted ascending
+        wl = PSFParams.get("Wavelength", WFSParams["Wavelength"])
+        wl = (wl.detach().cpu().double() if isinstance(wl, torch.Tensor)
+              else torch.as_tensor(wl, dtype=torch.float64)).reshape(-1)
+        if wl.numel() == 0 or not torch.all(wl > 0):
+            raise ValueError(f"PSFParams['Wavelength'] must be positive, got {PSFParams.get('Wavelength')}")
+        wl = torch.sort(wl).values
+        self.wavelengths = wl.to(device=device, dtype=torch.float32)
+        self.polychromatic = wl.numel() > 1
+        # Pixel-scale wavelength: lambda_min of a band (the camera's convention)
+        self.wavelength = float(wl[0])
         self.wavenumber = 2 * np.pi / self.wavelength
+        # lambda_min / lambda per channel: its DFT scale onto the lambda_min pixels
+        self._band_scale64 = wl[0] / wl
+        self.band_scale = self._band_scale64.to(torch.float32).to(device)
+        self._band_kernels = {}
 
         # WFS sensing wavelength (band centre for a polychromatic WFS), used only
         # to convert the WFS noise from radians to OPD.
         wl_wfs = wfs.wavelength
         self.sensing_wavelength = float((wl_wfs.min() + wl_wfs.max()) / 2)
 
-        # WFS measurement pitch in the pupil and number of illuminated pixels
-        bin_factor = WFSParams.get("Bin_factor", 1)
+        # WFS measurement pitch in the pupil and number of illuminated pixels: one
+        # detector pixel spans detectorBinning propagation pixels
+        bin_factor = wfs.detector_binning
         self.wfs_pitch = self.D * bin_factor / self.Nres
         self.n_valid_pixels = float(wfs.pupil.sum()) / bin_factor**2
 
@@ -223,7 +261,7 @@ class PSFModel:
     # ------------------------------------------------------------------
 
     def GridSize(self, sampling):
-        """Grid size N that WFS.GetPSF uses at this sampling."""
+        """Size N of the FFT grid of the OTF at this sampling (the camera's FFT grid)."""
         return self.Nres + 2 * int(np.round(self.Nres * (sampling - 1)) // 2)
 
     def AllowedSamplings(self):
@@ -440,15 +478,32 @@ class PSFModel:
 
     def TelescopeOTF(self, static_opd, grid):
         """Static/diffraction OTF (unshifted, zero lag at [0, 0]) on `grid`,
-        from WFS.GetPSF, so it shares GetPSF's pupil, padding and normalization."""
+        from the camera's PSF, so it shares the camera's pupil, padding and
+        entrance-flux units. (B, N, N), or (B, Nwavelength, N, N) for a band:
+        each wavelength is imaged on its own FFT grid (sampling N / Nres at
+        that wavelength), so every channel's OTF is on the same pupil-lag grid."""
         if static_opd is None:
             static_opd = torch.zeros(1, self.Nres, self.Nres, device=self.device)
-        psf = self.wfs.GetPSF(static_opd, sampling=grid.sampling, wl=self.wavelength)
+        if self.polychromatic:
+            psf = torch.stack([self._CameraPSF(static_opd, grid, float(w)) for w in self.wavelengths], dim=1)
+        else:
+            psf = self._CameraPSF(static_opd, grid)
         return torch.fft.ifft2(torch.fft.ifftshift(psf, dim=(-2, -1)), dim=(-2, -1))
+
+    def _CameraPSF(self, opd, grid, wavelength=None):
+        """The camera's full-frame PSF of `opd` on `grid`, at `wavelength`
+        (default: the model's wavelength, or its band, collapsed as the camera
+        does: the channel mean on the lambda_min pixels)."""
+        if wavelength is None:
+            wavelength = self.wavelengths if self.polychromatic else self.wavelength
+        with self.camera.configured(sampling=grid.sampling, fov_pix=grid.N, wavelength=wavelength):
+            return self.camera(opd)
 
     def OTF(self, params, psd=None):
         """Long-exposure OTF, (B, N, N) complex, unshifted (zero lag at [0, 0]):
-        OTF_tel * exp(-k^2 (sigma^2 - B(rho))) * OTF_jitter."""
+        OTF_tel * exp(-k^2 (sigma^2 - B(rho))) * OTF_jitter. For a band,
+        (B, Nwavelength, N, N), one OTF per wavelength on the same lag grid
+        (the OPD covariance is shared; k, OTF_tel and OTF_jitter are not)."""
         grid = self.Grid(self.Sampling(params))
         if psd is None:
             psd = self.ResidualPSD(params)
@@ -456,43 +511,86 @@ class PSFModel:
             raise ValueError(f"psd is on a {psd.shape[-1]}-pixel grid, but the sampling needs {grid.N}")
         covariance = PSDToCovariance(psd, grid.dF)
         variance = self.ResidualVariance(params, psd).view(-1, 1, 1)
-        otf = torch.exp(-self.wavenumber**2 * (variance - covariance))
+        if self.polychromatic:
+            k2 = ((2 * np.pi / self.wavelengths) ** 2).view(1, -1, 1, 1)
+            otf = torch.exp(-k2 * (variance - covariance).unsqueeze(1))
+        else:
+            otf = torch.exp(-self.wavenumber**2 * (variance - covariance))
 
         static_opd = params.get("static_opd") if "static" in self.terms else None
         otf = otf * (self.TelescopeOTF(static_opd, grid) if static_opd is not None else grid.otf_tel0)
 
         if "jitter" in self.terms and params.get("jitter") is not None:
-            otf = otf * JitterOTF(grid.rho_x, grid.rho_y, params["jitter"],
-                                  params["jitter_angle"], self.wavelength)
+            if self.polychromatic:
+                otf = otf * torch.stack([JitterOTF(grid.rho_x, grid.rho_y, params["jitter"],
+                                                   params["jitter_angle"], float(w))
+                                         for w in self.wavelengths], dim=1)
+            else:
+                otf = otf * JitterOTF(grid.rho_x, grid.rho_y, params["jitter"],
+                                      params["jitter_angle"], self.wavelength)
         return otf
 
-    def PSFFromOTF(self, otf, params=None):
+    def PSFFromOTF(self, otf, params=None, collapse=True):
         """Centred PSF from an unshifted OTF, cropped to params' field of view
-        (the configured one when params is None)."""
-        psf = torch.fft.fftshift(torch.fft.fft2(otf, dim=(-2, -1)), dim=(-2, -1)).real
-        return self.CropFOV(psf.clamp_min(0), params)
+        (the configured one when params is None).
+
+        A band OTF (B, Nwavelength, N, N) is imaged channel by channel onto the
+        lambda_min pixels; the result is their mean (B, H, W), or with
+        collapse=False every channel (B, Nwavelength, H, W)."""
+        if otf.dim() == 3:
+            psf = torch.fft.fftshift(torch.fft.fft2(otf, dim=(-2, -1)), dim=(-2, -1)).real
+            return self.CropFOV(psf.clamp_min(0), params)
+        N = otf.shape[-1]
+        fov = self.FOV(params)
+        n = N if fov is None else int(np.round(fov * self.Sampling(params)))
+        kernel = self._BandKernel(N, n)  # (Nwavelength, n, N)
+        psf = (kernel @ otf @ kernel.transpose(-1, -2)).real
+        psf = (psf * self.band_scale.view(-1, 1, 1) ** 2).clamp_min(0)
+        return psf.mean(dim=1) if collapse else psf
+
+    def _BandKernel(self, N, n):
+        """Scaled-DFT kernels (Nwavelength, n, N) from the unshifted N-point
+        OTF lags onto the n centred lambda_min pixels: exp(-2 pi i a k j / N),
+        a = lambda_min / lambda, k = pixel - n // 2 (as CenterCrop of the full
+        N-pixel PSF), j the lag of each OTF index. a = 1 is the FFT of the
+        monochromatic path. Cached per (N, n)."""
+        key = (N, n)
+        if key not in self._band_kernels:
+            k = torch.arange(n, dtype=torch.float64) - n // 2
+            j = ((torch.arange(N) + N // 2) % N - N // 2).double()
+            angle = -2 * np.pi * self._band_scale64.view(-1, 1, 1) * k.view(1, -1, 1) * j.view(1, 1, -1) / N
+            self._band_kernels[key] = torch.polar(torch.ones_like(angle), angle).to(torch.complex64).to(self.device)
+        return self._band_kernels[key]
+
+    def _Peak(self, otf):
+        """On-axis PSF value of an unshifted OTF (the sum of the OTF): (B,), the
+        channel mean on the lambda_min pixels for a band."""
+        peak = otf.real.sum(dim=(-2, -1))
+        if otf.dim() == 4:
+            peak = (peak * self.band_scale**2).mean(dim=-1)
+        return peak
 
     def CropFOV(self, psf, params=None):
-        """Centre crop to the field of view (lambda/D), exactly as WFS.GetPSF does."""
+        """Centre crop to the field of view (lambda/D), exactly as the camera does."""
         fov = self.FOV(params)
         if fov is None:
             return psf
         return CenterCrop(psf, int(np.round(fov * self.Sampling(params))))
 
     def PSF(self, params):
-        """Long-exposure PSF (B, H, W), in WFS.GetPSF units."""
+        """Long-exposure PSF (B, H, W), in the camera's entrance-flux units."""
         return self.PSFFromOTF(self.OTF(params), params)
 
     def Strehl(self, otf):
         """On-axis Strehl ratio (B,) relative to the aberration-free pupil on
         the same grid."""
-        return otf.real.sum(dim=(-2, -1)) / self._GridForSize(otf.shape[-1]).diffraction_peak
+        return self._Peak(otf) / self._GridForSize(otf.shape[-1]).diffraction_peak
 
     def ShortExposurePSF(self, params, psd=None, noise=None):
         """
         One instantaneous PSF per sample (B, H, W): a random residual screen
         drawn from the residual PSD, plus the static map and a random jitter
-        tilt, imaged with WFS.GetPSF at params' sampling and field of view.
+        tilt, imaged with the camera at params' sampling and field of view.
         Draws are independent (not a time series); on average they converge to
         PSF(params) for psd_integral="grid". Uses the global torch RNG; pass
         `noise` (complex (B, N, N)) to fix the screen.
@@ -515,7 +613,7 @@ class PSFModel:
             tilt_y = (theta[:, 0] * sin + theta[:, 1] * cos).view(-1, 1, 1)
             opd = opd + tilt_x * self.pupil_x + tilt_y * self.pupil_y
 
-        psf = self.wfs.GetPSF(opd, sampling=sampling, wl=self.wavelength)
+        psf = self._CameraPSF(opd, grid)
         return self.CropFOV(psf, params)
 
 
@@ -538,13 +636,13 @@ class PSFDataset(Dataset):
     __getitem__ call draws a fresh, independent batch.
 
     Batch dict:
-        psf (B, H, W), psf_short (B, H, W) if return_short_exposure,
+        psf (B, H, W) in entrance-flux units, psf_short (B, H, W) if return_short_exposure,
         strehl (B,), psd (B, N, N), plus every drawn parameter (see PSFModel),
         including sampling and fov as Python floats. The batch dict is itself a
         complete params dict: model.PSF(batch) reproduces batch["psf"].
 
     Args:
-        wfs, WFSParams, AtmosParams, LoopParams, DMParams, PSFParams, device, terms, psd_integral:
+        wfs, WFSParams, AtmosParams, LoopParams, DMParams, PSFParams, device, terms, psd_integral, camera:
             see PSFModel.
         return_short_exposure (bool): also return one short-exposure PSF per sample.
 
@@ -566,9 +664,9 @@ class PSFDataset(Dataset):
     """
 
     def __init__(self, wfs, WFSParams, AtmosParams, LoopParams, DMParams, PSFParams, device,
-                 terms=ALL_TERMS, return_short_exposure=False, psd_integral="grid"):
+                 terms=ALL_TERMS, return_short_exposure=False, psd_integral="grid", camera=None):
         self.model = PSFModel(wfs, WFSParams, AtmosParams, LoopParams, DMParams, PSFParams, device,
-                              terms=terms, psd_integral=psd_integral)
+                              terms=terms, psd_integral=psd_integral, camera=camera)
         self.device = device
         self.return_short_exposure = return_short_exposure
 
@@ -584,7 +682,8 @@ class PSFDataset(Dataset):
         self.levelOfCorrectionRange = LoopParams["levelOfCorrection"]
         self.loopGainRange = LoopParams["loopGain"]
         self.loopLeakRange = LoopParams["loopLeak"]
-        self.windSpeedRange = LoopParams["windSpeedVector"]
+        check_params_layout(LoopParams, "LoopParams")
+        self.windSpeedRange = AtmosParams["windSpeedVector"]
         self.height_exp_dist_lambda = 0.0003  # same as PhaseDataset
 
         self.ncpaRange = PSFParams.get("NCPA", [0.0, 0.0])

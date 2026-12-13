@@ -22,7 +22,7 @@ import torch
 
 @pytest.fixture
 def device():
-    """Defaults to CPU for speed/portability; override with AI4AO_TEST_DEVICE=cuda."""
+    """Defaults to CPU for speed/portability; override with AI4AO_TEST_DEVICE=cuda or AI4AO_TEST_DEVICE=mps."""
     return torch.device(os.environ.get("AI4AO_TEST_DEVICE", "cpu"))
 
 
@@ -56,12 +56,22 @@ def tiny_wfs_params():
             "Nphotons": [5.0, 5.0],
             "RON": [1.0, 1.0],
             "Modulation": modulation,
-            # FramePreprocess keys
-            "Substract_Reference": True,
-            "Bin_factor": 1,
-            "Center_noise": 0.0,
-            "Extract_pupils_pad": 4,
-            "Pupil_size_noise": 0.0,
+        }
+    return _make
+
+
+@pytest.fixture
+def tiny_preprocess_params():
+    """PreprocessParams factory (FramePreprocess settings); keyword arguments
+    override the defaults."""
+    def _make(**overrides):
+        return {
+            "subtractReference": True,
+            "binFactor": 1,
+            "centerNoise": 0.0,
+            "extractPad": 4,
+            "pupilSizeNoise": 0.0,
+            **overrides,
         }
     return _make
 
@@ -106,12 +116,6 @@ def tiny_sh_wfs_params():
             "useNoise": use_noise,
             "Nphotons": [5.0, 5.0],
             "RON": [1.0, 1.0],
-            # FramePreprocess keys
-            "Substract_Reference": True,
-            "Bin_factor": 1,
-            "Center_noise": 0.0,
-            "Extract_pupils_pad": 0,
-            "Pupil_size_noise": 0.0,
         }
         params.update(overrides)
         return params
@@ -127,6 +131,7 @@ def tiny_atmos_params():
         "Layers": [2, 3],
         "f_slope": 11.0 / 6.0,
         "Scintillation": False,
+        "windSpeedVector": [1.0, 10.0],
     }
 
 
@@ -138,7 +143,6 @@ def tiny_loop_params():
         "delayFrames": 1,
         "loopGain": [0.2, 0.5],
         "loopLeak": [0.9, 1.0],
-        "windSpeedVector": [1.0, 10.0],
     }
 
 

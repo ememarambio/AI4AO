@@ -35,13 +35,17 @@ WFSParams = dict(
         # -> ~1.95e6 photo-electrons / frame (log10 ~ 6.29)
         "Nphotons": [6.29, 6.29],
         "RON": [1.6, 1.6],  # OrcaFlash 4.0 v2 readout noise [e- / px / frame]
-        # FramePreprocess keys
-        "Substract_Reference": True,
-        "Extract_pupils": False,
-        "Extract_pupils_pad": 0,
-        "Center_noise": 0,
-        "Pupil_size_noise": 0.0,
-        "Bin_factor": 1,
+    }
+)
+
+
+PreprocessParams = dict(
+    {
+        "subtractReference": True,
+        "extractPad": 0,
+        "centerNoise": 0,
+        "pupilSizeNoise": 0.0,
+        "binFactor": 1,
     }
 )
 
@@ -55,6 +59,7 @@ AtmosParams = dict(
         "Layers": [7, 8],       # Half-open [7, 8) -> 7 frozen-flow layers (pinned to Oya 2014 in notebook)
         "f_slope": 11.0 / 6.0,  # von Karman / Kolmogorov spectral slope
         "Scintillation": False,
+        "windSpeedVector": [5.6, 19.06],  # Oya 2014 min/max layer wind speed [m/s]
     }
 )
 
@@ -64,7 +69,6 @@ LoopParams = dict(
     {
         "loopFrequency": 500,
         "delayFrames": 2,
-        "windSpeedVector": [5.6, 19.06],  # Oya 2014 min/max layer wind speed [m/s]
         "levelOfCorrection": [0.0, 1.0],
         "loopGain": [0.3, 0.3],
         "loopLeak": [0.99, 0.99],

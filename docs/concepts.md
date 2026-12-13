@@ -29,7 +29,8 @@ all work in OPD. Conversion to phase in radians,
 
 $$\phi = \frac{2\pi}{\lambda}\,\mathrm{OPD},$$
 
-happens only at the sensing boundary: inside `WFS.Propagator`/`WFS.GetPSF`, in the
+happens only at the sensing boundary: inside `WFS.PropagateChain` (every sensor and
+camera), in the
 scintillation (Fresnel propagation) step and in the PSF model's OTF. Variables holding
 OPD are named `opd`/`*_opd`.
 
@@ -46,6 +47,6 @@ OPD are named `opd`/`*_opd`.
 ## Instrument configuration
 
 Each instrument has a folder under `Tutorials/<Instrument>/` with a params file that
-defines plain Python dicts (`WFSParams`, `AtmosParams`, `LoopParams`, `DMParams`,
-`TrainParams`). These are passed to the constructors above. There is no separate
+defines plain Python dicts (`WFSParams`, `PreprocessParams`, `AtmosParams`, `LoopParams`,
+`DMParams`, `TrainParams`; see {doc}`params`). These are passed to the constructors above. There is no separate
 YAML/JSON configuration layer.

@@ -1,9 +1,16 @@
 import torch  # type: ignore[import]
 import torch.nn as nn  # type: ignore[import]
 
-from .Utils import MakePupil, set_frozen
+from .Utils import MakePupil, band_centre, set_frozen
 from .PhaseDataset import Zernike
 from .paths import ensure_parent
+
+def _rebuild_after_load(module, incompatible_keys):
+    """load_state_dict post-hook: the influence functions derive from the learnable
+    geometry, so rebuild them once the new values are in (in eval mode they are
+    otherwise only rebuilt by .eval() and the setters)."""
+    module._RebuildAfterSet()
+
 
 class DeformableMirror(nn.Module):
     """
@@ -53,7 +60,9 @@ class DeformableMirror(nn.Module):
         self.device = device
         self.Nres =         WFSDict["Nres"]
         self.D =            WFSDict["D"]
-        self.wavelength =   WFSDict["Wavelength"]
+        # Only scales the unit-std Zernike basis into OPD (MakeZernikeM2C): a band
+        # uses its centre, the wavelength the WFS masks are designed at.
+        self.wavelength =   band_centre(WFSDict["Wavelength"])
         self.wavenumber =   2 * torch.pi / self.wavelength
 
         self.offset_to_fit_number_of_actuators = offset_to_fit_number_of_actuators
@@ -102,6 +111,8 @@ class DeformableMirror(nn.Module):
         self.MakeZonalModes()
 
         self.initialized = True
+        # load_state_dict copies only the parameters: rebuild the influence functions
+        self.register_load_state_dict_post_hook(_rebuild_after_load)
         
 
     def forward(self, coefs):
@@ -297,7 +308,7 @@ class DeformableMirror(nn.Module):
 
                             wfs.BuildInteractionMatrix(modes, single_pass = True)
 
-                            digital_image = wfs.iMat.view(-1, wfs.Npix, wfs.Npix)
+                            digital_image = wfs.iMat.view(-1, wfs.Ndet, wfs.Ndet)
             
                             l = loss(target, digital_image)
 

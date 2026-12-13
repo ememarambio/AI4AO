@@ -11,6 +11,7 @@ from AI4AO.Utils import (
     MakePupil,
     DelayLine,
     seed_everything,
+    CenterPSF,
 )
 
 
@@ -268,7 +269,8 @@ def _noisy_psf(sampling, device, Nres=48, crop=None, photons=1e7, background=5.0
     wfs = WFS({"Nres": Nres, "sampling": 3.0, "D": 1.0, "centralObstruction": 0.3,
                "useNoise": False, "Wavelength": 700e-9}, device)
     opd = 20e-9 * torch.randn(1, Nres, Nres, device=device)    # close to diffraction limited
-    psf = wfs.GetPSF(opd, sampling=sampling, fov_pix=crop)[0]
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+    psf = FocalPlaneWFS.from_wfs(wfs, sampling=sampling, fov_pix=crop)(opd)[0]
     psf = psf / psf.sum()
     return torch.poisson(psf * photons + background)
 
@@ -277,9 +279,10 @@ def _noisy_psf(sampling, device, Nres=48, crop=None, photons=1e7, background=5.0
 @pytest.mark.parametrize("crop_fraction", [None, 0.6])
 def test_estimate_psf_sampling_recovers_sampling(device, k, crop_fraction):
     from AI4AO.Utils import estimate_psf_sampling
-    sampling = (48 + 2 * k) / 48                    # exactly what GetPSF produces
+    sampling = (48 + 2 * k) / 48                    # exactly what the camera's FFT produces
     crop = None if crop_fraction is None else int(crop_fraction * sampling * 48)
     estimate = estimate_psf_sampling(_noisy_psf(sampling, device, crop=crop))
+    assert isinstance(estimate, float)
     assert estimate == pytest.approx(sampling, rel=0.01)
 
 
@@ -532,13 +535,15 @@ def test_spider_pupil_odd_grid_center_hub_coincidence_finite_gradients(device):
     grid_d = 8.0
     tau = 0.5 * (grid_d / n_res)
 
-    D = torch.tensor(7.6, device=device, dtype=torch.float64, requires_grad=True)
-    D_sec = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
-    shift_x = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
-    shift_y = torch.tensor(0.0, device=device, dtype=torch.float64, requires_grad=True)
-    spider_angles = torch.tensor([35.0, 145.0], device=device, dtype=torch.float64, requires_grad=True)
-    spider_widths = torch.tensor([0.35, 0.40], device=device, dtype=torch.float64, requires_grad=True)
-    spider_offsets = torch.zeros((2, 2), device=device, dtype=torch.float64, requires_grad=True)
+    dtype = torch.float32 if device.type == "mps" else torch.float64
+
+    D = torch.tensor(7.6, device=device, dtype=dtype, requires_grad=True)
+    D_sec = torch.tensor(0.0, device=device, dtype=dtype, requires_grad=True)
+    shift_x = torch.tensor(0.0, device=device, dtype=dtype, requires_grad=True)
+    shift_y = torch.tensor(0.0, device=device, dtype=dtype, requires_grad=True)
+    spider_angles = torch.tensor([35.0, 145.0], device=device, dtype=dtype, requires_grad=True)
+    spider_widths = torch.tensor([0.35, 0.40], device=device, dtype=dtype, requires_grad=True)
+    spider_offsets = torch.zeros((2, 2), device=device, dtype=dtype, requires_grad=True)
 
     pupil = MakeSpiderPupil(
         n_res,
@@ -554,8 +559,8 @@ def test_spider_pupil_odd_grid_center_hub_coincidence_finite_gradients(device):
         grid_diameter=grid_d,
     )
     # Use a non-symmetric spatial weight so shift_x/shift_y gradients are non-zero too.
-    wx = torch.linspace(0.5, 2.5, n_res, device=device, dtype=torch.float64).view(1, -1)
-    wy = torch.linspace(0.7, 1.9, n_res, device=device, dtype=torch.float64).view(-1, 1)
+    wx = torch.linspace(0.5, 2.5, n_res, device=device, dtype=dtype).view(1, -1)
+    wy = torch.linspace(0.7, 1.9, n_res, device=device, dtype=dtype).view(-1, 1)
     (pupil * wx * wy).sum().backward()
 
     for name, param in [
@@ -570,3 +575,131 @@ def test_spider_pupil_odd_grid_center_hub_coincidence_finite_gradients(device):
         assert param.grad is not None, f"{name} got no gradient"
         assert torch.isfinite(param.grad).all(), f"{name} got non-finite gradient"
         assert not torch.allclose(param.grad, torch.zeros_like(param.grad)), f"{name} got zero gradient"
+
+
+def _gaussian(N, cy, cx, sigma=2.0):
+    y, x = torch.meshgrid(torch.arange(N, dtype=torch.float64), torch.arange(N, dtype=torch.float64), indexing="ij")
+    return torch.exp(-((y - cy) ** 2 + (x - cx) ** 2) / (2 * sigma ** 2))
+
+
+def test_center_psf_recenters_subpixel_shift():
+    N, size = 64, 21
+    psf = torch.stack([_gaussian(N, 20.3, 41.7), _gaussian(N, 35.6, 28.2)])
+    out = CenterPSF(psf, size)
+    assert out.shape == (2, size, size)
+    x = torch.arange(size, dtype=torch.float64) - size // 2
+    total = out.sum(dim=(-2, -1))
+    torch.testing.assert_close((out.sum(-1) * x).sum(-1) / total, torch.zeros(2, dtype=torch.float64), atol=1e-3, rtol=0)
+    torch.testing.assert_close((out.sum(-2) * x).sum(-1) / total, torch.zeros(2, dtype=torch.float64), atol=1e-3, rtol=0)
+    # same shape as a centered Gaussian, up to the smoothing of bilinear interpolation
+    expected = _gaussian(size, size // 2, size // 2)
+    torch.testing.assert_close(out / out.amax(dim=(-2, -1), keepdim=True), expected.expand(2, -1, -1), atol=5e-2, rtol=0)
+
+
+def test_center_psf_second_step_rejects_distant_source():
+    # A faint source far from the core biases the full-frame centroid; the
+    # second step (centroid of the crop) removes most of that bias.
+    N, size = 64, 15
+    psf = (_gaussian(N, 32.0, 32.0) + 0.05 * _gaussian(N, 32.0, 60.0))[None]
+    x = torch.arange(size, dtype=torch.float64) - size // 2
+    def dx(img):
+        return float((img.sum(-2) * x).sum() / img.sum())
+    assert abs(dx(CenterPSF(psf, size, steps=2)[0])) < 0.5 * abs(dx(CenterPSF(psf, size, steps=1)[0]))
+
+
+# ---------------------------------------------------------------------------
+# band_centre and a band-valued WFSParams["Wavelength"] (RepoReview 2026-12-01 PHY-13)
+# ---------------------------------------------------------------------------
+
+def test_band_centre_scalar_is_exact_and_band_is_min_max_mean(device):
+    from AI4AO.Utils import band_centre
+    assert band_centre(635e-9) == 635e-9
+    assert band_centre(torch.tensor([800e-9, 600e-9, 650e-9])) == pytest.approx(700e-9, rel=1e-12)
+    on_dev = band_centre(torch.tensor([600e-9, 800e-9], device=device))
+    assert isinstance(on_dev, float)
+    assert on_dev == pytest.approx(700e-9, rel=1e-6)
+    with pytest.raises(ValueError):
+        band_centre([])
+    with pytest.raises(ValueError):
+        band_centre([-1e-6])
+
+
+def test_dm_and_datasets_accept_a_wavelength_band(tiny_wfs_params, tiny_atmos_params,
+                                                   tiny_loop_params, tiny_dm_params, device):
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.InfinitePhaseScreen import InfinitePhaseScreen
+    from AI4AO.PhaseDataset import PhaseDataset
+    mono = tiny_wfs_params()
+    mono["Wavelength"] = 700e-9
+    band = dict(mono, Wavelength=[600e-9, 700e-9, 800e-9])
+
+    dm_band = DeformableMirror(band, tiny_dm_params, device)
+    dm_mono = DeformableMirror(mono, tiny_dm_params, device)
+    assert dm_band.wavelength == pytest.approx(700e-9, rel=1e-12)
+    assert torch.allclose(dm_band.MakeZernikeM2C(5), dm_mono.MakeZernikeM2C(5))
+
+    for cls in (PhaseDataset, InfinitePhaseScreen):
+        ds = cls(band, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device)
+        assert ds.wavelength == pytest.approx(700e-9, rel=1e-12)
+        assert torch.isfinite(ds[0]["opd"]).all()
+
+
+def test_check_params_layout_names_the_new_place_of_each_key():
+    from AI4AO.Utils import check_params_layout
+    check_params_layout({"Nres": 40, "detectorBinning": 2}, "WFSParams")
+    check_params_layout({"loopFrequency": 500}, "LoopParams")
+    with pytest.raises(ValueError, match=r"'Substract_Reference' -> PreprocessParams\[\"subtractReference\"\]"):
+        check_params_layout({"Substract_Reference": True}, "WFSParams")
+    with pytest.raises(ValueError, match=r"'Extract_pupils' -> nowhere"):
+        check_params_layout({"Extract_pupils": True}, "WFSParams")
+
+
+def test_datasets_refuse_the_wind_in_loop_params(tiny_wfs_params, tiny_atmos_params, tiny_loop_params,
+                                                 tiny_dm_params, device):
+    from AI4AO.InfinitePhaseScreen import InfinitePhaseScreen
+    from AI4AO.PhaseDataset import PhaseDataset
+    loop = dict(tiny_loop_params, windSpeedVector=[1, 10])
+    for cls in (PhaseDataset, InfinitePhaseScreen):
+        with pytest.raises(ValueError, match=r"AtmosParams\[\"windSpeedVector\"\]"):
+            cls(tiny_wfs_params(), tiny_atmos_params, loop, tiny_dm_params, device)
+
+
+# ---------------------------------------------------------------------------
+# default_device / fused_optimizer_supported
+# ---------------------------------------------------------------------------
+
+def test_default_device_precedence(monkeypatch):
+    import AI4AO
+    from AI4AO.Utils import default_device
+
+    assert AI4AO.default_device is default_device
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    assert default_device() == "cuda"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    assert default_device() == "mps"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    assert default_device() == "cpu"
+
+
+def test_fused_optimizer_supported(device):
+    from AI4AO.Utils import fused_optimizer_supported
+
+    assert fused_optimizer_supported("cpu") is False
+    assert fused_optimizer_supported(torch.device("cpu")) is False
+    assert fused_optimizer_supported("cuda") is True
+    assert fused_optimizer_supported("cuda:0") is True
+    assert fused_optimizer_supported("mps") is True
+
+    if device.type == "mps":
+        p = torch.nn.Parameter(torch.ones(4, device=device))
+        opt = torch.optim.AdamW([p], lr=1e-2, fused=True)
+        loss = (p ** 2).sum()
+        loss.backward()
+        opt.step()
+        assert torch.isfinite(p).all()

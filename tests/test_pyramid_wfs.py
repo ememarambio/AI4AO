@@ -307,3 +307,145 @@ def test_gradients_flow_through_prism_mask(tiny_wfs_params, device):
         assert grad is not None
         assert torch.isfinite(grad).all()
         assert torch.any(grad != 0)
+
+
+# ---------------------------------------------------------------------------
+# Modulation step cap and calibration round trip (RepoReview 2026-12-01 PHY-13, PHY-3)
+# ---------------------------------------------------------------------------
+
+def test_modulation_cap_warns_and_can_be_raised(tiny_wfs_params, device):
+    # 8 lambda/D needs round(6.28 * 8 / 4) * 4 = 52 steps, above the default cap of 32
+    with pytest.warns(UserWarning, match="needs 52 steps, capped at maxModulationSteps=32"):
+        wfs = PyramidWFS(tiny_wfs_params(modulation=8.0), device)
+    assert wfs.phaseMask.shape[1] == 32
+
+    wfs.maxModulationSteps = 52   # the setter rebuilds the mask
+    assert wfs.phaseMask.shape[1] == 52
+
+
+def test_modulation_below_cap_does_not_warn(tiny_wfs_params, device):
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        wfs = PyramidWFS(tiny_wfs_params(modulation=3.0), device)
+    assert wfs.phaseMask.shape[1] == 20
+
+
+def test_max_modulation_steps_params_key(tiny_wfs_params, device):
+    params = tiny_wfs_params(modulation=8.0)
+    params["MaxModulationSteps"] = 64
+    assert PyramidWFS(params, device).phaseMask.shape[1] == 52
+
+
+@pytest.mark.parametrize("value", [6, 30])
+def test_max_modulation_steps_rejects_bad_values(pyramid_wfs, value):
+    with pytest.raises(ValueError):
+        pyramid_wfs.maxModulationSteps = value
+
+
+def test_calibration_round_trip_restores_modulation(tiny_wfs_params, device, tmp_path):
+    calibrated = PyramidWFS(tiny_wfs_params(modulation=3.0), device).eval()
+    calibrated.useNoise = False
+    with torch.no_grad():
+        calibrated.mainSlope.fill_(1.5)
+    calibrated.maxModulationSteps = 24
+    path = tmp_path / "wfs.pth"
+    calibrated.SaveCalibration(str(path))
+
+    fresh = PyramidWFS(tiny_wfs_params(modulation=0.0), device).eval()
+    fresh.useNoise = False
+    with pytest.warns(UserWarning, match="calibration was made at modulation 3.0"):
+        fresh.LoadCalibration(str(path))
+
+    assert fresh.modulation == 3.0 and fresh.maxModulationSteps == 24
+    assert fresh.phaseMask.shape[1] == 20
+    opd = 1e-7 * torch.randn(2, fresh.Nres, fresh.Nres, device=device)
+    with torch.no_grad():
+        assert torch.equal(fresh(opd), calibrated(opd))
+        assert torch.equal(fresh.reference_intensity, calibrated.reference_intensity)
+
+
+def test_calibration_saved_without_config_keeps_current_modulation(tiny_wfs_params, device, tmp_path):
+    # Files saved before the optical settings were stored hold only the state_dict
+    old = PyramidWFS(tiny_wfs_params(modulation=3.0), device)
+    path = tmp_path / "old.pth"
+    torch.save({"model": old.state_dict()}, path)
+
+    fresh = PyramidWFS(tiny_wfs_params(modulation=1.0), device)
+    fresh.LoadCalibration(str(path))
+    assert fresh.modulation == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Detector binning (Ideas/27)
+# ---------------------------------------------------------------------------
+
+def _binned_pair(tiny_wfs_params, device, b=2, modulation=0.0):
+    """The same Pyramid propagated on its grid, without and with b x b detector binning."""
+    params = tiny_wfs_params(modulation=modulation)
+    plain = PyramidWFS(params, device).eval()
+    binned = PyramidWFS(dict(params, detectorBinning=b), device).eval()
+    plain.useNoise = binned.useNoise = False
+    return plain, binned
+
+
+@pytest.mark.parametrize("modulation", [0.0, 3.0])
+def test_binned_frame_is_the_block_sum_of_the_propagated_frame(tiny_wfs_params, device, modulation):
+    plain, binned = _binned_pair(tiny_wfs_params, device, modulation=modulation)
+    opd = 1e-7 * torch.randn(2, plain.Nres, plain.Nres, device=device)
+    with torch.no_grad():
+        full, det = plain(opd), binned(opd)
+    assert binned.Ndet == plain.Npix // 2 and det.shape == (2, binned.Ndet, binned.Ndet)
+    block_sum = full.reshape(2, binned.Ndet, 2, binned.Ndet, 2).sum(dim=(2, 4))
+    torch.testing.assert_close(det, block_sum, rtol=1e-5, atol=1e-8)
+    torch.testing.assert_close(det.sum(dim=(-2, -1)), torch.ones(2, device=device))
+
+
+def test_binning_puts_reference_imat_and_pupil_centers_on_the_detector(tiny_wfs_params, device):
+    plain, binned = _binned_pair(tiny_wfs_params, device, b=3)
+    assert binned.reference_intensity.shape[-2:] == (binned.Ndet, binned.Ndet)
+    np.testing.assert_allclose(binned.pupil_centers, plain.pupil_centers / 3)
+    modes = torch.zeros(3, plain.Nres, plain.Nres, device=device)
+    modes[:, plain.pupil.bool()] = 1e-8 * torch.randn(3, int(plain.pupil.sum()), device=device)
+    with torch.no_grad():
+        binned.BuildInteractionMatrix(modes)
+    assert binned.iMat.reshape(3, -1).shape == (3, binned.Ndet ** 2)
+
+
+def test_finer_propagation_keeps_the_detector_geometry(tiny_wfs_params, device):
+    """Twice the pupil sampling, binned by 2, gives the same detector and pupil layout."""
+    coarse = PyramidWFS(tiny_wfs_params(), device)
+    fine = PyramidWFS(dict(tiny_wfs_params(), Nres=24, detectorBinning=2), device)
+    assert fine.Ndet == coarse.Npix
+    np.testing.assert_allclose(fine.pupil_centers, coarse.pupil_centers)
+
+
+def test_noise_is_added_on_the_binned_frame(tiny_wfs_params, device):
+    _, binned = _binned_pair(tiny_wfs_params, device)
+    binned.useNoise = True
+    binned.SetPhotonsAndRON(torch.full((2, 1, 1), 1e4, device=device), torch.full((2, 1, 1), 2.0, device=device))
+    with torch.no_grad():
+        frame = binned(torch.zeros(2, binned.Nres, binned.Nres, device=device))
+    assert frame.shape == binned.frame_no_noise.shape == (2, binned.Ndet, binned.Ndet)
+    assert not torch.equal(frame, binned.frame_no_noise)
+
+
+def test_gradients_flow_through_detector_binning(tiny_wfs_params, device):
+    _, binned = _binned_pair(tiny_wfs_params, device)
+    binned.train()
+    binned.useNoise = False
+    opd = (1e-7 * torch.randn(1, binned.Nres, binned.Nres, device=device)).requires_grad_()
+    binned(opd).pow(2).sum().backward()
+    assert opd.grad is not None and torch.isfinite(opd.grad).all() and opd.grad.abs().sum() > 0
+    assert binned.mainSlope.grad is not None
+
+
+@pytest.mark.parametrize("b", [0, 1.5, 5])
+def test_detector_binning_must_be_a_divisor_of_the_frame(tiny_wfs_params, device, b):
+    with pytest.raises(ValueError, match="detectorBinning"):
+        PyramidWFS(dict(tiny_wfs_params(), detectorBinning=b), device)   # Npix = 36
+
+
+def test_old_wfs_params_layout_raises(tiny_wfs_params, device):
+    with pytest.raises(ValueError, match=r"'Bin_factor' -> PreprocessParams\[\"binFactor\"\]"):
+        PyramidWFS(dict(tiny_wfs_params(), Bin_factor=1, Center_noise=2), device)

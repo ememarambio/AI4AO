@@ -1,14 +1,17 @@
 # Wavefront sensing
 
 A wavefront sensor (WFS) turns an OPD screen into a detector frame. In AI4AO the base
-class {class}`~AI4AO.TorchPropagator.WFS` owns the optics shared by all sensors: the
-pupil, the Fourier propagation, detector noise, PSFs and the classical interaction
-matrix. Each sensor type subclasses it and provides its focal-plane mask:
+class {class}`~AI4AO.TorchPropagator.WFS` is the optical train shared by all sensors (see
+[The optical train](#the-optical-train) below): the pupil, the propagation, detector
+noise, the scene (star and companions) and the classical interaction matrix. Each sensor
+type subclasses it, declares its optics and builds its masks:
 
 | Class | Sensor |
 |---|---|
 | {class}`~AI4AO.PyramidWFS.PyramidWFS` | Pyramid WFS, with optional circular modulation |
 | {class}`~AI4AO.ZernikeWFS.ZernikeWFS` | Zernike WFS (`MaskType="zwfs"`) and vector Zernike WFS (`"vzwfs"`) |
+| {class}`~AI4AO.FocalPlaneWFS.FocalPlaneWFS` | Camera and focal-plane WFS (see {doc}`psf`) |
+| {class}`~AI4AO.Coronagraph.Coronagraph` | Coronagraph (see {doc}`coronagraphy`) |
 
 The WFS is also the place where OPD (meters) becomes phase (radians), at its sensing
 wavelength `WFSParams["Wavelength"]`. Everything upstream stays in meters.
@@ -23,7 +26,7 @@ import matplotlib.pyplot as plt
 import torch
 from mmengine import Config
 
-from AI4AO import PhaseDataset, PyramidWFS, ZernikeWFS, FramePreprocess, DeformableMirror
+from AI4AO import PhaseDataset, PyramidWFS, ZernikeWFS, FocalPlaneWFS, FramePreprocess, DeformableMirror
 from AI4AO import imshow, imshow_multiple
 
 device = "cpu"
@@ -100,27 +103,8 @@ plt.show()
 
 ## PSFs
 
-`GetPSF` uses the same pupil and optics. `sampling` is in pixels per λ/D and `fov` in
-λ/D. A Strehl ratio is the PSF peak divided by the peak of the aberration-free PSF.
-
-```python
-psf = wfs.GetPSF(batch["opd"], sampling=4, fov=20)
-psf_perfect = wfs.GetPSF(torch.zeros_like(batch["opd"][:1]), sampling=4, fov=20)
-strehl = psf.amax(dim=(-2, -1)) / psf_perfect.max()
-print(psf.shape, strehl[:3])     # (16, 80, 80)
-
-def log_psf(x):
-    """log10 of a PSF relative to the diffraction-limited peak, floored at 1e-6."""
-    return torch.log10(x / psf_perfect.max()).clamp_min(-6)
-
-imshow_multiple([
-    {"tensor": log_psf(psf_perfect[0]), "title": "diffraction limited"},
-    {"tensor": log_psf(psf[0]), "title": f"turbulent, Strehl {strehl[0]:.2f}"},
-], scale_reference=log_psf(psf_perfect[0]), colorbar=True)
-plt.show()
-```
-
-`scale_reference` puts both panels on the color scale of the diffraction-limited PSF.
+A PSF is the forward of a camera, {class}`~AI4AO.FocalPlaneWFS.FocalPlaneWFS`, a sensor of
+its own: see {doc}`psf`.
 
 ## Polychromatic sensing
 
@@ -150,24 +134,47 @@ never get noise, whatever `useNoise` says.
 
 {class}`~AI4AO.FramePreprocess.FramePreprocess` crops each pupil image out of the detector
 frame, optionally bins it, subtracts the reference and normalizes it. The output is the
-input of a reconstructor network: one channel per pupil image (4 for a pyramid).
+input of a reconstructor network: one channel per pupil image (4 for a pyramid). Its
+settings are the separate `PreprocessParams` dict (see {doc}`../params`); the pupil size
+and positions come from the WFS.
 
 ```python
-preprocess = FramePreprocess(WFSParams, wfs, device)
+preprocess = FramePreprocess(p.PreprocessParams, wfs, device)
 preprocess.ProcessReference(wfs.reference_intensity)   # call again if the reference changes
 
 with torch.no_grad():
     frame = wfs(batch["opd"])
     x = preprocess.ProcessFrame(frame)                          # with pupil-position/size jitter
     x_clean = preprocess.ProcessFrame(frame, add_pupil_noise=False)
-print(x.shape)    # (16, 4, 46, 46): Nres + Extract_pupils_pad pixels per side
+print(x.shape)    # (16, 4, 46, 46): Nres + extractPad pixels per side
 
 imshow(x_clean[0])     # the four pupil images the network sees
 plt.show()
 ```
 
-The jitter (`Center_noise`, `Pupil_size_noise`) is a training-time augmentation that
+The jitter (`centerNoise`, `pupilSizeNoise`) is a training-time augmentation that
 makes the network robust to small pupil misregistrations. Disable it for evaluation.
+
+## A detector coarser than the propagation grid
+
+A real detector integrates the light over each of its pixels. `WFSParams["detectorBinning"]`
+(an integer b, default 1) propagates on the `Nres * sampling` grid and then sums b × b
+pixels into one detector pixel, before the photon and read noise: the frame is
+`Nres * sampling / b` pixels across and the pupils `Nres / b`. Propagating at, say, twice
+the bench resolution samples the phase more finely, and the detector pixels then alias
+the signal as they do on the bench. The reference, the interaction matrix and
+`wfs.pupil_centers` are all in detector pixels, so `FramePreprocess` and the linear
+reconstructor work unchanged. It costs b² times the memory of the detector-sized
+propagation.
+
+```python
+fine = PyramidWFS(dict(WFSParams, Nres=80, detectorBinning=2), device).eval()
+fine.useNoise = False
+with torch.no_grad():
+    frame = fine(torch.zeros(1, 80, 80))
+print(frame.shape, fine.Ndet)    # torch.Size([1, 120, 120]) 120: the same detector as wfs
+print(FramePreprocess(p.PreprocessParams, fine, device).Nout)   # 46: 40 px pupils + 6
+```
 
 ## The classical linear reconstructor
 
@@ -191,3 +198,77 @@ plt.show()
 Higher-level code rarely calls these methods directly:
 {meth}`Trainer.linear_reconstructor <AI4AO.Trainer.Trainer.linear_reconstructor>` wraps
 them (see {doc}`training`).
+
+## The optical train
+
+Every sensor is a prefix of the same four-plane train:
+
+```{code-block} text
+P0 entrance pupil -hop A-> F1 focal plane -hop B-> P2 pupil plane -hop C-> F3 focal plane
+```
+
+| Sensor | Stops at | Masks |
+|---|---|---|
+| Pyramid, Zernike | P2 | F1 (pyramid facets and modulation steps, Zernike dot) |
+| Camera ({class}`~AI4AO.FocalPlaneWFS.FocalPlaneWFS`) | F1 | P0 (apodizer, phase diversity) |
+| Camera behind an F1 or P2 mask, coronagraph | F3 | P0, F1, P2 |
+
+A hop is a zero-padded FFT, or a matrix Fourier transform (MFT) onto a window fixed in
+angle. Each plane's mask has the shape `(Nwavelength, Nmask, H, W)`. A 3-D mask is always
+`Nmask` channels at one wavelength. Phases are in radians at λ_c, the centre of the
+band, and scaled by λ_c/λ; mask geometry is in λ_c/D. Mask channels (modulation steps,
+beam splits) are summed incoherently at the detector. A pupil-plane frame is normalized to
+sum 1, and a focal-plane frame stays in entrance-flux units (the light entering the
+telescope sums to 1).
+
+With `keep_fields=True` the field incident on every plane reached is kept as `u_P0`,
+`u_F1`, `u_P2` and `u_F3` (None past the stop), in entrance-flux units and not detached,
+so a loss can use any plane:
+
+```python
+pyramid = PyramidWFS(WFSParams, device, keep_fields=True).eval()
+with torch.no_grad():
+    pyramid(batch["opd"])
+print(pyramid.stop, pyramid.u_F1.shape, pyramid.u_F3)   # P2, (16, 1, 1, 120, 120), None
+flux = (pyramid.u_P0.abs() ** 2).sum(dim=(-2, -1))      # 1 per frame, less with an obstruction
+print(flux[:2].flatten())
+
+imshow(pyramid.u_F1[0, 0, 0].abs() ** 0.5)   # the PSF field on the pyramid tip
+plt.show()
+```
+
+Pupil-plane masks are set with `SetPlaneMask("P0" or "P2", phase, transmission)`. The F1
+mask is `SetMask` on an FFT hop, or `SetFocalMask(profile, amp)` on an MFT window
+(see its docstring for the "pass" and "block" forms).
+
+## The scene: companions
+
+Every sensor sees the star plus optional incoherent companions, each through the same
+optics with its own tilt. A {class}`~AI4AO.TorchPropagator.Companion` has a separation in
+arcsec, an angle in degrees from the +column axis towards the +row axis, and a contrast
+(a scalar, or one value per wavelength). The values can be tensors that require grad,
+for astrometry or photometry by gradient descent.
+
+```python
+from AI4AO import Companion
+
+camera = FocalPlaneWFS.from_wfs(wfs, sampling=4, fov=20)
+flat = torch.zeros(1, WFSParams["Nres"], WFSParams["Nres"])
+camera.AddCompanions([Companion(separation=0.4, angle=0, contrast=0.05),
+                      Companion(separation=0.3, angle=120, contrast=0.02)])
+with torch.no_grad():
+    scene = camera(flat)
+print(round(float(scene.sum()), 3))      # the star's flux in the field, plus 7% more
+
+imshow(torch.log10(scene[0] / scene.max()).clamp_min(-4))
+plt.show()
+camera.ClearCompanions()
+```
+
+Companions are not instrument state: they are not saved, and `FocalPlaneWFS.from_wfs`
+doesn't copy them. `Nphotons` stays the star's, so companions add their photons on top.
+Calibration (`BuildReferenceIntensity`, `BuildInteractionMatrix`,
+`BuildReconstructionMatrix`) uses the current scene, as a real system calibrates on the
+sky it observes; pass `companions=False` to calibrate on the star alone. A companion past
+`(Nres/2 − 1)` λ_min/D (where the pupil grid aliases the tilt), or outside a camera's field
+of view, raises an error.
