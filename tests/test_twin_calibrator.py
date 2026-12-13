@@ -650,3 +650,42 @@ def test_mps_above_32kb_pinv_projections_no_svd_warning_and_tiptilt_grad(
     (out_cpu * weight_base).sum().backward()
     torch.testing.assert_close(out_dev.detach().cpu(), out_cpu.detach(), rtol=1e-4, atol=1e-9)
     torch.testing.assert_close(opd_dev.grad.cpu(), opd_cpu.grad, rtol=1e-4, atol=1e-6)
+
+
+def test_headless_import_and_calibration_without_ipython(
+    tiny_wfs_params, tiny_dm_params, device, monkeypatch
+):
+    """Importing AI4AO / TwinCalibrator and running reference-frame calibration
+    with live_plot=False succeeds when IPython and IPython.display are absent."""
+    import importlib
+    import sys
+
+    monkeypatch.setitem(sys.modules, "IPython", None)
+    monkeypatch.setitem(sys.modules, "IPython.display", None)
+
+    import AI4AO
+
+    tc_mod = importlib.reload(sys.modules["AI4AO.TwinCalibrator"])
+    ai4ao_mod = importlib.reload(AI4AO)
+
+    wfs = ai4ao_mod.PyramidWFS(tiny_wfs_params(modulation=0.0), device)
+    dm = ai4ao_mod.DeformableMirror(tiny_wfs_params(modulation=0.0), tiny_dm_params, device)
+    wfs.BuildReferenceIntensity()
+    target_frame = wfs.reference_intensity.detach().clone()
+
+    calibrator = tc_mod.TwinCalibrator(wfs, dm, device)
+    loss_pupil = calibrator.fit_pupil_to_reference(
+        target_frame, wfs.parameters(), lr=1e-3, n_iter=2, live_plot=False
+    )
+    assert loss_pupil is not None and np.isfinite(loss_pupil)
+
+    loss_static = calibrator.fit_static_offsets_to_reference(
+        target_frame, static_opd_mode="pixel", n_iter=2, lr=1e-3, live_plot=False
+    )
+    assert loss_static is not None and np.isfinite(loss_static)
+
+    # Confirm live_plot=True still lazily attempts the IPython.display import.
+    with pytest.raises(ModuleNotFoundError):
+        calibrator.fit_pupil_to_reference(
+            target_frame, wfs.parameters(), lr=1e-3, n_iter=1, live_plot=True
+        )

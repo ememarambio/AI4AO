@@ -256,21 +256,25 @@ class WFS(nn.Module):
         self.focal_mask = None  # F1 mask of an MFT hop, set by SetFocalMask
         self.wavelength = ParamsDict["Wavelength"]
         self.Nres = ParamsDict["Nres"]
-        self.sampling = ParamsDict["sampling"]
-        npix = self.Nres * self.sampling
-        # propagation grid; round an Nres * sampling that is an integer up to float error
-        # (38 * (140 / 38) = 139.99999999999997 must give 140, not 139)
-        self.Npix = int(round(npix)) if abs(npix - round(npix)) < 1e-6 else int(npix)
-        if self.pupil_plane_grid:
-            self.CheckPupilGrid(npix)
+        self.Npix = int(self._InitFrameSize(ParamsDict))
+        if not hasattr(self, "sampling"):
+            self.sampling = ParamsDict.get("sampling", 1.0)
+        if self.Npix <= 0:
+            raise ValueError(f"Frame size Npix must be positive, got {self.Npix}")
         check_params_layout(ParamsDict, "WFSParams")
         self.detector_binning = ParamsDict.get("detectorBinning", 1)
-        if int(self.detector_binning) != self.detector_binning or self.detector_binning < 1:
+        if (
+            isinstance(self.detector_binning, bool)
+            or int(self.detector_binning) != self.detector_binning
+            or self.detector_binning < 1
+        ):
             raise ValueError(f"detectorBinning must be a positive integer, got {self.detector_binning}")
         self.detector_binning = int(self.detector_binning)
         if self.Npix % self.detector_binning:
-            raise ValueError(f"detectorBinning {self.detector_binning} must divide the frame size "
-                             f"Nres * sampling = {self.Npix}")
+            raise ValueError(
+                f"detectorBinning {self.detector_binning} must divide the frame size "
+                f"Npix = {self.Npix}"
+            )
         # Size of the FramePreprocess crop around each of pupil_centers; None
         # keeps FramePreprocess's pupil + extractPad crop (pupil-plane sensors).
         self.crop_size = None
@@ -308,6 +312,24 @@ class WFS(nn.Module):
         WFS.ConfigureOptics(self)
         # load_state_dict copies only the parameters: rebuild what derives from them
         self.register_load_state_dict_post_hook(_rebuild_after_load)
+
+    def _InitFrameSize(self, ParamsDict):
+        """Resolve the unbinned square detector grid dimension ``Npix``.
+
+        Base sensors compute ``round(Nres * sampling)`` and validate even pupil
+        grids via ``CheckPupilGrid`` when ``pupil_plane_grid`` is ``True``.
+        Subclasses whose detector grid is decoupled from ``Nres * sampling``
+        override this hook so ``detectorBinning`` is validated against their
+        actual unbinned ``Npix``.
+        """
+        self.sampling = ParamsDict["sampling"]
+        npix = self.Nres * self.sampling
+        # propagation grid; round an Nres * sampling that is an integer up to float error
+        # (38 * (140 / 38) = 139.99999999999997 must give 140, not 139)
+        self.Npix = int(round(npix)) if abs(npix - round(npix)) < 1e-6 else int(npix)
+        if self.pupil_plane_grid:
+            self.CheckPupilGrid(npix)
+        return self.Npix
 
     def CheckPupilGrid(self, npix):
         """Raise unless Nres and Npix = Nres * sampling are both even integers.
@@ -456,11 +478,93 @@ class WFS(nn.Module):
                 with torch.no_grad():
                     self.BuildReferenceIntensity()
 
+    def _default_float_dtype(self):
+        """Return the module's current floating dtype (tracks ``.double()`` / ``.float()``)."""
+        wl = getattr(self, "_wavelength", None)
+        if torch.is_tensor(wl) and wl.is_floating_point():
+            return wl.dtype
+        for p in self.parameters(recurse=False):
+            if p.is_floating_point():
+                return p.dtype
+        for b in self.buffers(recurse=False):
+            if b is not None and b.is_floating_point():
+                return b.dtype
+        pupil = getattr(self, "pupil", None)
+        if torch.is_tensor(pupil) and pupil.is_floating_point():
+            return pupil.dtype
+        return torch.float32
+
+    def _work_dtype(self, *tensors):
+        """Promote the module's floating dtype across any floating or complex tensor arguments."""
+        dtype = self._default_float_dtype()
+        for t in tensors:
+            if torch.is_tensor(t):
+                if t.is_floating_point():
+                    dtype = torch.promote_types(dtype, t.dtype)
+                elif torch.is_complex(t):
+                    real_dt = torch.float64 if t.dtype == torch.complex128 else torch.float32
+                    dtype = torch.promote_types(dtype, real_dt)
+        return dtype
+
+    def _apply(self, fn):
+        super()._apply(fn)
+
+        def _apply_tensor(t):
+            if t.is_complex():
+                r = fn(t.real)
+                i = fn(t.imag)
+                if r.dtype in (torch.float32, torch.float64):
+                    return torch.complex(r, i)
+            return fn(t)
+
+        for attr in (
+            "_wavelength",
+            "wavenumber",
+            "x_mask",
+            "y_mask",
+            "rho_mask",
+            "abs_x_mask",
+            "abs_y_mask",
+            "pupil",
+            "reference_intensity",
+            "mask",
+            "phaseMask",
+            "transmisionMask",
+            "image_shifts",
+        ):
+            if attr in self.__dict__:
+                val = self.__dict__[attr]
+                if torch.is_tensor(val):
+                    self.__dict__[attr] = _apply_tensor(val)
+        wl = getattr(self, "_wavelength", None)
+        if torch.is_tensor(wl):
+            self.device = wl.device
+            if "wavenumber" in self.__dict__:
+                self.__dict__["wavenumber"] = 2 * torch.pi / wl.reshape(1, -1, 1, 1)
+        for masks in getattr(self, "plane_masks", {}).values():
+            if masks is not None:
+                for k, v in list(masks.items()):
+                    if torch.is_tensor(v):
+                        masks[k] = _apply_tensor(v)
+        focal_mask = getattr(self, "focal_mask", None)
+        if focal_mask is not None:
+            if torch.is_tensor(focal_mask.get("profile")):
+                focal_mask["profile"] = _apply_tensor(focal_mask["profile"])
+            if torch.is_tensor(focal_mask.get("amp")):
+                focal_mask["amp"] = _apply_tensor(focal_mask["amp"])
+        if hasattr(self, "_kernel_cache"):
+            self._kernel_cache.clear()
+        if hasattr(self, "_clear_mft_cache"):
+            self._clear_mft_cache()
+        for hop in getattr(self, "hops", {}).values():
+            hop.kernel = None
+        return self
+
     # Number of MFT kernel sets kept per sensor (PSFDataset changes the camera
     # grid every batch, and configured() swaps it back and forth).
     KERNEL_CACHE_SIZE = 8
 
-    def BuildHopKernels(self):
+    def BuildHopKernels(self, dtype=None):
         """Build the matrix-Fourier-transform kernels of the MFT hops.
 
         Hop A (``"mft"``) maps the Nres x Nres pupil P0 onto an ``n_out`` window
@@ -485,35 +589,36 @@ class WFS(nn.Module):
         """
         A, B, C = (self.hops.get(h) for h in "ABC")
         if A is not None and A.method == "mft":
-            A.kernel, A.norm, A.flux_scale = self._HopKernel("forward", self.Nres, A)
+            A.kernel, A.norm, A.flux_scale = self._HopKernel("forward", self.Nres, A, dtype=dtype)
             if B is not None and B.method == "mft_inverse":
-                B.kernel, B.norm, _ = self._HopKernel("inverse", B.n_out, A)
+                B.kernel, B.norm, _ = self._HopKernel("inverse", B.n_out, A, dtype=dtype)
         if C is not None and C.method == "mft":
-            C.kernel, C.norm, C.flux_scale = self._HopKernel("forward", self._P2Size(), C)
+            C.kernel, C.norm, C.flux_scale = self._HopKernel("forward", self._P2Size(), C, dtype=dtype)
 
-    def _HopKernel(self, direction, n_pupil, hop):
+    def _HopKernel(self, direction, n_pupil, hop, dtype=None):
         """``(kernel, norm, flux_scale)`` of an MFT between an ``n_pupil`` pupil
         grid and the focal window of ``hop`` (n_out pixels at ``sampling`` per
         lambda_ref/D): "forward" (pupil -> focal) or "inverse" (focal ->
         pupil), from a small LRU cache keyed by the grid and the band. With a
         wavelength that requires grad nothing is cached, so every call gets a
         fresh graph."""
+        work_dtype = self._work_dtype() if dtype is None else dtype
         wl = self._wavelength
         cache = not wl.requires_grad
         if cache:
             key = (direction, n_pupil, hop.n_out, float(hop.sampling), hop.center, hop.reference,
-                   tuple(wl.tolist()))
+                   work_dtype, tuple(wl.tolist()))
             if key in self._kernel_cache:
                 self._kernel_cache.move_to_end(key)
                 return self._kernel_cache[key]
 
-        ratio = self._Ratio(hop.reference)  # lambda_ref / lambda, (Nwavelength, 1, 1, 1)
+        ratio = self._Ratio(hop.reference).to(dtype=work_dtype)  # lambda_ref / lambda, (Nwavelength, 1, 1, 1)
         geometric = hop.center == "geometric"
         center = (hop.n_out - 1) / 2 if geometric else hop.n_out // 2
-        u = (torch.arange(hop.n_out, device=self.device, dtype=torch.float32) - center) / hop.sampling
+        u = (torch.arange(hop.n_out, device=self.device, dtype=work_dtype) - center) / hop.sampling
         # The FFT convention (fftshift of the pupil) puts the pupil origin at (n + 1) // 2.
         pupil_center = n_pupil / 2 if geometric else (n_pupil + 1) // 2
-        x = (torch.arange(n_pupil, device=self.device, dtype=torch.float32) - pupil_center) / self.Nres
+        x = (torch.arange(n_pupil, device=self.device, dtype=work_dtype) - pupil_center) / self.Nres
         if direction == "forward":
             kernel = torch.exp(-1j * 2 * torch.pi * (torch.outer(x, u) * ratio))  # (Nwavelength, 1, n_pupil, n_out)
             norm = 1 / self.Nres**2
@@ -530,12 +635,21 @@ class WFS(nn.Module):
                 self._kernel_cache.popitem(last=False)
         return entry
 
-    def _NeedsKernels(self):
+    def _NeedsKernels(self, dtype=None):
         """True when a declared MFT hop has no kernel yet (or the band requires
         grad, so kernels are rebuilt for every propagation)."""
         if self._wavelength.requires_grad:
             return True
-        return any(h.method != "fft" and h.kernel is None for h in self.hops.values())
+        expected_complex = None
+        if dtype is not None:
+            expected_complex = torch.cdouble if dtype == torch.float64 else torch.cfloat
+        for h in self.hops.values():
+            if h.method != "fft":
+                if h.kernel is None:
+                    return True
+                if expected_complex is not None and h.kernel.dtype != expected_complex:
+                    return True
+        return False
 
     def _P2Size(self):
         """Size of the P2 pupil grid: P0 zero-padded by _Pad() on each side."""
@@ -600,10 +714,11 @@ class WFS(nn.Module):
         """Exact Fourier shift of each channel of a (..., Nmask, H, W) field by
         self.image_shifts (Nmask, 2): out[p] = u[p - shift]."""
         H, W = u.shape[-2:]
-        fy = torch.fft.fftfreq(H, device=u.device).view(1, -1, 1)
-        fx = torch.fft.fftfreq(W, device=u.device).view(1, 1, -1)
-        rows = self.image_shifts[:, 0].view(-1, 1, 1)
-        cols = self.image_shifts[:, 1].view(-1, 1, 1)
+        real_dtype = torch.float64 if u.dtype == torch.complex128 else torch.float32
+        fy = torch.fft.fftfreq(H, device=u.device, dtype=real_dtype).view(1, -1, 1)
+        fx = torch.fft.fftfreq(W, device=u.device, dtype=real_dtype).view(1, 1, -1)
+        rows = self.image_shifts[:, 0].to(dtype=real_dtype).view(-1, 1, 1)
+        cols = self.image_shifts[:, 1].to(dtype=real_dtype).view(-1, 1, 1)
         ramp = torch.exp(-2j * torch.pi * (fy * rows + fx * cols))  # (Nmask, H, W)
         return ifft2(fft2(u) * ramp)
 
@@ -705,10 +820,11 @@ class WFS(nn.Module):
         """
         if not self.companions:
             return self._PropagateSource(opd, pupil, stop)
-        tilts, weights = self._SceneTilts()  # (Nsrc, Nres, Nres), (Nsrc, Nwavelength)
+        work_dtype = self._work_dtype(opd, pupil)
+        tilts, weights = self._SceneTilts(dtype=work_dtype)  # (Nsrc, Nres, Nres), (Nsrc, Nwavelength)
         B, Nsrc = opd.shape[0], tilts.shape[0]
         lead = (1,) * (opd.dim() - 3)
-        opd = (opd.unsqueeze(1) + tilts.view(Nsrc, *lead, self.Nres, self.Nres)).flatten(0, 1)
+        opd = (opd.to(dtype=work_dtype).unsqueeze(1) + tilts.view(Nsrc, *lead, self.Nres, self.Nres)).flatten(0, 1)
         if pupil is not None and pupil.dim() >= 3 and pupil.shape[0] == B and B > 1:
             pupil = pupil.repeat_interleave(Nsrc, dim=0)
         image = self._PropagateSource(opd, pupil, stop)
@@ -723,15 +839,23 @@ class WFS(nn.Module):
         self._fields = {}
         self._CheckChannels()
 
-        if pupil is None:
-            pupil = self.pupil.unsqueeze(0)
+        work_dtype = self._work_dtype(opd, pupil)
         if opd.dim() == 3:
             opd = opd.unsqueeze(1)
-        if pupil.dim() == 3:
-            pupil = pupil.unsqueeze(1)
+        if pupil is None:
+            amp = self.pupil.to(dtype=work_dtype).unsqueeze(0).unsqueeze(0)
+        else:
+            if pupil.dim() == 3:
+                pupil = pupil.unsqueeze(1)
+            amp = self.pupil.to(dtype=work_dtype) * pupil.to(dtype=work_dtype)
 
-        phase = self.wavenumber * opd
-        uin = (self.pupil.unsqueeze(0) * pupil * torch.exp(1j * phase) / torch.sqrt(self.pupil.sum()))
+        if self._wavelength.dtype != work_dtype:
+            wavenumber = 2 * torch.pi / self._wavelength.to(dtype=work_dtype).reshape(1, -1, 1, 1)
+        else:
+            wavenumber = self.wavenumber
+        phase = wavenumber * opd.to(dtype=work_dtype)
+        pupil_norm = torch.sqrt(self.pupil.to(dtype=work_dtype).sum())
+        uin = amp * torch.exp(1j * phase) / pupil_norm
         uin = uin.unsqueeze(-3)  # (Nphases, Nwavelength, 1, Nres, Nres)
         self._KeepField("P0", uin)
         uin = self._ApplyPlaneMask("P0", uin)
@@ -744,8 +868,8 @@ class WFS(nn.Module):
         A = self.hops["A"]
         if A.method == "fft" and A.sampling is not None:  # a camera FFT hop: the PSF on its own grid
             return self._CameraFFT(uin, A, "F1")
-        if self._NeedsKernels():
-            self.BuildHopKernels()
+        if self._NeedsKernels(work_dtype):
+            self.BuildHopKernels(dtype=work_dtype)
         if A.method == "mft":
             out = self._PropagateMFT(uin, uin_padded, stop)
         else:
@@ -1035,7 +1159,7 @@ class WFS(nn.Module):
         (None for a pupil-plane sensor, which sees every source in its pupil)."""
         return None
 
-    def _SceneTilts(self):
+    def _SceneTilts(self, dtype=None):
         """Per-source OPD tilts (Nsrc, Nres, Nres), the star first with none,
         and per-source weights (Nsrc, Nwavelength): 1 for the star, the
         contrast for a companion. A companion at separation s (arcsec), angle
@@ -1043,15 +1167,41 @@ class WFS(nn.Module):
         radians and X (columns), Y (rows) the pupil coordinates in meters from
         the pupil centre: it lands at +column for theta = 0. The tilt is an
         OPD, so its position is fixed in angle at every wavelength."""
-        dev, Nw = self.device, self.wavelength.numel()
-        c = (torch.arange(self.Nres, device=dev, dtype=torch.float32) - (self.Nres - 1) / 2) * (self.D / self.Nres)
+        dev = self._wavelength.device if torch.is_tensor(getattr(self, "_wavelength", None)) else self.device
+        Nw = self.wavelength.numel()
+        comp_tensors = [
+            v
+            for comp in self.companions
+            for v in (comp.separation, comp.angle, comp.contrast)
+            if torch.is_tensor(v)
+        ]
+        work_dtype = self._work_dtype(*comp_tensors)
+        if isinstance(dtype, torch.dtype):
+            work_dtype = torch.promote_types(work_dtype, dtype)
+        elif torch.is_tensor(dtype):
+            work_dtype = self._work_dtype(dtype, *comp_tensors)
+        c = (torch.arange(self.Nres, device=dev, dtype=work_dtype) - (self.Nres - 1) / 2) * (self.D / self.Nres)
         Y, X = torch.meshgrid(c, c, indexing="ij")
-        tilts, weights = [torch.zeros_like(X)], [torch.ones(Nw, device=dev)]
+        tilts, weights = [torch.zeros_like(X)], [torch.ones(Nw, device=dev, dtype=work_dtype)]
         for comp in self.companions:
-            alpha = torch.as_tensor(comp.separation, device=dev, dtype=torch.float32) * ARCSEC_TO_RAD
-            theta = torch.as_tensor(comp.angle, device=dev, dtype=torch.float32) * (torch.pi / 180)
+            sep = (
+                comp.separation.to(device=dev, dtype=work_dtype)
+                if torch.is_tensor(comp.separation)
+                else torch.as_tensor(comp.separation, device=dev, dtype=work_dtype)
+            )
+            ang = (
+                comp.angle.to(device=dev, dtype=work_dtype)
+                if torch.is_tensor(comp.angle)
+                else torch.as_tensor(comp.angle, device=dev, dtype=work_dtype)
+            )
+            alpha = sep * ARCSEC_TO_RAD
+            theta = ang * (torch.pi / 180)
             tilts.append(alpha * (X * torch.cos(theta) + Y * torch.sin(theta)))
-            contrast = torch.as_tensor(comp.contrast, device=dev, dtype=torch.float32).reshape(-1)
+            contrast = (
+                comp.contrast.to(device=dev, dtype=work_dtype)
+                if torch.is_tensor(comp.contrast)
+                else torch.as_tensor(comp.contrast, device=dev, dtype=work_dtype)
+            ).reshape(-1)
             if contrast.numel() not in (1, Nw):
                 raise ValueError(f"A companion's contrast has {contrast.numel()} values for {Nw} wavelengths.")
             weights.append(contrast.expand(Nw))
@@ -1077,10 +1227,29 @@ class WFS(nn.Module):
         finally:
             self.companions = saved
 
+    def _SafeFrameNormDenom(self, raw_sum, photons):
+        """Smooth :math:`C^\\infty` strictly positive denominator for noisy unit-sum frames.
+
+        Equals ``raw_sum`` identically whenever ``raw_sum > 21 * tau`` (with
+        ``tau = max(1.0, 0.02 * photons)``), while smoothly flooring at ``>= tau > 0``
+        when readout noise drives ``raw_sum <= 0``.
+        """
+        photons_t = (
+            photons.to(device=raw_sum.device, dtype=raw_sum.dtype)
+            if torch.is_tensor(photons)
+            else torch.as_tensor(photons, device=raw_sum.device, dtype=raw_sum.dtype)
+        )
+        tau = torch.clamp(0.02 * photons_t, min=1.0)
+        return tau + tau * torch.nn.functional.softplus(
+            (raw_sum - tau) / tau, threshold=20.0
+        )
+
     def AddNoiseToFrame(self, frame = None):
         """Poisson noise for the scene's photons and read-out noise self.RON. A
         pupil-plane frame (sum 1) gets ``Nphotons * (1 + sum of contrasts)``
-        photons and is renormalized to sum 1; a focal-plane frame is in
+        photons and is renormalized via a smooth strictly positive ``softplus``
+        denominator floor (exact unit sum 1 at normal SNR, no sign inversion or
+        zero division when RON dominates); a focal-plane frame is in
         entrance-flux units, where a companion already carries its contrast,
         so it stays (Poisson(frame * Nphotons) + RON * n) / Nphotons."""
         if frame is None:
@@ -1090,7 +1259,11 @@ class WFS(nn.Module):
             frame * photons
         ) + self.RON * torch.randn_like(frame)
         if self.normalize_frame:
-            return frame_with_noise / frame_with_noise.sum(dim=(-2, -1), keepdim=True)
+            S = frame_with_noise.sum(dim=(-2, -1), keepdim=True)
+            S_safe = self._SafeFrameNormDenom(S, photons)
+            self._last_noise_denom = S_safe
+            return frame_with_noise / S_safe
+        self._last_noise_denom = None
         return frame_with_noise / self.Nphotons
 
     def SetMask(self, phaseMask=None, transmisionMask=None):
@@ -1129,8 +1302,11 @@ class WFS(nn.Module):
         if phaseMask is None and transmisionMask is None:
             self.mask = None
             return
-        shape = (phaseMask if phaseMask is not None else transmisionMask).shape[-2:]
-        mask = torch.ones(1, 1, *shape, device=self.device, dtype=torch.cfloat) / (shape[-2] * shape[-1])  # the FFT round trip of this grid
+        ref_mask = phaseMask if phaseMask is not None else transmisionMask
+        shape = ref_mask.shape[-2:]
+        real_dtype = self._work_dtype(phaseMask, transmisionMask)
+        complex_dtype = torch.cdouble if real_dtype == torch.float64 else torch.cfloat
+        mask = torch.ones(1, 1, *shape, device=self.device, dtype=complex_dtype) / (shape[-2] * shape[-1])  # the FFT round trip of this grid
         if phaseMask is not None:
             mask = mask * torch.exp(1j * _as_plane_mask(phaseMask, "phaseMask").unsqueeze(0))
         if transmisionMask is not None:
@@ -1150,14 +1326,17 @@ class WFS(nn.Module):
         """
         tempUseNoise = self.useNoise
         self.useNoise = False
-        with self._Scene(companions):
-            self.reference_intensity = self.Propagator(
-                torch.zeros(
-                    (1, self.Nres, self.Nres), dtype=torch.float32, device=self.device
-                ) + opdOffset, pupil
-            )
-        self.reference_intensity = self.reference_intensity.squeeze()
-        self.useNoise = tempUseNoise
+        try:
+            zero_dtype = self._work_dtype(opdOffset if torch.is_tensor(opdOffset) else None, pupil)
+            with self._Scene(companions):
+                self.reference_intensity = self.Propagator(
+                    torch.zeros(
+                        (1, self.Nres, self.Nres), dtype=zero_dtype, device=self.device
+                    ) + opdOffset, pupil
+                )
+            self.reference_intensity = self.reference_intensity.squeeze()
+        finally:
+            self.useNoise = tempUseNoise
 
     def BuildReconstructionMatrix(self, modes, pupil = None, batch_size=30, opdOffset=0, companions=True):
         """
@@ -1192,35 +1371,33 @@ class WFS(nn.Module):
     def _BuildInteractionMatrix(self, modes, pupil, batch_size, opdOffset, single_pass):
         tempUseNoise = self.useNoise
         self.useNoise = False
-        # Small OPD perturbation for the finite difference
-        delta = 1 / 100
+        try:
+            # Small OPD perturbation for the finite difference
+            delta = 1 / 100
 
-        if pupil is None:
-            pupil = self.pupil.unsqueeze(0)
+            if single_pass and self.reference_intensity is None:
+                self.BuildReferenceIntensity(opdOffset, pupil)
 
+            Nmodes = modes.shape[0]
+            iMat_parts = []
 
-        if single_pass and self.reference_intensity is None:
-            self.BuildReferenceIntensity(opdOffset, pupil)
+            for i in range(0, Nmodes, batch_size):
+                modes_batch = modes[i : i + batch_size]  # (Npix^2, batch_size)
 
-        Nmodes = modes.shape[0]
-        iMat_parts = []
+                # reshape to (1, Npix, Npix, batch_size) if needed by Propagator
+                push = self.Propagator(modes_batch * delta + opdOffset, pupil)
+                if single_pass:
+                    pull = self.reference_intensity
+                    signal = (push - pull) / (1.0 * delta)
+                else:
+                    pull = self.Propagator(-modes_batch * delta + opdOffset, pupil)
+                    signal = (push - pull) / (2.0 * delta)
 
-        for i in range(0, Nmodes, batch_size):
-            modes_batch = modes[i : i + batch_size]  # (Npix^2, batch_size)
+                iMat_parts.append(signal)
 
-            # reshape to (1, Npix, Npix, batch_size) if needed by Propagator
-            push = self.Propagator(modes_batch * delta + opdOffset, pupil)
-            if single_pass:
-                pull = self.reference_intensity
-                signal = (push - pull) / (1.0 * delta)
-            else:
-                pull = self.Propagator(-modes_batch * delta + opdOffset, pupil)
-                signal = (push - pull) / (2.0 * delta)
-
-            iMat_parts.append(signal)
-
-        self.iMat = torch.cat(iMat_parts, dim=0).squeeze()  # shape: (Nmodes, Ndet^2)
-        self.useNoise = tempUseNoise
+            self.iMat = torch.cat(iMat_parts, dim=0).squeeze()  # shape: (Nmodes, Ndet^2)
+        finally:
+            self.useNoise = tempUseNoise
 
     def GetReconstructedOPD(self, intensity):
         """
@@ -1298,11 +1475,18 @@ class WFS(nn.Module):
         """Scalar sensing wavelength (meters), or a 1-D tensor of Nwavelength
         wavelengths for parallel polychromatic propagation (see Propagator).
         """
-        value = torch.as_tensor(value, device=self.device, dtype=torch.float32)
+        default_dt = self._default_float_dtype()
+        if torch.is_tensor(value) and value.is_floating_point():
+            target_dt = torch.promote_types(value.dtype, default_dt)
+            value = value.to(device=self.device, dtype=target_dt)
+        else:
+            value = torch.as_tensor(value, device=self.device, dtype=default_dt)
         assert not torch.is_complex(value) and torch.all(value > 0), "wavelength must be real and positive"
         assert value.dim() <= 1, "wavelength must be scalar (0-d) or a 1-D tensor of wavelengths"
         self._wavelength = value.reshape(-1)
-        self.wavenumber = 2 * torch.pi / value.reshape(1, -1, 1, 1)
+        cls_wn = getattr(type(self), "wavenumber", None)
+        if not (isinstance(cls_wn, property) and cls_wn.fset is None):
+            self.wavenumber = 2 * torch.pi / value.reshape(1, -1, 1, 1)
         for hop in getattr(self, "hops", {}).values():  # MFT kernels depend on the band
             hop.kernel = None
 

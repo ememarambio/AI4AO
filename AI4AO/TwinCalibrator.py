@@ -6,7 +6,6 @@ import matplotlib.pyplot as plt
 from .FocalPlaneWFS import FocalPlaneWFS
 from .Utils import imshow_multiple, fused_optimizer_supported, mps_safe_pinv
 from .paths import get_data_dir
-from IPython.display import display, clear_output
 
 
 class TwinCalibrator:
@@ -110,6 +109,8 @@ class TwinCalibrator:
         wfs.train()
 
         if live_plot:
+            from IPython.display import display, clear_output
+
             fig, ax = plt.subplots(figsize=(6, 6))
             img = ax.imshow(reference_frame.cpu().detach().numpy())
             fig.colorbar(img)
@@ -155,6 +156,8 @@ class TwinCalibrator:
         bench_quadrants = reference_frame.view(2, half, 2, half).permute(0, 2, 1, 3).sum(dim=(-2, -1))
 
         if live_plot:
+            from IPython.display import display, clear_output
+
             fig, ax = plt.subplots(figsize=(6, 6))
             img = ax.imshow(reference_frame.cpu().detach().numpy())
             fig.colorbar(img)
@@ -406,6 +409,8 @@ class TwinCalibrator:
         self._set_static_lr(optimizer, lr)
 
         if live_plot:
+            from IPython.display import display, clear_output
+
             fig, ax = plt.subplots(figsize=(6, 6))
             img = ax.imshow(reference_frame.cpu().detach().numpy())
             fig.colorbar(img)
@@ -491,6 +496,8 @@ class TwinCalibrator:
             static_groups = self._static_param_groups(residual_lr_factor)
 
         if live_plot:
+            from IPython.display import display, clear_output
+
             fig, ax = imshow_multiple([
                         {"tensor": target, "title": "Bench iMat", "same_scale": True},
                         {"tensor": target, "title": "Calibrated iMat", "same_scale": True},
@@ -840,6 +847,8 @@ class TwinCalibrator:
             optimizer = torch.optim.Adam(param_groups, fused=fused_optimizer_supported(self.device))
 
             if live_plot:
+                from IPython.display import display, clear_output
+
                 fig, ax = imshow_multiple([
                     {"tensor": psfs, "title": "Camera PSF", "same_scale": True},
                     {"tensor": psfs, "title": "Model PSF", "same_scale": True},

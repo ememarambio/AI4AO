@@ -817,3 +817,431 @@ def test_area_resample_differentiable_wrt_image_and_scale(device):
             lm = (_brute_force_area_resample_f64(psf_ref.detach(), sm, Npix_out) * weights64).sum()
             scale_fd[w] = (lp - lm) / (2 * eps)
     torch.testing.assert_close(scale.grad.cpu().double(), scale_fd, rtol=1e-3, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# WFS backbone: single-power smooth pupil, _InitFrameSize + detectorBinning,
+# float64 _SceneTilts, and smooth low-SNR AddNoiseToFrame denominator floor
+# ---------------------------------------------------------------------------
+
+def test_smooth_spider_pupil_applied_once_when_pupil_omitted(device):
+    """When pupil=None, WFS propagation and BuildInteractionMatrix apply
+    self.pupil once (matching an all-ones external pupil), and FocalPlaneWFS
+    full-FoV entrance flux equals sum(A^2)/sum(A) rather than sum(A^4)/sum(A)."""
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+    from AI4AO.PhaseDataset import Zernike
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.Utils import MakeSpiderPupil
+
+    Nres = 16
+    D = 8.0
+    wl = 700e-9
+    A = MakeSpiderPupil(
+        Nres,
+        device=device,
+        D=D,
+        D_sec=2.4,
+        spider_angles=(45.0, 135.0, 225.0, 315.0),
+        spider_widths=0.35,
+    )
+    assert ((A > 0) & (A < 1)).any()
+
+    params = {
+        "Nres": Nres,
+        "sampling": 2.0,
+        "D": D,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+        "Wavelength": wl,
+        "Modulation": 0.0,
+    }
+    wfs = PyramidWFS(params, device).eval()
+    wfs.SetPupil(A)
+
+    opd = 30e-9 * torch.randn(2, Nres, Nres, device=device)
+    ones_2d = torch.ones(Nres, Nres, device=device)
+    ones_3d = torch.ones(2, Nres, Nres, device=device)
+
+    with torch.no_grad():
+        frame_none = wfs(opd)
+        frame_ones_2d = wfs(opd, pupil=ones_2d)
+        frame_ones_3d = wfs(opd, pupil=ones_3d)
+    torch.testing.assert_close(frame_none, frame_ones_2d, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(frame_none, frame_ones_3d, rtol=0.0, atol=1e-6)
+
+    _, modes = Zernike(A > 0, j=5)
+    modes = modes * 1e-8
+    for single_pass in (False, True):
+        wfs.reference_intensity = None
+        wfs.BuildInteractionMatrix(modes, pupil=None, single_pass=single_pass)
+        imat_none = wfs.iMat.clone()
+
+        wfs.reference_intensity = None
+        wfs.BuildInteractionMatrix(modes, pupil=ones_2d, single_pass=single_pass)
+        imat_ones = wfs.iMat.clone()
+
+        torch.testing.assert_close(imat_none, imat_ones, rtol=0.0, atol=1e-6)
+
+    expected_single_flux = A.pow(2).sum() / A.sum()
+    wrong_squared_flux = A.pow(4).sum() / A.sum()
+    assert float((expected_single_flux - wrong_squared_flux).abs()) > 0.05
+
+    zeros = torch.zeros(1, Nres, Nres, device=device)
+    for propagation in ("mft", "fft"):
+        camera = FocalPlaneWFS(params, device, sampling=2.0, fov=None, propagation=propagation).eval()
+        camera.SetPupil(A)
+        with torch.no_grad():
+            psf_none = camera(zeros)
+            psf_ones = camera(zeros, pupil=ones_2d)
+        torch.testing.assert_close(psf_none, psf_ones, rtol=0.0, atol=1e-6)
+        torch.testing.assert_close(
+            psf_none.sum(), expected_single_flux, rtol=1e-4, atol=1e-6
+        )
+
+
+@pytest.mark.parametrize("sensor_kind", ["pyramid", "camera"])
+def test_external_amplitude_offset_multiplies_instrument_pupil_gradcheck_float64(device, sensor_kind):
+    """External positive amplitude modulation ext_pupil = exp(log_amp)
+    multiplies the smooth spidered instrument pupil differentiably, yields
+    finite gradients on partially occluded pupils, and passes float64 gradcheck."""
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.Utils import MakeSpiderPupil
+
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    Nres = 8
+    params = {
+        "Nres": Nres,
+        "sampling": 2.0,
+        "D": 8.0,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+        "Wavelength": 700e-9,
+        "Modulation": 0.0,
+    }
+    A = MakeSpiderPupil(
+        Nres,
+        device=gc_device,
+        D=8.0,
+        D_sec=2.0,
+        spider_angles=(35.0, 125.0),
+        spider_widths=0.45,
+        dtype=torch.float64,
+    )
+    if sensor_kind == "pyramid":
+        sensor = PyramidWFS(params, gc_device).double().eval()
+    else:
+        sensor = FocalPlaneWFS(params, gc_device, sampling=2.0, fov_pix=8).double().eval()
+    sensor.SetPupil(A)
+
+    # Partially occluded external pupil mask must produce finite non-NaN gradients.
+    half_mask = torch.ones(Nres, Nres, device=gc_device, dtype=torch.float64)
+    half_mask[:, : Nres // 2] = 0.0
+    opd_masked = (40e-9 * torch.randn(1, Nres, Nres, device=gc_device, dtype=torch.float64)).requires_grad_()
+    log_amp_masked = torch.zeros(Nres, Nres, device=gc_device, dtype=torch.float64, requires_grad=True)
+    out_masked = sensor(opd_masked, pupil=half_mask * torch.exp(log_amp_masked))
+    out_masked.pow(2).sum().backward()
+    assert opd_masked.grad is not None and torch.isfinite(opd_masked.grad).all()
+    assert log_amp_masked.grad is not None and torch.isfinite(log_amp_masked.grad).all()
+
+    # Double-precision autograd gradcheck w.r.t. (opd, log_amp) with ext_pupil initialized to 1.0.
+    opd_scale = 1e-7
+    opd_units = (0.4 * torch.randn(1, Nres, Nres, device=gc_device, dtype=torch.float64)).requires_grad_()
+    log_amp = torch.zeros(Nres, Nres, device=gc_device, dtype=torch.float64, requires_grad=True)
+
+    sample = sensor(opd_units * opd_scale, pupil=torch.exp(log_amp))
+    assert sample.dtype == torch.float64
+
+    assert torch.autograd.gradcheck(
+        lambda x, la: sensor(x * opd_scale, pupil=torch.exp(la)),
+        (opd_units, log_amp),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+def test_scene_tilts_companion_gradcheck_float64(device):
+    """_SceneTilts preserves float64 precision so companion separation, angle,
+    and contrast pass double-precision gradcheck alongside opd."""
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+    from AI4AO.TorchPropagator import ARCSEC_TO_RAD, Companion
+
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    Nres = 8
+    wl = 1e-6
+    D = 1.0
+    lambda_d_arcsec = wl / D / ARCSEC_TO_RAD
+    params = {
+        "Nres": Nres,
+        "sampling": 2.0,
+        "D": D,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+        "Wavelength": wl,
+    }
+    camera = FocalPlaneWFS(params, gc_device, sampling=2.0, fov_pix=8).double().eval()
+
+    opd_scale = 1e-7
+    opd_units = (0.3 * torch.randn(1, Nres, Nres, device=gc_device, dtype=torch.float64)).requires_grad_()
+    sep = torch.tensor(1.4 * lambda_d_arcsec, device=gc_device, dtype=torch.float64, requires_grad=True)
+    ang = torch.tensor(35.0, device=gc_device, dtype=torch.float64, requires_grad=True)
+    con = torch.tensor(0.25, device=gc_device, dtype=torch.float64, requires_grad=True)
+
+    def _forward_with_companion(x, s, a, c):
+        camera.companions = [Companion(s, a, c)]
+        tilts, weights = camera._SceneTilts()
+        assert tilts.dtype == torch.float64 and weights.dtype == torch.float64
+        return camera(x * opd_scale)
+
+    assert torch.autograd.gradcheck(
+        _forward_with_companion,
+        (opd_units, sep, ang, con),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+class _DecoupledGridWFS(WFS):
+    """Minimal WFS subclass whose unbinned detector grid Npix is independent
+    of odd pupil resolution Nres, exercising WFS._InitFrameSize + BinDetector."""
+
+    pupil_plane_grid = False
+
+    def _InitFrameSize(self, ParamsDict):
+        return int(ParamsDict["Npix"])
+
+    def __init__(self, ParamsDict, device):
+        super().__init__(ParamsDict, device)
+        self.ConfigureOptics()
+        self.pupil_centers = [[self.Npix // 2, self.Npix // 2]]
+        self.initialized = True
+
+    def ConfigureOptics(self):
+        self.stop = "F1"
+        self.hops = {"A": self._make_hop()}
+        self.focal_outside = "block"
+        self.image_shifts = None
+        self._CheckOptics()
+
+    def _make_hop(self):
+        from AI4AO.TorchPropagator import Hop
+
+        return Hop("mft", n_out=self.Npix, sampling=2.0, center="geometric", reference="center")
+
+
+def test_subclass_init_frame_size_hook_and_detector_binning(device):
+    """A subclass with odd Nres=25 and decoupled unbinned Npix=24 validates
+    detectorBinning against Npix=24 (accepting 2 -> Ndet=12, rejecting 5) and
+    sums 2x2 intensity blocks linearly with finite non-zero opd.grad."""
+    import numpy as np
+
+    base_params = {
+        "Nres": 25,
+        "Npix": 24,
+        "D": 1.0,
+        "Wavelength": 700e-9,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    wfs_unbinned = _DecoupledGridWFS(dict(base_params, detectorBinning=1), device).eval()
+    wfs_binned = _DecoupledGridWFS(dict(base_params, detectorBinning=2), device).eval()
+
+    assert wfs_unbinned.Npix == 24 and wfs_unbinned.Ndet == 24
+    assert wfs_binned.Npix == 24 and wfs_binned.Ndet == 12
+    np.testing.assert_allclose(wfs_binned.pupil_centers, np.array([[6.0, 6.0]]))
+
+    with pytest.raises(ValueError, match="detectorBinning"):
+        _DecoupledGridWFS(dict(base_params, detectorBinning=5), device)
+
+    opd = (50e-9 * torch.randn(2, 25, 25, device=device)).requires_grad_()
+    frame_binned = wfs_binned(opd)
+    assert frame_binned.shape == (2, 12, 12)
+
+    with torch.no_grad():
+        frame_unbinned = wfs_unbinned(opd.detach())
+        expected_block_sum = frame_unbinned.reshape(2, 12, 2, 12, 2).sum(dim=(2, 4))
+    torch.testing.assert_close(frame_binned.detach(), expected_block_sum, rtol=0.0, atol=1e-6)
+
+    frame_binned.pow(2).sum().backward()
+    assert opd.grad is not None and torch.isfinite(opd.grad).all()
+    assert opd.grad.abs().sum() > 0
+
+
+def test_high_snr_noisy_frames_preserve_unit_sum(device):
+    """At high SNR (Nphotons = 1e4, RON = 0.0), the softplus-floored noisy
+    frame denominator equals the exact frame sum and preserves unit sum."""
+    from AI4AO.PyramidWFS import PyramidWFS
+
+    params = {
+        "Nres": 16,
+        "sampling": 2.0,
+        "D": 1.0,
+        "centralObstruction": 0.0,
+        "useNoise": True,
+        "Wavelength": 700e-9,
+        "Modulation": 0.0,
+    }
+    wfs = PyramidWFS(params, device).eval()
+    wfs.SetPhotonsAndRON(1e4, 0.0)
+    opd = 40e-9 * torch.randn(2, 16, 16, device=device)
+    with torch.no_grad():
+        noisy = wfs(opd)
+    torch.testing.assert_close(
+        noisy.sum(dim=(-2, -1)), torch.ones(2, device=device), rtol=1e-5, atol=0.0
+    )
+
+
+def test_extreme_ron_low_flux_noisy_frames_positive_denom_and_finite_grad(device):
+    """At extreme low SNR (Nphotons = 2.0, RON = 10.0 on 32x32 pixels), 64 noisy
+    draws produce strictly positive normalization denominators, finite frames
+    and opd.grad under quadratic loss, no negative-sum sign inversion of bright
+    spots, and C^inf float64 gradcheck on _SafeFrameNormDenom."""
+    from AI4AO.PyramidWFS import PyramidWFS
+
+    params = {
+        "Nres": 16,
+        "sampling": 2.0,  # Npix = 32 -> (32, 32) detector pixels
+        "D": 1.0,
+        "centralObstruction": 0.0,
+        "useNoise": True,
+        "Wavelength": 700e-9,
+        "Modulation": 0.0,
+    }
+    wfs = PyramidWFS(params, device).eval()
+    assert (wfs.Ndet, wfs.Ndet) == (32, 32)
+    wfs.SetPhotonsAndRON(2.0, 10.0)
+
+    torch.manual_seed(42)
+    opd = (50e-9 * torch.randn(64, 16, 16, device=device)).requires_grad_()
+    noisy_frames = wfs(opd)
+    denom = wfs._last_noise_denom
+
+    assert noisy_frames.shape == (64, 32, 32)
+    assert denom is not None and denom.shape == (64, 1, 1)
+    assert torch.all(denom > 0.0)
+    assert torch.isfinite(noisy_frames).all()
+
+    # Recover the unnormalized noisy photoelectrons + RON tensor; confirm that
+    # raw total sums include negative realizations yet never invert pixel signs.
+    raw_noisy = noisy_frames.detach() * denom.detach()
+    raw_sums = raw_noisy.sum(dim=(-2, -1))
+    assert (raw_sums < 0.0).any()
+
+    signal_component = (wfs.frame_no_noise.detach() * 2.0) / denom.detach()
+    bright_mask = wfs.frame_no_noise.detach() > 1e-3
+    assert bright_mask.any()
+    assert torch.all(signal_component[bright_mask] > 0.0)
+
+    # Contrast against unfloored division by raw S: whenever raw_sums < 0,
+    # raw division inverts the positive signal expectation (< 0), whereas
+    # S_safe > 0 keeps every bright pixel's signal expectation strictly > 0
+    # both per-draw and in Monte Carlo expectation across bright vs dark pixels.
+    neg_draws = (raw_sums < 0.0).squeeze(-1)
+    raw_div_signal = (wfs.frame_no_noise.detach()[neg_draws] * 2.0) / raw_sums[neg_draws].unsqueeze(-1)
+    assert torch.all(raw_div_signal[bright_mask[neg_draws]] < 0.0)
+    assert torch.all(signal_component[neg_draws][bright_mask[neg_draws]] > 0.0)
+
+    spot_clean = torch.zeros(1, 32, 32, device=device)
+    spot_clean[:, 15:17, 15:17] = 0.25
+    mc_eta = 10.0 * torch.randn(4096, 32, 32, device=device)
+    mc_raw = spot_clean * 2.0 + mc_eta
+    mc_denom = wfs._SafeFrameNormDenom(mc_raw.sum(dim=(-2, -1), keepdim=True), 2.0)
+    mc_norm = mc_raw / mc_denom
+    assert float(mc_norm[:, 15:17, 15:17].mean()) > float(mc_norm[:, :8, :8].mean()) + 0.1
+
+    loss = noisy_frames.pow(2).sum()
+    loss.backward()
+    assert opd.grad is not None
+    assert torch.isfinite(opd.grad).all()
+    assert opd.grad.abs().sum() > 0
+
+    # Double-precision gradcheck on _SafeFrameNormDenom across negative, zero, and positive sums.
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    s_probe = torch.tensor(
+        [-250.0, -3.5, 0.0, 1.0, 45.0],
+        device=gc_device,
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    assert torch.autograd.gradcheck(
+        lambda s: wfs._SafeFrameNormDenom(s, 2.0),
+        (s_probe,),
+        eps=1e-6,
+        atol=1e-6,
+        rtol=1e-5,
+    )
+
+
+class _ReadOnlyWavenumberPresetSamplingWFS(_DecoupledGridWFS):
+    """Subclass with a pre-set sampling attribute before super().__init__ and
+    a read-only @property wavenumber (mirroring ShackHartmannWFS)."""
+
+    def __init__(self, ParamsDict, device, preset_sampling=3.75):
+        self.sampling = preset_sampling
+        super().__init__(ParamsDict, device)
+        # Drop any plain wavenumber attribute so only the read-only property remains.
+        self.__dict__.pop("wavenumber", None)
+
+    @property
+    def wavenumber(self):
+        return 2 * torch.pi / self._wavelength.reshape(1, -1, 1, 1)
+
+
+def test_wfs_apply_dtype_round_trips_and_readonly_property_subclass(
+    tiny_wfs_params, tiny_zernike_wfs_params, device
+):
+    """_apply casts complex masks on .double() / .float() round-trips, respects
+    read-only @property attributes on subclasses, and WFS.__init__ preserves
+    subclass-preset self.sampling prior to _InitFrameSize."""
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.ZernikeWFS import ZernikeWFS
+
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+
+    # 1. PyramidWFS: .eval().double() and .double().eval().float() round-trips
+    pyr = PyramidWFS(tiny_wfs_params(modulation=0.0), gc_device).eval().double()
+    assert pyr.mask.dtype == torch.complex128
+    opd64 = torch.zeros(1, pyr.Nres, pyr.Nres, device=gc_device, dtype=torch.float64)
+    with torch.no_grad():
+        out64 = pyr(opd64)
+    assert out64.dtype == torch.float64
+
+    pyr.float()
+    assert pyr.mask.dtype == torch.complex64
+    opd32 = torch.zeros(1, pyr.Nres, pyr.Nres, device=gc_device, dtype=torch.float32)
+    with torch.no_grad():
+        out32 = pyr(opd32)
+    assert out32.dtype == torch.float32
+
+    # 2. ZernikeWFS MTF focal_mask["amp"] complex dtype round-trip
+    zwfs = ZernikeWFS(tiny_zernike_wfs_params(use_mtf=True), gc_device).eval().double()
+    assert zwfs.focal_mask["amp"].dtype == torch.complex128
+    with torch.no_grad():
+        assert zwfs(opd64).dtype == torch.float64
+    zwfs.float()
+    assert zwfs.focal_mask["amp"].dtype == torch.complex64
+    with torch.no_grad():
+        assert zwfs(opd32).dtype == torch.float32
+
+    # 3. Subclass with read-only @property wavenumber and pre-set self.sampling
+    sub_params = {
+        "Nres": 16,
+        "Npix": 16,
+        "sampling": 99.0,  # must NOT clobber preset_sampling=3.75
+        "D": 1.0,
+        "Wavelength": 700e-9,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    sub = _ReadOnlyWavenumberPresetSamplingWFS(sub_params, gc_device, preset_sampling=3.75)
+    assert sub.sampling == 3.75
+    sub.double().eval()
+    assert sub.wavenumber.dtype == torch.float64
+    with torch.no_grad():
+        assert sub(torch.zeros(1, 16, 16, device=gc_device, dtype=torch.float64)).dtype == torch.float64
+    sub.float()
+    assert sub.wavenumber.dtype == torch.float32
+    with torch.no_grad():
+        assert sub(torch.zeros(1, 16, 16, device=gc_device, dtype=torch.float32)).dtype == torch.float32
