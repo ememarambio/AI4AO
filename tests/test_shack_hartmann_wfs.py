@@ -1758,28 +1758,22 @@ def test_mft_float32_native_oversample_and_kernel_cache(device):
     assert torch.isfinite(opd.grad).all()
     assert not torch.allclose(opd.grad, torch.zeros_like(opd.grad))
 
-    # Kernel LRU cache hits on repeated calls and clears on wavelength change
+    # Kernel LRU caches hit on repeated calls and clear on wavelength change
+    assert len(wfs._nyquist_mft_cache) == 1
     assert len(wfs._mft_kernel_cache) == 1
-    cached_key, cached_tensor = next(iter(wfs._mft_kernel_cache.items()))
+    cached_key, cached_entry = next(iter(wfs._mft_kernel_cache.items()))
     with torch.no_grad():
         _ = wfs(opd.detach())
     assert len(wfs._mft_kernel_cache) == 1
-    assert wfs._mft_kernel_cache[cached_key] is cached_tensor
+    assert wfs._mft_kernel_cache[cached_key] is cached_entry
 
     wfs.wavelength = [550e-9, 750e-9]
     assert cached_key not in wfs._mft_kernel_cache
 
-    # Explicit mftOversample override and validation
-    wfs_os = ShackHartmannWFS(dict(params, mftOversample=4), device).eval()
-    assert wfs_os.mftOversample == 4
-    with torch.no_grad():
-        f_os = wfs_os(opd.detach())
-    assert f_os.dtype == torch.float32
-    assert torch.allclose(f_os.sum(dim=(-2, -1)), torch.ones(2, device=device), atol=1e-5)
-
-    for bad_os in (0, -2, True, 2.5):
-        with pytest.raises(ValueError, match="mftOversample"):
-            ShackHartmannWFS(dict(params, mftOversample=bad_os), device)
+    # Removed mftOversample key is rejected cleanly
+    assert not hasattr(wfs, "mftOversample")
+    with pytest.raises(ValueError, match="mftOversample"):
+        ShackHartmannWFS(dict(params, mftOversample=4), device)
 
 
 # ---------------------------------------------------------------------------
@@ -1905,7 +1899,6 @@ def test_pixel_scale_sky_invariance_validation_and_calibration_roundtrip(
         "nSubap": n_subap,
         "nPixPerSubap": n_pix_per_subap,
         "pixelScale": ps_arcsec,
-        "mftOversample": 3,
         "centralObstruction": 0.0,
         "useNoise": False,
     }
@@ -1946,7 +1939,7 @@ def test_pixel_scale_sky_invariance_validation_and_calibration_roundtrip(
     assert wfs.pixelScale == pytest.approx(ps_arcsec, rel=1e-6)
     assert wfs.sampling == pytest.approx(s_700, rel=1e-6)
 
-    # Calibration Save/Load round-trip preserves pixelScale_rad, sampling, mftOversample
+    # Calibration Save/Load round-trip preserves pixelScale_rad and sampling
     wfs.ApplyMisreg({"rotationAngle": 2.5, "shiftX": 0.4, "shiftY": -0.3})
     cal_path = tmp_path / "sh_fov_cal.pt"
     wfs.SaveCalibration(str(cal_path))
@@ -1966,7 +1959,7 @@ def test_pixel_scale_sky_invariance_validation_and_calibration_roundtrip(
         device,
     ).eval()
     wfs_other.LoadCalibration(str(cal_path))
-    assert wfs_other.mftOversample == 3
+    assert not hasattr(wfs_other, "mftOversample")
     assert wfs_other.pixelScale == pytest.approx(ps_arcsec, rel=1e-6)
     assert wfs_other.sampling == pytest.approx(wfs.sampling, rel=1e-6)
     opd_probe = 50e-9 * torch.randn(1, n_res, n_res, device=device)
@@ -2194,3 +2187,340 @@ def test_spidered_pupil_finite_gradients_opd_wl_weights_fov_pixel_scale(device):
             assert not torch.allclose(
                 tensor.grad, torch.zeros_like(tensor.grad)
             ), f"{name} got zero grad ({scale_mode})"
+
+
+# ---------------------------------------------------------------------------
+# Exact 4-GEMM Dirichlet MFT: analytical trigonometric integral, chunking, gradcheck
+# ---------------------------------------------------------------------------
+
+def _exact_trigonometric_shwfs_reference_f64(wfs_f64, opd_f64):
+    """Independent float64 analytical reference for ShackHartmannWFS at zero
+    MLA-to-detector misregistration and Npix == N_mla: directly integrates the
+    continuous 2-D band-limited trigonometric polynomial
+    I(u_y, u_x) = |(1 / n_eff^2) sum_{p,q} u_sub[p,q] exp(-2*pi*i (x_p u_y + x_q u_x))|^2
+    analytically over each detector pixel's exact angular bounds
+    [u_m - 1/(2*s), u_m + 1/(2*s)] via pairwise harmonic integrals (without any
+    2*n_eff Nyquist grid or Dirichlet matrix G)."""
+    from AI4AO.Utils import CenterCrop
+
+    B = opd_f64.shape[0]
+    n_sub = wfs_f64.nSubap
+    n_px = wfs_f64.n_sub_px
+    P = wfs_f64.nPixPerSubap
+    M = (2 * P - (P % 2)) if wfs_f64.spotCrosstalk else P
+    wl = float(wfs_f64.wavelength.detach().cpu().item())
+    s = float(wfs_f64.sampling)
+    n_eff = n_px if (M / s <= n_px) else (math.ceil(M / s) + 2)
+
+    # Match ShackHartmannWFS's current pupil amplitude & subaperture slicing
+    amp = (wfs_f64.pupil.to(dtype=torch.float64) * wfs_f64.pupil.to(dtype=torch.float64)).view(
+        1, 1, wfs_f64.Nres, wfs_f64.Nres
+    ).expand(B, 1, -1, -1)
+    opd_4d = opd_f64.view(B, 1, wfs_f64.Nres, wfs_f64.Nres)
+
+    opd_sub = opd_4d.view(B, 1, n_sub, n_px, n_sub, n_px).permute(0, 1, 2, 4, 3, 5)
+    amp_sub = amp.view(B, 1, n_sub, n_px, n_sub, n_px).permute(0, 1, 2, 4, 3, 5)
+    if n_eff > n_px:
+        L_opd, L_amp = wfs_f64._get_upsample_matrices(n_eff, opd_f64.device, torch.float64)
+        opd_sub = L_opd @ opd_sub @ L_opd.transpose(-1, -2)
+        amp_sub = L_amp @ amp_sub @ L_amp.transpose(-1, -2)
+
+    phase_sub = (2.0 * math.pi / wl) * opd_sub
+    u_sub = torch.complex(amp_sub * torch.cos(phase_sub), amp_sub * torch.sin(phase_sub))
+
+    # Pairwise frequency differences (p - p') / n_eff
+    p = torch.arange(n_eff, device=opd_f64.device, dtype=torch.float64)
+    dp = (p.view(n_eff, 1) - p.view(1, n_eff)) / float(n_eff)
+    du = 1.0 / s
+    u_m = (
+        torch.arange(M, device=opd_f64.device, dtype=torch.float64) - (M - 1) / 2.0
+    ) / s
+    E = (
+        (du * torch.sinc(dp.unsqueeze(0) * du)).to(dtype=torch.complex128)
+        * torch.exp(-2j * math.pi * dp.unsqueeze(0) * u_m.view(M, 1, 1))
+    )  # (M, n_eff, n_eff)
+
+    spots = torch.empty((B, 1, n_sub, n_sub, M, M), device=opd_f64.device, dtype=torch.float64)
+    for b in range(B):
+        for iy in range(n_sub):
+            for ix in range(n_sub):
+                U = u_sub[b, 0, iy, ix]
+                val = (
+                    torch.einsum("pq,rs,mpr,nqs->mn", U, U.conj(), E, E).real
+                    / (float(n_eff) ** 4)
+                )
+                spots[b, 0, iy, ix] = val.clamp_min(0.0)
+
+    if not wfs_f64.spotCrosstalk:
+        mla = spots.permute(0, 1, 2, 4, 3, 5).reshape(B, n_sub * P, n_sub * P)
+    else:
+        half_pad = (M - P) // 2
+        canvas_size = n_sub * P + 2 * half_pad
+        canvas = torch.zeros((B, canvas_size, canvas_size), device=opd_f64.device, dtype=torch.float64)
+        for iy in range(n_sub):
+            for ix in range(n_sub):
+                y0, x0 = iy * P, ix * P
+                canvas[:, y0 : y0 + M, x0 : x0 + M] += spots[:, 0, iy, ix]
+        mla = CenterCrop(canvas, n_sub * P)
+
+    return mla / mla.sum(dim=(-2, -1), keepdim=True)
+
+
+@pytest.mark.parametrize("spot_crosstalk", [False, True])
+@pytest.mark.parametrize("sampling", [1.023, 0.35])
+def test_dirichlet_mft_matches_exact_analytical_fourier_integral(
+    sampling, spot_crosstalk, device
+):
+    """Exact spec.md scenario: float64 (atol = 1e-12) and float32 (atol = 1e-6)
+    ShackHartmannWFS (Nres=16, nSubap=2, nPixPerSubap=7, D=8.0 m, Wavelength=700e-9 m)
+    matches the exact continuous trigonometric-polynomial pixel integral at both
+    Nyquist-scale (sampling=1.023) and wide-FoV (sampling=0.35), with all entries >= 0."""
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    params = {
+        "Nres": 16,
+        "D": 8.0,
+        "Wavelength": 700e-9,
+        "nSubap": 2,
+        "nPixPerSubap": 7,
+        "sampling": sampling,
+        "spotCrosstalk": spot_crosstalk,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    torch.manual_seed(17)
+    opd64 = 50e-9 * torch.randn(2, 16, 16, device=gc_device, dtype=torch.float64)
+
+    wfs64 = ShackHartmannWFS(params, gc_device).double().eval()
+    with torch.no_grad():
+        frame64 = wfs64(opd64)
+        ref64 = _exact_trigonometric_shwfs_reference_f64(wfs64, opd64)
+
+    assert frame64.dtype == torch.float64
+    assert torch.all(frame64 >= 0.0)
+    torch.testing.assert_close(frame64, ref64, rtol=0.0, atol=1e-12)
+
+    wfs32 = ShackHartmannWFS(params, device).eval()
+    opd32 = opd64.to(device=device, dtype=torch.float32)
+    with torch.no_grad():
+        frame32 = wfs32(opd32)
+    assert frame32.dtype == torch.float32
+    assert torch.all(frame32 >= 0.0)
+    torch.testing.assert_close(
+        frame32.cpu(), ref64.cpu().to(dtype=torch.float32), rtol=0.0, atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("spot_crosstalk", [False, True])
+def test_subaperture_chunking_matches_unchunked_forward_and_autograd(
+    spot_crosstalk, device
+):
+    """Forcing multi-chunk subaperture MFT execution (_max_mft_workspace_bytes = 1,
+    1 tile per chunk) produces identical detector frames and gradients to
+    single-chunk execution within atol = 1e-6, and bounds wide-FoV multi-tile runs."""
+    params = {
+        "Nres": 16,
+        "D": 8.0,
+        "Wavelength": [550e-9, 750e-9],
+        "wavelengthWeights": [0.4, 0.6],
+        "nSubap": 4,
+        "nPixPerSubap": 6,
+        "subapFoV": 6.5,
+        "spotCrosstalk": spot_crosstalk,
+        "centralObstruction": 0.25,
+        "useNoise": False,
+    }
+    wfs_single = ShackHartmannWFS(params, device).eval()
+    wfs_chunked = ShackHartmannWFS(params, device).eval()
+    wfs_single._max_mft_workspace_bytes = 1024 * 1024 * 1024  # single chunk (16 tiles)
+    wfs_chunked._max_mft_workspace_bytes = 1  # 1 tile per chunk (16 chunks)
+
+    torch.manual_seed(23)
+    opd_units_base = 0.5 * torch.randn(2, 16, 16, device=device)
+    loss_weights = torch.randn(2, wfs_single.Npix, wfs_single.Npix, device=device)
+
+    def _run(wfs_inst):
+        # Parameterize OPD in 100 nm units and wavelength in um so O(1) inputs
+        # yield O(1) gradients (raw 1/m gradients are ~1e7 x larger in float32).
+        opd_u = opd_units_base.clone().requires_grad_(True)
+        wl_u = torch.tensor([0.55, 0.75], device=device, requires_grad=True)
+        w = torch.tensor([0.4, 0.6], device=device, requires_grad=True)
+        fov = torch.tensor(6.5, device=device, requires_grad=True)
+        wfs_inst.SetWavelength(wl_u * 1e-6, weights=w)
+        wfs_inst.SetSubapFoV(fov)
+        frame = wfs_inst(opd_u * 1e-7)
+        (frame * loss_weights).sum().backward()
+        return frame.detach(), opd_u.grad, wl_u.grad, w.grad, fov.grad
+
+    f_s, g_opd_s, g_wl_s, g_w_s, g_fov_s = _run(wfs_single)
+    f_c, g_opd_c, g_wl_c, g_w_c, g_fov_c = _run(wfs_chunked)
+
+    assert torch.all(f_c >= 0.0)
+    torch.testing.assert_close(f_c, f_s, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(g_opd_c, g_opd_s, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(g_wl_c, g_wl_s, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(g_w_c, g_w_s, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(g_fov_c, g_fov_s, rtol=0.0, atol=1e-6)
+
+    # Also verify raw meter-unit opd.grad parity in float64 (atol = 1e-6 in 1/m units)
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    wfs_s64 = ShackHartmannWFS(params, gc_device).double().eval()
+    wfs_c64 = ShackHartmannWFS(params, gc_device).double().eval()
+    wfs_s64._max_mft_workspace_bytes = 1024 * 1024 * 1024
+    wfs_c64._max_mft_workspace_bytes = 1
+    opd_m_s = (opd_units_base.to(gc_device, torch.float64) * 1e-7).requires_grad_(True)
+    opd_m_c = opd_m_s.detach().clone().requires_grad_(True)
+    lw64 = loss_weights.to(gc_device, torch.float64)
+    (wfs_s64(opd_m_s) * lw64).sum().backward()
+    (wfs_c64(opd_m_c) * lw64).sum().backward()
+    torch.testing.assert_close(opd_m_c.grad, opd_m_s.grad, rtol=0.0, atol=1e-6)
+
+    # Wide-FoV multi-subaperture chunked smoke check (16x16 = 256 subaps, n_eff = 34)
+    wide_params = {
+        "Nres": 64,
+        "D": 8.0,
+        "Wavelength": 700e-9,
+        "nSubap": 16,
+        "nPixPerSubap": 8,
+        "sampling": 0.25,
+        "centralObstruction": 0.3,
+        "useNoise": False,
+    }
+    wfs_wide = ShackHartmannWFS(wide_params, device).eval()
+    wfs_wide._max_mft_workspace_bytes = 512 * 1024  # forces multiple chunks across 256 tiles
+    opd_wide = (60e-9 * torch.randn(1, 64, 64, device=device)).requires_grad_()
+    frame_wide = wfs_wide(opd_wide)
+    assert frame_wide.shape == (1, 128, 128)
+    assert torch.all(frame_wide >= 0.0)
+    assert torch.allclose(frame_wide.sum(), torch.tensor(1.0, device=device), atol=1e-5)
+    frame_wide.pow(2).sum().backward()
+    assert opd_wide.grad is not None and torch.isfinite(opd_wide.grad).all()
+
+    # 68x68 ELT-scale wide-FoV chunked forward check (n_tiles = 4624, n_eff = 144)
+    if not spot_crosstalk:
+        elt_params = {
+            "Nres": 272,
+            "D": 39.0,
+            "Wavelength": 589e-9,
+            "nSubap": 68,
+            "nPixPerSubap": 12,
+            "spotCrosstalk": True,
+            "sampling": 0.17,
+            "centralObstruction": 0.3,
+            "useNoise": False,
+        }
+        with torch.no_grad():
+            wfs_elt = ShackHartmannWFS(elt_params, device).eval()
+            opd_elt = 100e-9 * torch.randn(1, 272, 272, device=device)
+            frame_elt = wfs_elt(opd_elt)
+        assert frame_elt.shape == (1, 816, 816)
+        assert torch.isfinite(frame_elt).all() and torch.all(frame_elt >= 0.0)
+        assert torch.allclose(
+            frame_elt.sum(), torch.tensor(1.0, device=device), atol=1e-5
+        )
+
+
+@pytest.mark.parametrize("scale_kind", ["subapFoV", "pixelScale"])
+@pytest.mark.parametrize("mode", ["frame", "slopes"])
+def test_dirichlet_mft_joint_gradcheck_with_pupil_and_single_pixel_subap_float64(
+    mode, scale_kind, device
+):
+    """Joint float64/complex128 gradcheck across (opd, pupil, wavelength,
+    wavelengthWeights, subapFoV/pixelScale), plus n_eff == 1 edge case."""
+    from AI4AO.Utils import MakeSpiderPupil
+
+    gc_device = torch.device("cpu") if device.type == "mps" else device
+    base = {
+        "Nres": 8,
+        "D": 8.0,
+        "Wavelength": [550e-9, 750e-9],
+        "wavelengthWeights": [0.35, 0.65],
+        "nSubap": 2,
+        "nPixPerSubap": 4,
+        "centralObstruction": 0.0,
+        "useNoise": False,
+    }
+    if scale_kind == "subapFoV":
+        params = dict(base, subapFoV=3.2)
+        scale_init = 3.2
+    else:
+        params = dict(base, pixelScale=0.04)
+        scale_init = 0.04
+
+    wfs = ShackHartmannWFS(params, gc_device).double().eval()
+    spider = MakeSpiderPupil(
+        8,
+        device=gc_device,
+        D=8.0,
+        D_sec=2.0,
+        spider_angles=(40.0, 130.0),
+        spider_widths=0.45,
+        dtype=torch.float64,
+    )
+    wfs.SetPupil(spider)
+
+    torch.manual_seed(31)
+    opd_scale = 1e-7
+    wl_scale = 1e-6
+    opd_units = (
+        0.4 * torch.randn(1, 8, 8, device=gc_device, dtype=torch.float64)
+    ).requires_grad_()
+    log_amp = (
+        0.05 * torch.randn(8, 8, device=gc_device, dtype=torch.float64)
+    ).requires_grad_()
+    wl_um = torch.tensor(
+        [0.55, 0.75], device=gc_device, dtype=torch.float64, requires_grad=True
+    )
+    weights = torch.tensor(
+        [0.35, 0.65], device=gc_device, dtype=torch.float64, requires_grad=True
+    )
+    scale_param = torch.tensor(
+        scale_init, device=gc_device, dtype=torch.float64, requires_grad=True
+    )
+
+    def _fn(opd_u, la, wl_u, w, sc):
+        wfs.SetWavelength(wl_u * wl_scale, weights=w)
+        if scale_kind == "subapFoV":
+            wfs.SetSubapFoV(sc)
+        else:
+            wfs.SetPixelScale(sc)
+        ext_pupil = torch.exp(la)
+        if mode == "frame":
+            return wfs(opd_u * opd_scale, pupil=ext_pupil)
+        return wfs.GetSlopes(opd_u * opd_scale, pupil=ext_pupil)
+
+    assert torch.autograd.gradcheck(
+        _fn,
+        (opd_units, log_amp, wl_um, weights, scale_param),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+    # Edge case n_eff == 1 (Nres = 2, nSubap = 2 -> n_sub_px = 1, sampling = 4.0 -> M/s = 1 <= 1)
+    if mode == "frame" and scale_kind == "subapFoV":
+        wfs_n1 = ShackHartmannWFS(
+            {
+                "Nres": 2,
+                "D": 1.0,
+                "Wavelength": 600e-9,
+                "nSubap": 2,
+                "nPixPerSubap": 4,
+                "sampling": 4.0,
+                "centralObstruction": 0.0,
+                "useNoise": False,
+            },
+            gc_device,
+        ).double().eval()
+        assert wfs_n1.n_sub_px == 1
+        opd_n1 = (0.3 * torch.randn(1, 2, 2, device=gc_device, dtype=torch.float64)).requires_grad_()
+        out_n1 = wfs_n1(opd_n1 * 1e-7)
+        assert torch.all(out_n1 >= 0.0) and torch.allclose(
+            out_n1.sum(), torch.tensor(1.0, device=gc_device, dtype=torch.float64)
+        )
+        assert torch.autograd.gradcheck(
+            lambda x: wfs_n1(x * 1e-7),
+            (opd_n1,),
+            eps=1e-6,
+            atol=1e-4,
+            rtol=1e-3,
+        )

@@ -11,6 +11,7 @@ from .Utils import CenterCrop, MakePupil
 from .paths import ensure_parent
 
 _RAD2ARCSEC = 180.0 * 3600.0 / math.pi
+_MAX_MFT_WORKSPACE_BYTES = 256 * 1024 * 1024
 
 
 def _parse_positive_scale(value, name, device=None):
@@ -117,9 +118,11 @@ class ShackHartmannWFS(WFS):
     and ``Propagator(opd, pupil)`` always return flux-normalized 2D detector
     spot-array frames of shape ``(B, Npix, Npix)`` (or ``(B, Nwave, Npix, Npix)``
     when ``collapse_wvl=False``), propagating all batch elements, wavelengths,
-    and ``nSubap x nSubap`` lenslets via a batched two-``bmm`` Matrix Fourier
-    Transform (MFT) with sub-pixel detector box integration and automatic
-    per-subaperture wide-FoV upsampling.
+    and ``nSubap x nSubap`` lenslets via an exact 4-GEMM Nyquist Matrix Fourier
+    Transform (``(n_eff, 2 * n_eff)``) with closed-form real Dirichlet detector
+    pixel integration (``torch.sinc``), straight-through non-negative flooring,
+    automatic per-subaperture wide-FoV upsampling, and workspace-bounded
+    subaperture tile chunking.
 
     Subaperture angular scale on the detector is configured via one of five
     mutually exclusive specifications in ``WFSParams``:
@@ -166,10 +169,9 @@ class ShackHartmannWFS(WFS):
             (default ``None``), ``centroidSoftness`` (default ``50.0``),
             ``centroidWindow`` (default ``None``), ``FlipLeftRight`` (default
             ``False``), ``FlipTopBottom`` (default ``False``), ``nSubapModes``
-            (default ``3``: defocus and astigmatisms), ``mftOversample``
-            (positive int sub-pixel factor or ``None`` for adaptive Nyquist),
-            and ``wavelengthWeights`` (optional 1-D non-negative spectral
-            weights matching ``Wavelength``).
+            (default ``3``: defocus and astigmatisms), and
+            ``wavelengthWeights`` (optional 1-D non-negative spectral weights
+            matching ``Wavelength``).
         device : str or torch.device
             Device on which module buffers and parameters live.
         misreg : dict, optional
@@ -302,20 +304,11 @@ class ShackHartmannWFS(WFS):
             raise ValueError(
                 f"nSubapModes must be non-negative, got {n_subap_modes}"
             )
-
-        raw_mft_os = ParamsDict.get("mftOversample", None)
-        if raw_mft_os is not None:
-            if (
-                isinstance(raw_mft_os, bool)
-                or not isinstance(raw_mft_os, (int, np.integer))
-                or int(raw_mft_os) < 1
-            ):
-                raise ValueError(
-                    f"mftOversample must be a positive integer >= 1 or None, got {raw_mft_os!r}"
-                )
-            mft_oversample = int(raw_mft_os)
-        else:
-            mft_oversample = None
+        if "mftOversample" in ParamsDict:
+            raise ValueError(
+                "WFSParams key 'mftOversample' has been removed; ShackHartmannWFS "
+                "uses exact parameter-free Dirichlet MFT pixel integration."
+            )
 
         # Pass a minimal safe base dict to WFS.__init__ (avoiding unused large
         # Nres * sampling mask grids and missing 'sampling' keys).
@@ -336,7 +329,6 @@ class ShackHartmannWFS(WFS):
         self.pixelSize = pixel_size
         self._pixel_scale_rad = pixel_scale_rad
         self.sampling = sampling
-        self.mftOversample = mft_oversample
         self.spotCrosstalk = bool(ParamsDict.get("spotCrosstalk", False))
         self.lightThreshold = light_threshold
         self.centroidThreshold = centroid_threshold
@@ -346,8 +338,10 @@ class ShackHartmannWFS(WFS):
         self._flip_lr = bool(ParamsDict.get("FlipLeftRight", False))
         self._flip_tb = bool(ParamsDict.get("FlipTopBottom", False))
         self._per_subap_calibration = bool(per_subap_calibration)
+        self._max_mft_workspace_bytes = _MAX_MFT_WORKSPACE_BYTES
 
-        # Bounded LRU caches for MFT kernels and per-subaperture upsampling matrices.
+        # Bounded LRU caches for Nyquist MFT, Dirichlet integration, and upsampling matrices.
+        self._nyquist_mft_cache = OrderedDict()
         self._mft_kernel_cache = OrderedDict()
         self._upsample_matrix_cache = OrderedDict()
 
@@ -497,6 +491,10 @@ class ShackHartmannWFS(WFS):
     def _clear_mft_cache(self):
         if hasattr(self, "_mft_kernel_cache"):
             self._mft_kernel_cache.clear()
+        if hasattr(self, "_nyquist_mft_cache"):
+            self._nyquist_mft_cache.clear()
+        if hasattr(self, "_upsample_matrix_cache"):
+            self._upsample_matrix_cache.clear()
 
     def _sync_sampling_from_pixel_scale(self, wl_tensor):
         """Recompute ``self.sampling`` from fixed sky ``self._pixel_scale_rad``
@@ -1006,7 +1004,6 @@ class ShackHartmannWFS(WFS):
             "FlipTopBottom": bool(self._flip_tb),
             "nSubapModes": int(self.nSubapModes),
             "per_subap_calibration": bool(self._per_subap_calibration),
-            "mftOversample": self.mftOversample,
             "sampling": sampling_val,
             "pixelScale_rad": pixel_scale_rad_val,
             "subapAberrations": (
@@ -1145,9 +1142,6 @@ class ShackHartmannWFS(WFS):
                 config.get("per_subap_calibration", self._per_subap_calibration),
             )
         )
-        if "mftOversample" in config:
-            raw_mft_os = config["mftOversample"]
-            self.mftOversample = None if raw_mft_os is None else int(raw_mft_os)
         if "pixelScale_rad" in config:
             ps_rad = config["pixelScale_rad"]
             if ps_rad is not None:
@@ -1230,54 +1224,118 @@ class ShackHartmannWFS(WFS):
             self._upsample_matrix_cache.popitem(last=False)
         return L_opd, L_amp
 
-    def _get_mft_kernel(self, n_eff, N_f, k, s_wl, device, work_dtype):
-        """Build or fetch cached polychromatic 1-D MFT kernel ``K`` of shape
-        ``(Nwave, n_eff, N_f)`` with ``K[w, p, j] = exp(-2*pi*i * x_p * u_j(w))``."""
+    def _get_nyquist_mft_kernel(self, n_eff, device, work_dtype):
+        """Build or fetch cached achromatic 1-D Nyquist MFT kernel ``(D, D_T)`` of
+        shapes ``(n_eff, 2 * n_eff)`` and ``(2 * n_eff, n_eff)`` with
+        ``D[p, r] = (1 / n_eff) * exp(-2*pi*i * x_p * (r / 2))``."""
+        key = (n_eff, str(device), work_dtype)
+        cached = self._nyquist_mft_cache.get(key)
+        if cached is not None:
+            self._nyquist_mft_cache.move_to_end(key)
+            return cached
+
+        n2 = 2 * n_eff
+        x_p = (
+            torch.arange(n_eff, device=device, dtype=work_dtype)
+            - (n_eff - 1) / 2.0
+        ) / float(n_eff)
+        u_r = 0.5 * torch.arange(n2, device=device, dtype=work_dtype)
+        ang = (-2.0 * math.pi) * torch.outer(x_p, u_r)
+        D = (
+            (1.0 / float(n_eff)) * torch.complex(torch.cos(ang), torch.sin(ang))
+        ).contiguous()
+        D_T = D.transpose(0, 1).contiguous()
+
+        entry = (D, D_T)
+        self._nyquist_mft_cache[key] = entry
+        if len(self._nyquist_mft_cache) > 16:
+            self._nyquist_mft_cache.popitem(last=False)
+        return entry
+
+    def _get_dirichlet_kernel(self, n_eff, M, s_wl, device, work_dtype):
+        """Build or fetch cached purely real Dirichlet pixel-integration matrices
+        ``(G, G_T)`` of shapes ``(Nwave, M, 2 * n_eff)`` and ``(Nwave, 2 * n_eff, M)``
+        integrating the exact band-limited subaperture PSF over detector pixel boxes."""
         cacheable = not s_wl.requires_grad
         if cacheable:
             s_key = tuple(float(v) for v in s_wl.detach().cpu().tolist())
-            key = (n_eff, N_f, k, s_key, str(device), work_dtype)
+            key = (n_eff, M, s_key, str(device), work_dtype)
             cached = self._mft_kernel_cache.get(key)
             if cached is not None:
                 self._mft_kernel_cache.move_to_end(key)
                 return cached
 
-        x_p = (
-            torch.arange(n_eff, device=device, dtype=work_dtype)
-            - (n_eff - 1) / 2.0
-        ) / float(n_eff)  # (n_eff,)
-        u_px = (
-            torch.arange(N_f, device=device, dtype=work_dtype)
-            - (N_f - 1) / 2.0
-        ) / float(k)  # (N_f,) in detector pixels relative to center
-        u_j = u_px.view(1, 1, N_f) / s_wl.view(-1, 1, 1)  # (Nwave, 1, N_f) in lambda/d_sub
-        ang = (-2.0 * math.pi) * (x_p.view(1, n_eff, 1) * u_j)  # (Nwave, n_eff, N_f)
-        K = torch.complex(torch.cos(ang), torch.sin(ang)).contiguous()
+        n2 = 2 * n_eff
+        Nwave = s_wl.shape[0]
+        du = 1.0 / s_wl  # (Nwave,)
+        m = torch.arange(M, device=device, dtype=work_dtype)
+        u_m = (m.view(1, M) - (M - 1) / 2.0) / s_wl.view(Nwave, 1)  # (Nwave, M)
 
+        if n_eff == 1:
+            G = (du.view(Nwave, 1, 1) / float(n2)).expand(Nwave, M, n2).contiguous()
+        else:
+            q = torch.arange(1, n_eff, device=device, dtype=work_dtype)
+            r = torch.arange(n2, device=device, dtype=work_dtype)
+            w_sinc = torch.sinc(
+                du.view(Nwave, 1, 1) * (q.view(1, 1, -1) / float(n_eff))
+            )
+            arg_m = (
+                (2.0 * math.pi / float(n_eff))
+                * u_m.unsqueeze(-1)
+                * q.view(1, 1, -1)
+            )
+            arg_r = (math.pi / float(n_eff)) * q.unsqueeze(-1) * r.unsqueeze(0)
+            cos_r = torch.cos(arg_r)
+            sin_r = torch.sin(arg_r)
+            sum_q = (
+                torch.matmul(w_sinc * torch.cos(arg_m), cos_r)
+                + torch.matmul(w_sinc * torch.sin(arg_m), sin_r)
+            )
+            G = ((du.view(Nwave, 1, 1) / float(n2)) * (1.0 + 2.0 * sum_q)).contiguous()
+
+        G_T = G.transpose(-1, -2).contiguous()
+        entry = (G, G_T)
         if cacheable:
-            self._mft_kernel_cache[key] = K
+            self._mft_kernel_cache[key] = entry
             if len(self._mft_kernel_cache) > 16:
                 self._mft_kernel_cache.popitem(last=False)
-        return K
+        return entry
 
     def _PropagateSubapsMFT(
-        self, u_sub, s_wl, M, k, collapse_wvl, work_dtype
+        self,
+        total_opd_sub,
+        amp_sub,
+        wavenumber,
+        n_eff,
+        s_wl,
+        M,
+        collapse_wvl,
+        work_dtype,
     ):
-        """Propagate subaperture fields via two dense ``torch.bmm`` MFT GEMMs
-        with exact ``k x k`` sub-pixel box integration and Parseval scaling.
+        """Upsample subapertures (when ``n_eff > n_sub_px``), form complex pupil
+        phasors, and propagate via 4 dense BLAS GEMMs (2 complex achromatic
+        ``(n_eff, 2 * n_eff)`` Nyquist MFT GEMMs ``D^T @ u_chunk @ D`` and 2 real
+        Dirichlet pixel-integration GEMMs ``G(s_wl) @ I_2n @ G(s_wl)^T``) with a
+        straight-through non-negative floor, all inside workspace-bounded
+        subaperture tile chunks.
 
         Parameters
         ----------
-        u_sub : torch.Tensor
-            Complex subaperture pupil fields of shape
-            ``(B, Nwave, nSubap, nSubap, n_eff, n_eff)``.
+        total_opd_sub : torch.Tensor
+            Coarse subaperture OPD patches in meters of shape
+            ``(B, 1 | Nwave, nSubap, nSubap, n_sub_px, n_sub_px)``.
+        amp_sub : torch.Tensor
+            Coarse subaperture pupil amplitudes of shape
+            ``(1 | B, 1 | Nwave, nSubap, nSubap, n_sub_px, n_sub_px)``.
+        wavenumber : torch.Tensor
+            Wavenumbers ``2 * pi / wavelength`` of shape ``(1, Nwave, 1, 1)``.
+        n_eff : int
+            Target subaperture MFT pupil grid dimension (``>= n_sub_px``).
         s_wl : torch.Tensor
             Effective detector sampling per wavelength ``(Nwave,)`` in
             pixels per ``lambda / d_sub``.
         M : int
             Target square MLA tile width in detector pixels.
-        k : int
-            Sub-pixel oversampling factor per detector pixel (``N_f = k * M``).
         collapse_wvl : bool
             When ``True``, apply normalized ``wavelengthWeights`` (if set) and
             collapse across ``Nwave`` prior to MLA assembly / detector warping.
@@ -1290,39 +1348,119 @@ class ShackHartmannWFS(WFS):
             Subaperture spot tiles of shape
             ``(B, 1 if (collapse_wvl and Nwave > 1) else Nwave, nSubap, nSubap, M, M)``.
         """
-        B, Nwave, n_sy, n_sx, n_eff, _ = u_sub.shape
-        device = u_sub.device
-        N_f = k * M
+        B = total_opd_sub.shape[0]
+        Nwave = s_wl.shape[0]
+        n_sy, n_sx = total_opd_sub.shape[2], total_opd_sub.shape[3]
+        n_sub_px = total_opd_sub.shape[-1]
+        device = total_opd_sub.device
+        n2 = 2 * n_eff
         n_tiles = n_sy * n_sx
 
-        K = self._get_mft_kernel(n_eff, N_f, k, s_wl, device, work_dtype)  # (Nwave, n_eff, N_f)
+        if n_eff > n_sub_px:
+            L_opd, L_amp = self._get_upsample_matrices(n_eff, device, work_dtype)
+            L_opd_T = L_opd.transpose(-1, -2).contiguous()
+            L_amp_T = L_amp.transpose(-1, -2).contiguous()
+        else:
+            L_opd = L_amp = L_opd_T = L_amp_T = None
 
-        # Two-bmm separable 2-D MFT: ufocal = K^T @ u_sub @ K
-        u1 = u_sub.permute(1, 4, 0, 2, 3, 5).reshape(
-            Nwave, n_eff, B * n_tiles * n_eff
-        )
-        y1 = torch.bmm(K.transpose(-1, -2).contiguous(), u1)
-        e2 = torch.bmm(y1.reshape(Nwave, N_f * B * n_tiles, n_eff), K)
-        ufocal = e2.reshape(Nwave, N_f, B, n_sy, n_sx, N_f).permute(
-            2, 0, 3, 4, 1, 5
-        )
+        D, D_T = self._get_nyquist_mft_kernel(n_eff, device, work_dtype)
+        G, G_T = self._get_dirichlet_kernel(n_eff, M, s_wl, device, work_dtype)
+        wn_5d = wavenumber.view(1, Nwave, 1, 1, 1)
 
-        # Parseval-normalized sub-pixel intensity (real^2 + imag^2 avoids 0/0
-        # abs() gradient singularities on dark/occluded subapertures).
-        inv_scale2 = 1.0 / (
-            float(n_eff * k) * s_wl.view(1, Nwave, 1, 1, 1, 1)
-        ).pow(2)
+        w_hat = None
         if collapse_wvl and self._wavelength_weights is not None:
             w_spec = self._wavelength_weights.to(device=device, dtype=work_dtype)
-            w_hat = w_spec / w_spec.sum()
-            inv_scale2 = inv_scale2 * w_hat.view(1, Nwave, 1, 1, 1, 1)
+            w_hat = (w_spec / w_spec.sum()).view(1, Nwave, 1, 1, 1)
 
-        I_subpx = (ufocal.real.pow(2) + ufocal.imag.pow(2)) * inv_scale2
-        spots = I_subpx.reshape(B, Nwave, n_sy, n_sx, M, k, M, k).sum(dim=(-3, -1))
+        real_bytes = 8 if work_dtype == torch.float64 else 4
+        complex_bytes = 2 * real_bytes
+        bytes_per_tile = max(
+            1,
+            B
+            * Nwave
+            * (
+                n_eff * n_eff * (complex_bytes + 2 * real_bytes)
+                + n2 * n_eff * complex_bytes
+                + n2 * n2 * (complex_bytes + real_bytes)
+                + M * n2 * real_bytes
+            ),
+        )
+        budget = max(
+            1,
+            int(getattr(self, "_max_mft_workspace_bytes", _MAX_MFT_WORKSPACE_BYTES)),
+        )
+        chunk_tiles = max(1, budget // bytes_per_tile)
 
-        if collapse_wvl and spots.shape[1] > 1:
-            spots = spots.sum(dim=1, keepdim=True)
-        return spots
+        opd_flat = total_opd_sub.reshape(
+            total_opd_sub.shape[0], total_opd_sub.shape[1], n_tiles, n_sub_px, n_sub_px
+        )
+        amp_flat = amp_sub.reshape(
+            amp_sub.shape[0], amp_sub.shape[1], n_tiles, n_sub_px, n_sub_px
+        )
+        chunks_out = []
+        for t0 in range(0, n_tiles, chunk_tiles):
+            opd_chunk = opd_flat[:, :, t0 : t0 + chunk_tiles]
+            amp_chunk = amp_flat[:, :, t0 : t0 + chunk_tiles]
+            c_tiles = opd_chunk.shape[2]
+
+            if n_eff > n_sub_px:
+                opd_chunk = L_opd @ opd_chunk @ L_opd_T
+                amp_chunk = L_amp @ amp_chunk @ L_amp_T
+
+            phase_chunk = wn_5d * opd_chunk
+            u_chunk = torch.complex(
+                amp_chunk * torch.cos(phase_chunk),
+                amp_chunk * torch.sin(phase_chunk),
+            )
+            if u_chunk.shape[0] != B or u_chunk.shape[1] != Nwave:
+                u_chunk = u_chunk.expand(B, Nwave, c_tiles, n_eff, n_eff)
+            u_chunk = u_chunk.contiguous()
+            n_flat = B * Nwave * c_tiles
+
+            # 2 Complex achromatic MFT GEMMs: U_2n = D^T @ u_chunk @ D
+            y1 = torch.matmul(u_chunk.reshape(n_flat * n_eff, n_eff), D)
+            y1_t = (
+                y1.view(n_flat, n_eff, n2)
+                .transpose(0, 1)
+                .reshape(n_eff, n_flat * n2)
+            )
+            U_2n = (
+                torch.matmul(D_T, y1_t)
+                .view(n2, n_flat, n2)
+                .transpose(0, 1)
+                .reshape(B, Nwave, c_tiles, n2, n2)
+            )
+
+            # Nyquist intensity (real^2 + imag^2 avoids 0/0 abs() singularities on dark subaps)
+            I_2n = U_2n.real.pow(2) + U_2n.imag.pow(2)
+            if w_hat is not None:
+                I_2n = I_2n * w_hat
+
+            # 2 Real Dirichlet pixel-integration GEMMs: spots = G @ I_2n @ G^T
+            i1 = I_2n.permute(1, 0, 2, 3, 4).reshape(Nwave, B * c_tiles * n2, n2)
+            z1 = torch.bmm(i1, G_T)
+            z1_t = (
+                z1.view(Nwave, B * c_tiles, n2, M)
+                .permute(0, 2, 1, 3)
+                .reshape(Nwave, n2, B * c_tiles * M)
+            )
+            z2 = torch.bmm(G, z1_t)
+            spots_chunk = z2.view(Nwave, M, B, c_tiles, M).permute(2, 0, 3, 1, 4)
+
+            # Straight-through non-negative floor: >= 0 forward, exact linear Jacobian backward
+            spots_chunk = spots_chunk + (
+                spots_chunk.clamp_min(0.0) - spots_chunk
+            ).detach()
+
+            if collapse_wvl and spots_chunk.shape[1] > 1:
+                spots_chunk = spots_chunk.sum(dim=1, keepdim=True)
+            chunks_out.append(spots_chunk)
+
+        spots_tiles = (
+            chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
+        )
+        out_wvl = spots_tiles.shape[1]
+        return spots_tiles.reshape(B, out_wvl, n_sy, n_sx, M, M)
 
     def _assemble_mla_plane(self, spots):
         """Assemble subaperture spot tiles into the ``(B, Nwave, N_mla, N_mla)``
@@ -1526,26 +1664,37 @@ class ShackHartmannWFS(WFS):
         # every tile remains symmetrically centered on (P - 1) / 2 after cropping.
         M = (2 * P - (P % 2)) if self.spotCrosstalk else P
 
-        s_min = float(s_wl.detach().min().item())
+        wl_d = self._wavelength.detach().cpu().double()
+        if self._pixel_scale_rad is not None:
+            ps_d = (
+                float(self._pixel_scale_rad.detach().cpu().item())
+                if torch.is_tensor(self._pixel_scale_rad)
+                else float(self._pixel_scale_rad)
+            )
+            s_min = float(((wl_d / float(self.d_sub)) / ps_d).min().item())
+        else:
+            lc_d = float(0.5 * (wl_d.min() + wl_d.max()).item())
+            sb_d = (
+                float(self.sampling.detach().cpu().item())
+                if torch.is_tensor(self.sampling)
+                else float(self.sampling)
+            )
+            s_min = float((sb_d * (wl_d / lc_d)).min().item())
+
+        fov_over_sub = M / s_min
         n_eff = (
             self.n_sub_px
-            if (M / s_min <= self.n_sub_px)
-            else (math.ceil(M / s_min) + 2)
+            if (fov_over_sub <= self.n_sub_px + 1e-5)
+            else (math.ceil(fov_over_sub - 1e-5) + 2)
         )
-        k = (
-            int(self.mftOversample)
-            if self.mftOversample is not None
-            else max(2, math.ceil(2.0 / s_min))
-        )
-        N_f = k * M
-        if n_eff > 2048 or N_f > 2048:
+        if n_eff > 2048:
             sampling_val = (
                 float(self.sampling.detach().item())
                 if torch.is_tensor(self.sampling)
                 else float(self.sampling)
             )
             raise ValueError(
-                f"Derived subaperture MFT/N_fft grid (n_eff={n_eff}, N_f={N_f}) exceeds the "
+                f"Derived subaperture MFT/N_fft grid (n_eff={n_eff}, 2*n_eff={2 * n_eff}) exceeds the "
                 f"2048 safety limit (n_sub_px={self.n_sub_px}, M={M}, sampling={sampling_val:.4g}). "
                 "Check 'sampling' or 'f_lenslet'/'pixelSize'/'D' units (all in meters)."
             )
@@ -1603,21 +1752,15 @@ class ShackHartmannWFS(WFS):
         else:
             total_opd_sub = opd_sub
 
-        # Automatic per-subaperture upsampling before phasor formation whenever
-        # the requested tile FoV exceeds the coarse pupil Nyquist M / s_min > n_sub_px.
-        if n_eff > self.n_sub_px:
-            L_opd, L_amp = self._get_upsample_matrices(n_eff, opd.device, work_dtype)
-            total_opd_sub = L_opd @ total_opd_sub @ L_opd.transpose(-1, -2)
-            amp_sub = L_amp @ amp_sub @ L_amp.transpose(-1, -2)
-
-        # Form complex subaperture field in float32->complex64 or float64->complex128.
-        phase_sub = wavenumber.view(1, Nwave, 1, 1, 1, 1) * total_opd_sub
-        u_sub = torch.complex(
-            amp_sub * torch.cos(phase_sub), amp_sub * torch.sin(phase_sub)
-        ).contiguous()
-
         spots = self._PropagateSubapsMFT(
-            u_sub, s_wl, M, k, collapse_wvl, work_dtype
+            total_opd_sub,
+            amp_sub,
+            wavenumber,
+            n_eff,
+            s_wl,
+            M,
+            collapse_wvl,
+            work_dtype,
         )
 
         I_mla = self._assemble_mla_plane(spots)
