@@ -34,7 +34,7 @@ from tqdm import tqdm
 
 from .FocalPlaneWFS import FocalPlaneWFS
 from .paths import ensure_parent
-from .Utils import DelayLine, fused_optimizer_supported, seed_everything
+from .Utils import DelayLine, fused_optimizer_supported, mps_safe_pinv, seed_everything
 
 if TYPE_CHECKING:
     from .CNNDiagnostics import CNNDiagnostics
@@ -408,7 +408,7 @@ class Trainer:
     @torch.no_grad()
     def _modal_projector(self):
         """pinv of the DM's modal OPDs: residual OPD -> modal coefficients (no graph)."""
-        return torch.linalg.pinv(self.dm(self.M2C.T).flatten(start_dim=-2))
+        return mps_safe_pinv(self.dm(self.M2C.T).flatten(start_dim=-2))
 
     def refresh(self):
         """Rebuild the state derived from the twin: puts dm and wfs in eval mode, recomputes

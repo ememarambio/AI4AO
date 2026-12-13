@@ -16,7 +16,7 @@ import numpy as np
 
 from torch.fft import fft2, fftshift, ifft2, ifftshift # type: ignore[import]
 
-from .Utils import MakePupil, set_frozen, CenterCrop, check_params_layout
+from .Utils import MakePupil, set_frozen, CenterCrop, check_params_layout, mps_safe_pinv
 from .paths import ensure_parent
 
 
@@ -1171,7 +1171,7 @@ class WFS(nn.Module):
             None
         """
         self.BuildInteractionMatrix(modes, pupil, batch_size, opdOffset, companions=companions)
-        self.reconstructionMatrix = torch.linalg.pinv(self.iMat.flatten(start_dim=-2))
+        self.reconstructionMatrix = mps_safe_pinv(self.iMat.flatten(start_dim=-2))
 
     def BuildInteractionMatrix(self, modes, pupil = None, batch_size=30, opdOffset=0, single_pass = False,
                                companions=True):

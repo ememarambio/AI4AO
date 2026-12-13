@@ -4,7 +4,7 @@ import numpy as np
 import torch
 import matplotlib.pyplot as plt
 from .FocalPlaneWFS import FocalPlaneWFS
-from .Utils import imshow_multiple, fused_optimizer_supported
+from .Utils import imshow_multiple, fused_optimizer_supported, mps_safe_pinv
 from .paths import get_data_dir
 from IPython.display import display, clear_output
 
@@ -335,7 +335,7 @@ class TwinCalibrator:
                 # Scale the trained coefficients so one unit is ~1 um RMS of OPD,
                 # the same order of magnitude as the per-pixel map (in microns).
                 scale = 1e-6 / basis_opd.pow(2).mean(dim=-1).sqrt().mean().item()
-                command_coefs = remainder[pupil] @ torch.linalg.pinv(basis_opd)
+                command_coefs = remainder[pupil] @ mps_safe_pinv(basis_opd)
                 remainder[pupil] -= command_coefs @ basis_opd
                 coefs = command_coefs / scale
 
@@ -931,7 +931,7 @@ class TwinCalibrator:
         """`opd` minus its least-squares piston/tip/tilt over the WFS pupil (differentiable)."""
         basis = self._tiptilt_basis()
         pupil = self.wfs.pupil.bool()
-        coefs = opd[..., pupil] @ torch.linalg.pinv(basis[:, pupil])
+        coefs = opd[..., pupil] @ mps_safe_pinv(basis[:, pupil])
         return opd - torch.einsum('...k,kwh->...wh', coefs, basis)
 
     def _remove_static_tiptilt(self):
@@ -945,7 +945,7 @@ class TwinCalibrator:
                 basis_opd = IF[:, pupil] if self._static_M2C is None else self._static_M2C.T @ IF[:, pupil]
                 dm_opd = torch.einsum('a,awh->wh', self.static_dm_command(), IF)
                 tiptilt = dm_opd - self._remove_tiptilt(dm_opd)
-                self._static_coefs -= (tiptilt[pupil] @ torch.linalg.pinv(basis_opd)) / self._static_coef_scale
+                self._static_coefs -= (tiptilt[pupil] @ mps_safe_pinv(basis_opd)) / self._static_coef_scale
             if self._ref_opd_pixel is not None:
                 total = self._static_opd(IF)
                 self._ref_opd_pixel -= (total - self._remove_tiptilt(total)) / 1e-6

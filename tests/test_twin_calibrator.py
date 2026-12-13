@@ -570,3 +570,83 @@ def test_psf_calibration_recovers_geometry_and_ncpa(device):
         true_ncpa = calibrator._remove_tiptilt(dm_true.GetDMShape(ncpa_command[None])[0])
         residual = (true_ncpa - calibrator.ref_opd)[pupil]
     assert residual.std() < 0.1 * true_ncpa[pupil].std()
+
+
+def test_mps_above_32kb_pinv_projections_no_svd_warning_and_tiptilt_grad(
+    tiny_preprocess_params, tiny_atmos_params, tiny_loop_params, device
+):
+    import warnings
+    from AI4AO.DeformableMirror import DeformableMirror
+    from AI4AO.FramePreprocess import FramePreprocess
+    from AI4AO.GDReconstructor import GDReconstructor
+    from AI4AO.PhaseDataset import PhaseDataset
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.Trainer import Trainer
+
+    # Nres=72, centralObstruction=0.3 -> N_pupil ~ 3,700 pixels so even the 3-mode
+    # tip-tilt basis (3 x 3700 x 4 ~ 44,400 bytes) exceeds Metal's 32,768-byte limit.
+    wfs_params = {
+        "Nres": 72,
+        "sampling": 2.0,
+        "D": 1.0,
+        "centralObstruction": 0.3,
+        "useNoise": False,
+        "Wavelength": 635e-9,
+        "Nphotons": [5.0, 5.0],
+        "RON": [1.0, 1.0],
+        "Modulation": 0.0,
+    }
+    dm_params = {
+        "Nactuator": 9,
+        "Nmodes": 16,
+        "moffatParam": 2.0,
+        "signedAmplitude": 1e-5,
+        "MechCoupling": 0.36,
+        "FlipLeftRight": False,
+        "FlipTopBottom": False,
+    }
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wfs = PyramidWFS(wfs_params, device).eval()
+        dm = DeformableMirror(wfs_params, dm_params, device).eval()
+        M2C = dm.MakeZernikeM2C()
+        modes = dm(M2C.T)
+        wfs.BuildReconstructionMatrix(modes)
+
+        dataset = PhaseDataset(wfs_params, tiny_atmos_params, tiny_loop_params, dm_params, device)
+        fp = FramePreprocess(tiny_preprocess_params(), wfs, device)
+        trainer = Trainer(wfs, fp, dm, M2C, dataset=dataset)
+        assert trainer.z_inv.shape == (72 * 72, 16)
+
+        sigma = GDReconstructor.mode_scale_from_dataset(dataset, dm, M2C, n_batches=1)
+        gd = GDReconstructor(wfs, dm, M2C, mode_scale=sigma, n_iter=2)
+        _ = gd._project_to_dm(torch.zeros(1, 72, 72, device=device))
+
+        calibrator = TwinCalibrator(wfs, dm, device)
+        calibrator._prepare_static_offsets("dm+pixel", M2C[:, :6])
+        calibrator._remove_static_tiptilt()
+
+        # Differentiable _remove_tiptilt over masked/obstructed pupil > 32 KB
+        basis_bytes = int(wfs.pupil.bool().sum().item()) * 3 * 4
+        assert basis_bytes > 32768
+        opd_base = 1e-7 * torch.randn(2, 72, 72)
+        weight_base = torch.randn(2, 72, 72)
+
+        opd_dev = opd_base.to(device).detach().clone().requires_grad_(True)
+        out_dev = calibrator._remove_tiptilt(opd_dev)
+        (out_dev * weight_base.to(device)).sum().backward()
+
+    svd_warnings = [w for w in caught if "linalg.svd" in str(w.message)]
+    assert not svd_warnings, f"Unexpected linalg.svd fallback warning: {svd_warnings}"
+    assert opd_dev.grad is not None and torch.isfinite(opd_dev.grad).all()
+
+    # Parity against CPU float32 autograd gradients
+    wfs_cpu = PyramidWFS(wfs_params, "cpu").eval()
+    dm_cpu = DeformableMirror(wfs_params, dm_params, "cpu").eval()
+    cal_cpu = TwinCalibrator(wfs_cpu, dm_cpu, "cpu")
+    opd_cpu = opd_base.clone().requires_grad_(True)
+    out_cpu = cal_cpu._remove_tiptilt(opd_cpu)
+    (out_cpu * weight_base).sum().backward()
+    torch.testing.assert_close(out_dev.detach().cpu(), out_cpu.detach(), rtol=1e-4, atol=1e-9)
+    torch.testing.assert_close(opd_dev.grad.cpu(), opd_cpu.grad, rtol=1e-4, atol=1e-6)

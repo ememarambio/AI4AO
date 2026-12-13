@@ -703,3 +703,83 @@ def test_fused_optimizer_supported(device):
         loss.backward()
         opt.step()
         assert torch.isfinite(p).all()
+
+
+def test_mps_safe_pinv_and_lstsq_above_32kb_no_warning_and_autograd_parity(device):
+    import warnings
+    from AI4AO.Utils import MakePupil, mps_safe_lstsq, mps_safe_pinv
+
+    # 64 x 64 grid -> 4096 pixels; (3, 4096) float32 = 49,152 bytes > 32,768 bytes.
+    # Mask half the columns (annular / obstructed pupil) to verify finite gradients on masked inputs.
+    pupil = MakePupil(64, "cpu", central_obstruction=0.35).flatten()  # (4096,) bool
+    base_A = torch.randn(3, 4096, dtype=torch.float32) * pupil.float().unsqueeze(0)
+    weight_out = torch.randn(4096, 3, dtype=torch.float32)
+
+    A_cpu = base_A.clone().requires_grad_(True)
+    pinv_cpu = mps_safe_pinv(A_cpu)
+    (pinv_cpu * weight_out).sum().backward()
+    assert A_cpu.grad is not None and torch.isfinite(A_cpu.grad).all()
+
+    A_dev = base_A.to(device).detach().requires_grad_(True)
+    w_dev = weight_out.to(device)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pinv_dev = mps_safe_pinv(A_dev)
+        (pinv_dev * w_dev).sum().backward()
+
+    svd_warnings = [w for w in caught if "linalg.svd" in str(w.message)]
+    assert not svd_warnings, f"Unexpected linalg.svd warning: {svd_warnings}"
+    assert pinv_dev.device.type == device.type
+    assert pinv_dev.dtype == torch.float32
+    assert A_dev.grad is not None and torch.isfinite(A_dev.grad).all()
+    torch.testing.assert_close(pinv_dev.cpu(), pinv_cpu.detach(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(A_dev.grad.cpu(), A_cpu.grad, rtol=1e-4, atol=1e-6)
+
+    # mps_safe_lstsq above 32 KB: (500, 24) float32 = 48,000 bytes > 32,768 bytes
+    L_base = torch.randn(500, 24, dtype=torch.float32)
+    rhs_base = torch.randn(500, 2, dtype=torch.float32)
+    w_sol = torch.randn(24, 2, dtype=torch.float32)
+
+    L_cpu = L_base.clone().requires_grad_(True)
+    rhs_cpu = rhs_base.clone().requires_grad_(True)
+    sol_cpu = mps_safe_lstsq(L_cpu, rhs_cpu)
+    (sol_cpu * w_sol).sum().backward()
+
+    L_dev = L_base.to(device).detach().requires_grad_(True)
+    rhs_dev = rhs_base.to(device).detach().requires_grad_(True)
+    with warnings.catch_warnings(record=True) as caught_ls:
+        warnings.simplefilter("always")
+        sol_dev = mps_safe_lstsq(L_dev, rhs_dev)
+        (sol_dev * w_sol.to(device)).sum().backward()
+
+    svd_warnings_ls = [w for w in caught_ls if "linalg.svd" in str(w.message)]
+    assert not svd_warnings_ls, f"Unexpected linalg.svd warning: {svd_warnings_ls}"
+    assert sol_dev.device.type == device.type
+    assert L_dev.grad is not None and torch.isfinite(L_dev.grad).all()
+    assert rhs_dev.grad is not None and torch.isfinite(rhs_dev.grad).all()
+    torch.testing.assert_close(sol_dev.cpu(), sol_cpu.detach(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(L_dev.grad.cpu(), L_cpu.grad, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(rhs_dev.grad.cpu(), rhs_cpu.grad, rtol=1e-4, atol=1e-6)
+
+
+def test_mps_safe_pinv_and_lstsq_float64_gradcheck(device):
+    if device.type == "mps":
+        pytest.skip("MPS does not support float64 gradcheck")
+    from AI4AO.Utils import mps_safe_lstsq, mps_safe_pinv
+
+    # Well-conditioned masked matrix (zeroed masked column) for float64 gradcheck
+    A = torch.tensor(
+        [
+            [1.2, -0.4, 0.8, 0.0, -0.5, 0.9],
+            [-0.3, 1.5, 0.2, 0.0, 0.7, -0.6],
+            [0.4, 0.1, 1.3, 0.0, -0.8, 0.5],
+        ],
+        device=device,
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    assert torch.autograd.gradcheck(mps_safe_pinv, (A,), eps=1e-6, atol=1e-5, rtol=1e-4)
+
+    L = torch.randn(7, 3, device=device, dtype=torch.float64, requires_grad=True)
+    rhs = torch.randn(7, 2, device=device, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(mps_safe_lstsq, (L, rhs), eps=1e-6, atol=1e-5, rtol=1e-4)

@@ -4,6 +4,8 @@ Design and prototype results: Ideas/24-gradient-descent-reconstructor.md.
 """
 import torch  # type: ignore[import]
 
+from .Utils import mps_safe_pinv
+
 
 class GDReconstructor:
     """
@@ -153,7 +155,7 @@ class GDReconstructor:
         device = dm.IF.device
         M2C = torch.eye(int(dm.totalAct), device=device) if M2C is None else M2C
         modes = dm.GetDMShape(M2C.T)                                    # (nModes, Nres, Nres)
-        z_inv = torch.linalg.pinv(modes.flatten(start_dim=-2))
+        z_inv = mps_safe_pinv(modes.flatten(start_dim=-2))
         pupil = dm.pupil.bool()
         coefs = []
         for _ in range(n_batches):
@@ -169,7 +171,7 @@ class GDReconstructor:
         pupil = self.wfs.pupil.bool()
         if self._projection is None:
             basis = self.dm.GetDMShape(self.M2C.T)[:, pupil]            # (nModes, Npupil)
-            self._projection = torch.linalg.pinv(basis)
+            self._projection = mps_safe_pinv(basis)
         v = opd[:, pupil]
         return (v - v.mean(dim=-1, keepdim=True)) @ self._projection
 

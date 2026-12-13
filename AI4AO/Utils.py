@@ -132,6 +132,33 @@ def fused_optimizer_supported(device) -> bool:
     return torch.device(device).type in ("cuda", "mps")
 
 
+_MPS_SVD_THREADGROUP_LIMIT_BYTES = 32768
+
+
+def mps_safe_pinv(A, *, atol=None, rtol=None, hermitian=False):
+    """``torch.linalg.pinv`` without Metal's 32 KB threadgroup fallback warning on MPS.
+
+    PyTorch's MPS ``linalg.svd`` kernel stages the full matrix in 32,768 bytes of
+    threadgroup memory and emits a ``UserWarning`` before falling back to CPU for
+    larger tensors. Routing ``> 32 KB`` MPS tensors through CPU explicitly yields
+    the same result and preserves autograd graphs without warning spam.
+    """
+    if A.device.type == "mps" and A.numel() * A.element_size() > _MPS_SVD_THREADGROUP_LIMIT_BYTES:
+        return torch.linalg.pinv(A.cpu(), atol=atol, rtol=rtol, hermitian=hermitian).to(device=A.device)
+    return torch.linalg.pinv(A, atol=atol, rtol=rtol, hermitian=hermitian)
+
+
+def mps_safe_lstsq(A, B, *, rcond=None, driver=None):
+    """``torch.linalg.lstsq(...).solution`` without Metal's 32 KB SVD fallback warning on MPS."""
+    if A.device.type == "mps" and (
+        A.numel() * A.element_size() > _MPS_SVD_THREADGROUP_LIMIT_BYTES
+        or B.numel() * B.element_size() > _MPS_SVD_THREADGROUP_LIMIT_BYTES
+    ):
+        sol = torch.linalg.lstsq(A.cpu(), B.cpu(), rcond=rcond, driver=driver).solution
+        return sol.to(device=A.device)
+    return torch.linalg.lstsq(A, B, rcond=rcond, driver=driver).solution
+
+
 def set_frozen(module, frozen):
     """Freeze/unfreeze every parameter of `module` for its train()/eval() override
     without clobbering per-parameter choices the caller made.
@@ -563,7 +590,7 @@ def estimate_psf_sampling(psf):
 
     f = radius[start:stop] / N
     A = torch.stack([torch.ones_like(f), f], dim=1)
-    a, b = torch.linalg.lstsq(A, signal[start:stop, None] ** (2 / 3)).solution.flatten()
+    a, b = mps_safe_lstsq(A, signal[start:stop, None] ** (2 / 3)).flatten()
     return float(-b / a)
 
 
