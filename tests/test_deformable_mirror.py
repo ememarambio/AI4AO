@@ -439,3 +439,112 @@ def test_load_state_dict_rebuilds_the_influence_functions(tiny_wfs_params, tiny_
     assert not torch.allclose(target(commands) * um, source(commands) * um)
     target.load_state_dict(source.state_dict())
     torch.testing.assert_close(target(commands) * um, source(commands) * um)
+
+
+# ---------------------------------------------------------------------------
+# MakeZernikeM2C: float64 Gram projection parity, conditioning, and MPS safety
+# ---------------------------------------------------------------------------
+
+def test_make_zernike_m2c_float64_pinv_parity_and_rad_scaling(tiny_wfs_params, tiny_dm_params, device):
+    import math
+    from AI4AO.PhaseDataset import Zernike
+
+    wfs_params = dict(tiny_wfs_params(), Nres=32, Wavelength=700e-9)
+    dm_params = dict(tiny_dm_params, Nactuator=9, Nmodes=10)
+    dm = DeformableMirror(wfs_params, dm_params, device).eval()
+
+    M2C = dm.MakeZernikeM2C()
+    assert M2C.shape == (int(dm.totalAct), 10)
+    assert M2C.device.type == device.type
+    assert M2C.dtype == dm.IF.dtype
+    assert torch.isfinite(M2C).all()
+
+    # Exact float64 Moore-Penrose ground truth on CPU
+    z, _ = Zernike(dm.pupil.cpu(), 10)
+    z64 = z.double() / float(dm.wavenumber)
+    F64 = dm.IF[:, dm.pupil].detach().cpu().double()
+    m2c_gt = (z64 @ torch.linalg.pinv(F64, rtol=1e-5)).T.to(dtype=M2C.dtype)
+    torch.testing.assert_close(M2C.cpu(), m2c_gt, atol=1e-5, rtol=1e-5)
+
+    # Low-order modes (tip, tilt, defocus, astigmatism) produce ~1 rad RMS = lambda / (2*pi)
+    expected_rms_m = 700e-9 / (2.0 * math.pi)
+    surfaces = dm(torch.eye(4, 10, device=device) @ M2C.T)
+    rms_m = surfaces[:, dm.pupil].std(dim=-1)
+    assert torch.allclose(rms_m, torch.full_like(rms_m, expected_rms_m), rtol=0.05)
+
+
+def test_make_zernike_m2c_retains_modes_above_rcond_without_mps_svd_warning(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    import warnings
+    from AI4AO.PhaseDataset import Zernike
+
+    # Nres=128 -> N_pupil ~ 12,852 so float32 default pinv rtol = eps_f32 * N_pupil ~ 1.53e-3,
+    # while shifted edge actuators sit at 1e-4 < sv_min / sv_max < 1.53e-3 and matrix > 32 KB.
+    wfs_params = dict(tiny_wfs_params(), Nres=128, D=1.0)
+    dm_params = dict(tiny_dm_params, Nactuator=13, Nmodes=12)
+    misreg = {
+        "rotationAngle": 0.0,
+        "shiftX": 0.07,
+        "shiftY": 0.04,
+        "anamorphosisAngle": 0.0,
+        "radialScaling": 0.0,
+        "tangentialScaling": 0.0,
+    }
+    dm = DeformableMirror(wfs_params, dm_params, device, misreg=misreg).eval()
+
+    F = dm.IF[:, dm.pupil]
+    assert F.numel() * F.element_size() > 32768
+
+    F64 = F.detach().cpu().double()
+    s64 = torch.linalg.svdvals(F64)
+    sv_ratio = float((s64[-1] / s64[0]).item())
+    f32_default_rtol = torch.finfo(torch.float32).eps * max(F.shape)
+    assert 1e-4 < sv_ratio < f32_default_rtol
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        M2C = dm.MakeZernikeM2C(12, rcond=1e-5)
+
+    svd_warnings = [w for w in caught if "linalg.svd" in str(w.message)]
+    assert not svd_warnings, f"Unexpected MPS linalg.svd fallback warning: {svd_warnings}"
+
+    z, _ = Zernike(dm.pupil.cpu(), 12)
+    z64 = z.double() / float(dm.wavenumber)
+    m2c_gt = (z64 @ torch.linalg.pinv(F64, rtol=1e-5)).T.to(dtype=M2C.dtype)
+    torch.testing.assert_close(M2C.cpu(), m2c_gt, atol=1e-5, rtol=1e-5)
+
+
+def test_make_zernike_m2c_dead_actuators_and_rcond_validation(
+    tiny_wfs_params, tiny_dm_params, device
+):
+    wfs_params = dict(tiny_wfs_params(), Nres=24)
+    dm_params = dict(tiny_dm_params, Nactuator=7, Nmodes=6)
+    dm = DeformableMirror(
+        wfs_params, dm_params, device, per_actuator_calibration=True
+    ).eval()
+
+    dead_idx = [0, 3, int(dm.totalAct) - 1]
+    signs = dm.sign.clone()
+    signs[dead_idx] = 0.0
+    dm.sign = signs
+    dm.MakeZonalModes()
+
+    M2C = dm.MakeZernikeM2C(6)
+    assert torch.isfinite(M2C).all()
+    assert float(M2C[dead_idx].abs().max().item()) <= 1e-6
+    active_mask = torch.ones(int(dm.totalAct), dtype=torch.bool)
+    active_mask[dead_idx] = False
+    assert float(M2C[active_mask].abs().max().item()) > 0.0
+
+    # All-zero influence matrix returns finite zeros cleanly
+    dm.sign = torch.zeros_like(dm.sign)
+    dm.MakeZonalModes()
+    m2c_zero = dm.MakeZernikeM2C(6)
+    assert m2c_zero.shape == (int(dm.totalAct), 6)
+    assert torch.equal(m2c_zero, torch.zeros_like(m2c_zero))
+
+    # Invalid rcond raises ValueError
+    for bad_rcond in (-1e-3, float("nan"), float("inf"), "bad"):
+        with pytest.raises(ValueError, match="rcond"):
+            dm.MakeZernikeM2C(6, rcond=bad_rcond)

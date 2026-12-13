@@ -1,3 +1,4 @@
+import math
 import torch  # type: ignore[import]
 import torch.nn as nn  # type: ignore[import]
 
@@ -328,16 +329,74 @@ class DeformableMirror(nn.Module):
             self.flip_lr = best_params[2]
             self.flip_tb = best_params[3]
 
-    def MakeZernikeM2C(self, nModes=None):
+    def MakeZernikeM2C(self, nModes=None, rcond=1e-5):
+        """
+        Build the modes-to-commands matrix ``M2C`` of shape ``(totalAct, nModes)``
+        mapping dimensionless Zernike modal coefficients (``1.0`` = ``1 rad`` RMS
+        at ``self.wavelength``) to least-squares actuator commands.
+
+        Solves ``(Z @ pinv(F)).T = (F @ F.T)^+ @ (F @ Z.T)`` in ``float64`` via
+        ``torch.linalg.eigh`` on the symmetric ``(totalAct, totalAct)`` Gram
+        matrix (hopping to CPU ``float64`` when ``self.IF`` is on ``mps``),
+        avoiding the ``(N_pupil, totalAct)`` intermediate allocation, MPS's
+        32 KB ``linalg.svd`` threadgroup fallback warning, and ``N_pupil``-scaled
+        ``float32`` singular-value over-truncation.
+
+        Parameters
+        ----------
+        nModes : int, optional
+            Number of Zernike modes (Noll ``j = 2 .. nModes + 1``, piston excluded).
+            Defaults to ``self.nModes``.
+        rcond : float, optional
+            Relative singular-value cutoff ``sigma_i / sigma_max > rcond``
+            (default ``1e-5``, independent of pupil pixel count). Actuators or
+            singular modes at or below ``rcond`` receive zero command weight.
+        """
+        try:
+            rcond_f = float(rcond)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"rcond must be a non-negative finite float, got {rcond!r}") from exc
+        if not math.isfinite(rcond_f) or rcond_f < 0.0:
+            raise ValueError(f"rcond must be a non-negative finite float, got {rcond!r}")
+
         if nModes is None:
             nModes = self.nModes
-        with torch.no_grad():
-            z, _ = Zernike(self.pupil, nModes)
-            z /= self.wavenumber
-            inv_IF = torch.linalg.pinv(self.IF[:, self.pupil])
+        n_modes = int(nModes)
 
-            M2C = z @ inv_IF
-            return M2C.T
+        with torch.no_grad():
+            F = self.IF[:, self.pupil]
+            out_device = F.device
+            out_dtype = F.dtype
+            solve_device = torch.device("cpu") if out_device.type == "mps" else out_device
+
+            if F.shape[0] == 0 or n_modes == 0 or F.shape[1] == 0:
+                return torch.zeros((F.shape[0], n_modes), device=out_device, dtype=out_dtype)
+
+            z, _ = Zernike(self.pupil.to(device=solve_device), n_modes)
+            z64 = z.to(device=solve_device).to(dtype=torch.float64) / float(self.wavenumber)
+            F64 = F.detach().to(device=solve_device).to(dtype=torch.float64)
+
+            scale = F64.abs().amax()
+            if not bool(scale > 0.0):
+                return torch.zeros((F.shape[0], n_modes), device=out_device, dtype=out_dtype)
+
+            Fn = F64 / scale
+            Zn = z64 / scale
+
+            G = Fn @ Fn.T
+            G = 0.5 * (G + G.T)
+            B = Fn @ Zn.T
+
+            evals, evecs = torch.linalg.eigh(G)
+            max_eval = evals[-1].clamp_min(0.0)
+            thresh = (rcond_f * rcond_f) * max_eval
+            inv_evals = torch.where(
+                evals > thresh,
+                1.0 / evals.clamp_min(1e-300),
+                torch.zeros_like(evals),
+            )
+            M2C64 = evecs @ (inv_evals[:, None] * (evecs.T @ B))
+            return M2C64.to(dtype=out_dtype).to(device=out_device)
 
 
     def LoadCalibration(self, file_path):
