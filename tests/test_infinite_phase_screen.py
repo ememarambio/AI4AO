@@ -486,3 +486,189 @@ def test_long_run_precision_matches_float64_reference(tiny_wfs_params, one_layer
     field = ds.layeredOPD.cpu().double()
     rel = (field - field_ref).norm() / field_ref.norm()
     assert rel.item() < 5e-5
+
+
+# ---------------------------------------------------------------------------
+# Continuous spidered pupil support: unscaled OPD, weighted piston, binary batch["pupil"]
+# ---------------------------------------------------------------------------
+
+def test_continuous_spider_pupil_preserves_unscaled_tilt_and_zero_weighted_piston(
+    tiny_wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
+):
+    """CompressAtmosphere and RemovePiston mask OPD strictly by binary support
+    (A > 0) without scaling active OPD values by fractional 0 < A < 1, while
+    subtracting the A-weighted mean piston across active support pixels."""
+    from AI4AO.Utils import MakeSpiderPupil
+
+    Nres = 32
+    D = 8.0
+    wfs_params = dict(tiny_wfs_params(), Nres=Nres, D=D)
+    atmos_params = dict(tiny_atmos_params, Nphases=3, Layers=[1, 2], Scintillation=False)
+    ds = InfinitePhaseScreen(wfs_params, atmos_params, tiny_loop_params, tiny_dm_params, device)
+
+    # Shift slightly off-center so the A-weighted mean of a linear x-tilt is non-zero.
+    A = MakeSpiderPupil(
+        Nres,
+        device=device,
+        D=D,
+        D_sec=2.4,
+        shift_x=0.25,
+        spider_angles=(45.0, 135.0, 225.0, 315.0),
+        spider_widths=0.35,
+        tau=0.12,
+    )
+    assert ((A > 0) & (A < 1)).any()
+    assert (A == 0).any()
+    ds.pupil = A
+    assert torch.allclose(ds.pupilSum, A.sum())
+
+    x = (torch.arange(Nres, device=device, dtype=torch.float32) - (Nres - 1) / 2.0) * (D / Nres)
+    _, xx = torch.meshgrid(x, x, indexing="ij")
+    slopes = torch.tensor([1.5e-7, -2.2e-7, 0.9e-7], device=device, dtype=torch.float32).view(3, 1, 1)
+    offsets = torch.tensor([1.1e-7, -0.7e-7, 2.0e-7], device=device, dtype=torch.float32).view(3, 1, 1)
+    T = offsets + slopes * xx.unsqueeze(0)  # (B, 32, 32) in meters
+    t_max = float(T.abs().max().item())
+
+    ds.nLayers = 1
+    ds.layeredOPD = T.unsqueeze(0)  # (1, B, 32, 32)
+    opd = ds.CompressAtmosphere()
+
+    mean_A = (T * A).sum(dim=(-2, -1), keepdim=True) / A.sum()
+    expected_active = (T - mean_A)[:, A > 0]
+    torch.testing.assert_close(
+        opd[:, A > 0], expected_active, rtol=0.0, atol=1e-7 * t_max
+    )
+
+    weighted_mean = (opd * A).sum(dim=(-2, -1)) / A.sum()
+    torch.testing.assert_close(
+        weighted_mean, torch.zeros_like(weighted_mean), rtol=0.0, atol=1e-6 * t_max
+    )
+    assert torch.all(opd[:, A == 0] == 0.0)
+
+    # Direct RemovePiston on unmasked T must also zero exterior pixels without scaling A > 0.
+    pistoned = ds.RemovePiston(T)
+    torch.testing.assert_close(pistoned, opd, rtol=0.0, atol=1e-7 * t_max)
+
+    # Pupil validation guards
+    with pytest.raises(ValueError, match="shape"):
+        ds.SetPupil(torch.ones(Nres + 1, Nres, device=device))
+    with pytest.raises(ValueError, match="non-negative"):
+        ds.SetPupil(torch.full((Nres, Nres), -0.1, device=device))
+    with pytest.raises(ValueError, match="positive total transmission"):
+        ds.SetPupil(torch.zeros(Nres, Nres, device=device))
+    with pytest.raises(ValueError, match="real-valued"):
+        ds.SetPupil(np.ones((Nres, Nres), dtype=np.complex128))
+    with pytest.raises(ValueError, match="real-valued"):
+        ds.SetPupil(torch.ones(Nres, Nres, dtype=torch.complex64))
+
+
+def test_seeded_binary_pupil_three_batches_reproducibility(
+    tiny_wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
+):
+    """Two identically seeded InfinitePhaseScreen instances with default binary
+    circular pupils (Nres=16, D=1.0 m) produce finite, zero-outside, zero-mean,
+    bit-for-bit identical OPD and pupil batches across three consecutive frames."""
+    wfs_params = dict(tiny_wfs_params(), Nres=16, D=1.0)
+    atmos_params = dict(tiny_atmos_params, Scintillation=False)
+
+    runs = []
+    for _ in range(2):
+        torch.manual_seed(1234)
+        ds = InfinitePhaseScreen(wfs_params, atmos_params, tiny_loop_params, tiny_dm_params, device)
+        batches = [ds[idx] for idx in range(3)]
+        runs.append((ds, batches))
+
+    (ds1, batches1), (_, batches2) = runs
+    outside = ~ds1.pupil.bool()
+    for b1, b2 in zip(batches1, batches2):
+        assert torch.isfinite(b1["opd"]).all()
+        assert torch.all(b1["opd"][:, outside] == 0.0)
+        mean = (b1["opd"] * ds1.pupil).sum(dim=(-2, -1)) / ds1.pupilSum
+        assert torch.allclose(
+            mean, torch.zeros_like(mean), atol=1e-5 * float(b1["opd"].abs().max().item())
+        )
+        assert torch.equal(b1["opd"], b2["opd"])
+        assert torch.equal(b1["pupil"], b2["pupil"])
+
+
+def test_non_scintillated_batch_pupil_binary_support_applies_smooth_wfs_pupil_once(
+    tiny_wfs_params, tiny_atmos_params, tiny_loop_params, tiny_dm_params, device
+):
+    """With Scintillation=False and continuous MakeSpiderPupil A (16, 16),
+    batch['pupil'] emits binary {0.0, 1.0} matching (A > 0) so wfs(opd, pupil)
+    matches wfs(opd) without squaring A."""
+    from AI4AO.FocalPlaneWFS import FocalPlaneWFS
+    from AI4AO.PyramidWFS import PyramidWFS
+    from AI4AO.Utils import MakeSpiderPupil
+
+    Nres = 16
+    wfs_params = dict(
+        tiny_wfs_params(),
+        Nres=Nres,
+        D=8.0,
+        sampling=2.0,
+        useNoise=False,
+        centralObstruction=0.0,
+        Modulation=0.0,
+    )
+    atmos_params = dict(tiny_atmos_params, Scintillation=False)
+    A = MakeSpiderPupil(
+        Nres,
+        device=device,
+        D=8.0,
+        D_sec=2.4,
+        spider_angles=(45.0, 135.0, 225.0, 315.0),
+        spider_widths=0.35,
+        tau=0.2,
+    )
+    assert ((A > 0) & (A < 1)).any()
+
+    ds = InfinitePhaseScreen(wfs_params, atmos_params, tiny_loop_params, tiny_dm_params, device)
+    ds.SetPupil(A)
+    batch = ds[0]
+
+    pupil_batch = batch["pupil"]
+    assert torch.all((pupil_batch == 0.0) | (pupil_batch == 1.0))
+    assert torch.equal(pupil_batch > 0, (A > 0).unsqueeze(0).expand_as(pupil_batch))
+
+    for sensor in (
+        PyramidWFS(wfs_params, device).eval(),
+        FocalPlaneWFS(wfs_params, device, sampling=2.0, fov=None).eval(),
+    ):
+        sensor.SetPupil(A)
+        with torch.no_grad():
+            frame_with_batch_pupil = sensor(batch["opd"], batch["pupil"])
+            frame_default_pupil = sensor(batch["opd"])
+            frame_double_apodized = sensor(
+                batch["opd"], A.unsqueeze(0).expand_as(batch["pupil"])
+            )
+        torch.testing.assert_close(
+            frame_with_batch_pupil, frame_default_pupil, rtol=0.0, atol=1e-6
+        )
+        assert not torch.allclose(frame_with_batch_pupil, frame_double_apodized, atol=1e-4)
+
+    # NumPy float64 and float64 tensor pupils emit float32 batch["pupil"] matching
+    # batch["opd"].dtype so WFS -> FramePreprocess never hits Double vs Float errors.
+    from AI4AO.FramePreprocess import FramePreprocess
+
+    pyr = PyramidWFS(wfs_params, device).eval()
+    pyr.SetPupil(A)
+    fp = FramePreprocess(
+        {
+            "subtractReference": True,
+            "binFactor": 1,
+            "centerNoise": 0.0,
+            "extractPad": 2,
+            "pupilSizeNoise": 0.0,
+        },
+        pyr,
+        device,
+    )
+    fp.ProcessReference(pyr.reference_intensity)
+
+    for custom_pupil in (np.ones((Nres, Nres), dtype=np.float64), A.detach().cpu().double()):
+        ds.SetPupil(custom_pupil)
+        b = ds[0]
+        assert b["pupil"].dtype == b["opd"].dtype == torch.float32
+        processed = fp.ProcessFrame(pyr(b["opd"], b["pupil"]), add_pupil_noise=False)
+        assert processed.dtype == torch.float32 and torch.isfinite(processed).all()

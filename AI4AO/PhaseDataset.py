@@ -100,7 +100,7 @@ def Zernike(pupil, j = 100):
         return R
     
 
-    pupil_logical = torch.where(pupil.view(-1) > 0)[0]
+    pupil_logical = torch.where(pupil.reshape(-1) > 0)[0]
     resolution = pupil.shape[-1]
 
     device = pupil.device
@@ -112,7 +112,7 @@ def Zernike(pupil, j = 100):
     R = torch.sqrt(X**2 + Y**2)
     R = R / R.max()
     theta = torch.arctan2(Y, X)
-    out = torch.zeros((j, int(torch.sum(pupil).item())), dtype=torch.float32, device = device)
+    out = torch.zeros((j, pupil_logical.numel()), dtype=torch.float32, device = device)
     outFullRes = torch.zeros((j, resolution**2), dtype=torch.float32, device = device)
 
     for i in range(1, j + 1):
@@ -246,8 +246,6 @@ class PhaseDataset(Dataset):
      
   
         self.pupil = MakePupil(self.Nres, self.device)
-        self.pupilSum = self.pupil.sum()
-        self.pupil_logical = torch.where(self.pupil.view(-1,1)>0)
 
         #  ## Compute some example PSDs
         [self.dF, self.fx, self.fy] = GetSpatialFrequencies(self.D, self.Nres, self.device)
@@ -279,6 +277,50 @@ class PhaseDataset(Dataset):
         self.layerHeights = torch.empty(self.nLayers, self.Nphases, 1, 1, device=self.device)
         
         
+    @property
+    def pupil(self):
+        return self._pupil
+
+    @pupil.setter
+    def pupil(self, value):
+        is_mps = torch.device(self.device).type == "mps"
+        if torch.is_tensor(value):
+            if torch.is_complex(value):
+                raise ValueError("pupil must be real-valued, got complex tensor")
+            if value.dtype == torch.bool:
+                pupil_t = value.to(device=self.device)
+            elif value.is_floating_point():
+                if is_mps and value.dtype == torch.float64:
+                    pupil_t = value.to(dtype=torch.float32).to(device=self.device)
+                else:
+                    pupil_t = value.to(device=self.device)
+            else:
+                pupil_t = value.to(dtype=torch.float32).to(device=self.device)
+        else:
+            arr = np.asarray(value)
+            if np.iscomplexobj(arr):
+                raise ValueError("pupil must be real-valued, got complex array")
+            target_dt = torch.bool if arr.dtype == np.bool_ else torch.float32
+            pupil_t = torch.as_tensor(arr, dtype=target_dt).to(device=self.device)
+        if pupil_t.dim() != 2 or tuple(pupil_t.shape) != (self.Nres, self.Nres):
+            raise ValueError(
+                f"pupil must have 2-D shape ({self.Nres}, {self.Nres}), got {tuple(pupil_t.shape)}"
+            )
+        if pupil_t.is_floating_point() and not torch.isfinite(pupil_t).all():
+            raise ValueError("pupil must contain only finite values")
+        if torch.any(pupil_t < 0):
+            raise ValueError("pupil must be non-negative")
+        if not torch.any(pupil_t > 0):
+            raise ValueError("pupil must have positive total transmission")
+        self._pupil = pupil_t
+        self.pupilSum = pupil_t.sum()
+        self.pupil_logical = torch.where(pupil_t.reshape(-1, 1) > 0)
+
+    def SetPupil(self, pupil):
+        """Attach a 2-D ``(Nres, Nres)`` non-negative real pupil amplitude map."""
+        self.pupil = pupil
+        return self
+
     def __len__(self):
         
         return self.Nphases
@@ -341,7 +383,8 @@ class PhaseDataset(Dataset):
             else:
                 pupilMap = CenterCrop(self.ComputeScintillation(self.layeredOPD).abs(), self.Nres)
         else:
-            pupilMap = self.pupil.repeat(self.Nphases, 1, 1)
+            pupil_dtype = torch.bool if self.pupil.dtype == torch.bool else opdMap.dtype
+            pupilMap = (self.pupil > 0).to(dtype=pupil_dtype).repeat(self.Nphases, 1, 1)
 
         # Compute mode decomposition
         # Ze = torch.matmul(opdMap.flatten(1,2), self.invZ)
@@ -363,9 +406,12 @@ class PhaseDataset(Dataset):
                 }
     
     def RemovePiston(self, opdMap):
-        mask = self.pupil.unsqueeze(0)  # shape (1, H, W)
-        masked_mean = (opdMap * mask).sum(dim=(-2, -1), keepdim=True) / self.pupilSum
-        return opdMap - masked_mean * mask
+        """Mask ``opdMap`` to binary aperture support ``(self.pupil > 0)`` and subtract
+        the ``self.pupil``-weighted spatial mean piston across active support pixels."""
+        support = (self.pupil > 0).to(dtype=opdMap.dtype).unsqueeze(0)
+        pupil_w = self.pupil.to(dtype=opdMap.dtype).unsqueeze(0)
+        masked_mean = (opdMap * pupil_w).sum(dim=(-2, -1), keepdim=True) / pupil_w.sum()
+        return (opdMap - masked_mean) * support
 
     def MakeLayersFromGenerator(self, idx, generator):
         if idx > 0:
@@ -376,14 +422,17 @@ class PhaseDataset(Dataset):
 
     def CompressAtmosphere(self):
         """
-        Compress the multilayer turbulence OPD maps into a single wavefront OPD.
+        Compress the multilayer turbulence OPD maps into a single wavefront OPD,
+        masked by binary aperture support ``(self.pupil > 0)`` with
+        ``self.pupil``-weighted piston removed.
 
         Returns:
             torch.Tensor: Resulting OPD map (meters) cropped and projected onto the pupil.
         """
         croppedLayeredOPD = CenterCrop(self.layeredOPD, self.Nres)
         opdMap = croppedLayeredOPD.sum(dim=0)
-        opdMap = self.pupil * opdMap  # Apply pupil mask
+        support = (self.pupil > 0).to(dtype=opdMap.dtype)
+        opdMap = opdMap * support
         opdMap = self.RemovePiston(opdMap)
         return opdMap
 
